@@ -1,0 +1,9 @@
+Package {
+    name: "wasm"
+    version: "0.1.0"
+    entry: "wasm.main"
+    caps: []
+    deps: [
+        Dep { name: "glotte", caps: [] }
+    ]
+}

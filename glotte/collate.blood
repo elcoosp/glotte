@@ -119,6 +119,9 @@ priv fn ccc_of(cp: u32) -> u8 {
     if cp < 0x300 {
         return 0
     }
+    if cp < 0x370 {
+        return glotte.data.collate.ccc_map(cp)
+    }
     let lo: u64 = 0
     let hi = glotte.data.collate.ccc_count()
     while lo < hi {
@@ -141,6 +144,16 @@ priv fn ccc_of(cp: u32) -> u8 {
 }
 
 priv fn decomp_find(cp: u32) -> Option<u64> {
+    if cp < 0xC0 {
+        return .None
+    }
+    if cp < 0x3000 {
+        let m = glotte.data.collate.decomp_map(cp)
+        if m != 0 {
+            return .Some((m - 1).to_u64())
+        }
+        return .None
+    }
     let lo: u64 = 0
     let hi = glotte.data.collate.decomp_count()
     while lo < hi {
@@ -537,6 +550,11 @@ priv fn ce_fill(mut it: CeIter, s: str) {
     }
     let t = it.table
     let cp1 = norm_peek(it.norm, 0)
+    if t == 0 && cp1 < 0x80 && cp1 != 76 && cp1 != 108 {
+        queue_push(mut it, glotte.data.collate.ascii_ce(cp1))
+        norm_advance(mut it.norm, 1)
+        return
+    }
     let e1 = lookup_single_t(t, cp1)
     let best_len: u64 = 1
     let bcp: [u32; 3] = [cp1, 0u32, 0u32]
@@ -690,6 +708,34 @@ priv fn ce_next(mut it: CeIter, s: str) -> Option<u32> {
     .Some(w)
 }
 
+const CE_BUF_CAP: u64 = 256
+
+struct CeList {
+    w: [u32; 256],
+    len: u64,
+    complete: bool,
+}
+
+priv fn ce_collect(table: u32, s: str) -> CeList {
+    let out = CeList { w: [0u32; 256], len: 0, complete: true }
+    let it = ce_iter_new(table)
+    loop {
+        let oc = ce_next(mut it, s)
+        if oc is .Some(w) {
+            if out.len < CE_BUF_CAP {
+                out.w[out.len] = w
+                out.len += 1
+            } else {
+                out.complete = false
+                break
+            }
+        } else {
+            break
+        }
+    }
+    out
+}
+
 // --- weight extraction and comparison ---
 
 @derive(Copy) struct Step {
@@ -817,6 +863,129 @@ priv fn compare_level(mut ia: CeIter, mut ib: CeIter, a: str, b: str, level: u64
     }
 }
 
+priv fn compare_level_list(a: CeList, b: CeList, level: u64, o: CollateOptions) -> Ordering {
+    let after_a = false
+    let after_b = false
+    let ia: u64 = 0
+    let ib: u64 = 0
+    loop {
+        let wa: u32 = 0
+        let ea = false
+        loop {
+            if ia < a.len {
+                let st = step_weight(a.w[ia], level, o, after_a)
+                ia += 1
+                after_a = st.after
+                if st.w != 0 {
+                    wa = st.w
+                    break
+                }
+            } else {
+                ea = true
+                break
+            }
+        }
+        let wb: u32 = 0
+        let eb = false
+        loop {
+            if ib < b.len {
+                let st = step_weight(b.w[ib], level, o, after_b)
+                ib += 1
+                after_b = st.after
+                if st.w != 0 {
+                    wb = st.w
+                    break
+                }
+            } else {
+                eb = true
+                break
+            }
+        }
+        if ea && eb {
+            return .Equal
+        }
+        if ea {
+            return .Less
+        }
+        if eb {
+            return .Greater
+        }
+        if wa < wb {
+            return .Less
+        }
+        if wa > wb {
+            return .Greater
+        }
+    }
+}
+
+priv fn list_push(mut l: CeList, w: u32) {
+    if l.len < CE_BUF_CAP {
+        l.w[l.len] = w
+        l.len += 1
+    } else {
+        l.complete = false
+    }
+}
+
+priv fn compare_level_collect(mut ia: CeIter, mut ib: CeIter, a: str, b: str, level: u64, o: CollateOptions, mut la: CeList, mut lb: CeList) -> Ordering {
+    ce_reset(mut ia)
+    ce_reset(mut ib)
+    let after_a = false
+    let after_b = false
+    loop {
+        let wa: u32 = 0
+        let ea = false
+        loop {
+            let oc = ce_next(mut ia, a)
+            if oc is .Some(w) {
+                list_push(mut la, w)
+                let st = step_weight(w, level, o, after_a)
+                after_a = st.after
+                if st.w != 0 {
+                    wa = st.w
+                    break
+                }
+            } else {
+                ea = true
+                break
+            }
+        }
+        let wb: u32 = 0
+        let eb = false
+        loop {
+            let oc = ce_next(mut ib, b)
+            if oc is .Some(w) {
+                list_push(mut lb, w)
+                let st = step_weight(w, level, o, after_b)
+                after_b = st.after
+                if st.w != 0 {
+                    wb = st.w
+                    break
+                }
+            } else {
+                eb = true
+                break
+            }
+        }
+        if ea && eb {
+            return .Equal
+        }
+        if ea {
+            return .Less
+        }
+        if eb {
+            return .Greater
+        }
+        if wa < wb {
+            return .Less
+        }
+        if wa > wb {
+            return .Greater
+        }
+    }
+}
+
 priv fn compare_identical(a: str, b: str) -> Ordering {
     let na = norm_new()
     let nb = norm_new()
@@ -907,15 +1076,31 @@ priv fn compare_text(c: Collator, a: str, b: str, o: CollateOptions) -> Ordering
         .Identical => 4,
     }
     let cap: u64 = if o.alternate is .NonIgnorable && max_level == 4 { 3 } else { max_level }
+    let la = CeList { w: [0u32; 256], len: 0, complete: true }
+    let lb = CeList { w: [0u32; 256], len: 0, complete: true }
     let ia = ce_iter_new(c.table)
     let ib = ce_iter_new(c.table)
-    let lvl: u64 = 1
-    while lvl <= cap {
-        let r = compare_level(mut ia, mut ib, a, b, lvl, o)
-        if r != .Equal {
-            return r
+    let r1 = compare_level_collect(mut ia, mut ib, a, b, 1, o, mut la, mut lb)
+    if r1 != .Equal {
+        return r1
+    }
+    let lvl: u64 = 2
+    if la.complete && lb.complete {
+        while lvl <= cap {
+            let r = compare_level_list(la, lb, lvl, o)
+            if r != .Equal {
+                return r
+            }
+            lvl += 1
         }
-        lvl += 1
+    } else {
+        while lvl <= cap {
+            let r = compare_level(mut ia, mut ib, a, b, lvl, o)
+            if r != .Equal {
+                return r
+            }
+            lvl += 1
+        }
     }
     if o.strength is .Identical {
         return compare_identical(a, b)
@@ -1039,30 +1224,53 @@ pub fn sort_key_with(c: Collator, s: str, o: CollateOptions, mut key: std.bytes.
     }
     let cap: u64 = if o.alternate is .NonIgnorable && max_level == 4 { 3 } else { max_level }
     let numeric = o.numeric || c.numeric
-    let it = ce_iter_new(c.table)
+    let list = ce_collect(c.table, s)
     let lvl: u64 = 1
-    while lvl <= cap {
-        if lvl == 1 && numeric {
-            numeric_primary_key(c, s, o, mut key)
-        } else {
-            ce_reset(mut it)
-            let after = false
-            loop {
-                let oc = ce_next(mut it, s)
-                if oc is .Some(w) {
-                    let st = step_weight(w, lvl, o, after)
+    if list.complete {
+        while lvl <= cap {
+            if lvl == 1 && numeric {
+                numeric_primary_key(c, s, o, mut key)
+            } else {
+                let after = false
+                let i: u64 = 0
+                while i < list.len {
+                    let st = step_weight(list.w[i], lvl, o, after)
                     after = st.after
                     if st.w != 0 {
                         push_u16_be(mut key, st.w)
                     }
-                } else {
-                    break
+                    i += 1
                 }
             }
+            key.push_byte(0)
+            key.push_byte(0)
+            lvl += 1
         }
-        key.push_byte(0)
-        key.push_byte(0)
-        lvl += 1
+    } else {
+        let it = ce_iter_new(c.table)
+        while lvl <= cap {
+            if lvl == 1 && numeric {
+                numeric_primary_key(c, s, o, mut key)
+            } else {
+                ce_reset(mut it)
+                let after = false
+                loop {
+                    let oc = ce_next(mut it, s)
+                    if oc is .Some(w) {
+                        let st = step_weight(w, lvl, o, after)
+                        after = st.after
+                        if st.w != 0 {
+                            push_u16_be(mut key, st.w)
+                        }
+                    } else {
+                        break
+                    }
+                }
+            }
+            key.push_byte(0)
+            key.push_byte(0)
+            lvl += 1
+        }
     }
     if o.strength is .Identical {
         let n = norm_new()

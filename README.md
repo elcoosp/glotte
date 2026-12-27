@@ -60,6 +60,7 @@ blood run glotte.cli.main -- extract --locale en src/
 blood run glotte.cli.main -- fmt --write messages/fr.mf2
 blood run glotte.cli.main -- debug --locale fr-FR --number 1234.5 --catalogue messages/fr.mf2 --key greet
 blood run glotte.cli.main -- pseudo messages/en.mf2
+blood run glotte.cli.main -- lsp
 ```
 
 ## Conformance
@@ -71,6 +72,7 @@ blood run glotte.cli.main -- pseudo messages/en.mf2
 | Plurals | ICU4X `categories` / `operands` / `rules` + double oracle | green |
 | Collation | `CollationTest_CLDR_{SHIFTED,NON_IGNORABLE}_SHORT` | 0 inversions (210155 comparisons each) |
 | Locale | ICU4X `canonicalize`, invalid tags, likely subtags, chains | green |
+| Test suite | `blood test` (all workspace tests) | 176/176 |
 
 ## Docs
 

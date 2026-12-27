@@ -1,5 +1,41 @@
 # Changelog
 
+## v0.3.0 — performance, DX, remaining M4
+
+### Added
+- Time zone names in `glotte.date`: `format_zone`, `format_datetime`, `format_pattern` with baked
+  CLDR zone/metazone names and GMT/UTC offset fallbacks (`-u-hc-` aware).
+- Numeric `Style.Compact` (CLDR compact patterns short/long) and `Style.Unit` (234 CDLR unit ids,
+  short/long, plural-aware patterns) with `with_unit` / `format_unit`.
+- Collation tailorings for `sv` and `es` built generically from CLDR rules; `en`/`fr`/`de` map to
+  root per CLDR standard collation.
+- `glotte lsp`: JSON-RPC 2.0 LSP server (initialize, didOpen/didChange, hover on message keys with
+  plural info, key completion from `i18n/*.mf2`, shutdown/exit).
+- `glotte extract --graph`: follows `import`/`use`/`export ... from` paths to collect sources.
+- `examples/wasm` pure wasm module: 105,473 bytes (`docs/wasm-size.md`).
+- Benchmarks: 17 total (added collation, zone, datetime, locale canonicalize/chain).
+
+### Performance
+- MF2 render fast path: zero heap allocations for text/plural/number dialogue render
+  (`@budget(max_heap_allocs: 0)` test), simple render 2.7x, plural 5.1x, select 6.3x faster.
+- Locale match_accept ~100x faster (byte-scan header parsing, q-values as integer permille).
+- Collation compare ~2.9x / sort_key ~4x fewer instructions (O(1) BMP maps, ASCII fast path,
+  CE buffering).
+- Plural integer fast path; number formatting avoids repeated locale/digit lookups.
+
+### Fixed
+- External consumers of `glotte` are cap-free: benchmarks moved to their own `glotte.bench`
+  workspace package (v0.2.1); `tools-consumer.sh` guards against regressions.
+- aorte pinned to v0.1.1; CLI `check` diagnostics rendered through thrombin Snapshot.
+
+### Known limitations
+- Time zones need the caller's resolved zone id + offset (no DST engine).
+- MF2 fast path covers ASCII text, string/number/integer/percent, <=4 decls/selectors; the general
+  renderer handles the full feature set.
+- Compact `count-1` literal exceptions, unit `perUnitPattern`, and non-standard CLDR tailorings
+  (de phonebook, es traditional) are not baked.
+- LSP columns are byte-based; completion scans direct `i18n/*.mf2` files.
+
 ## v0.2.0 — M0-M3 on Blood 0.0.25
 
 ### Added

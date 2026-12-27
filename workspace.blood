@@ -3,5 +3,5 @@ Workspace {
     grants: [
         Grant { via: ["aorte", "config"], caps: [.Env, .Fs] }
     ]
-    members: ["glotte", "glotte.data", "glotte.gen", "glotte.cli", "glotte.bench"]
+    members: ["glotte", "glotte.data", "glotte.gen", "glotte.cli", "glotte.bench", "examples/wasm"]
 }

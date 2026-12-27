@@ -3,6 +3,17 @@ namespace glotte.cli.extract
 // Extract `t("key")` message keys from .blood / .bsx sources using the shared
 // Blood tokenizer (`pkg/syntax`), never regex. Keys are written as a W3C
 // message-resource catalogue (frontmatter locale, one entry per key).
+//
+// With `--graph`, positional arguments are entry files and every relative
+// module they import is scanned as well. Supported import syntax (one per line,
+// resolved relative to the importing file):
+//   import "./other.bsx"
+//   import { X } from "./other.bsx"
+//   export { X } from "./other.bsx"
+//   use "./other.blood"
+// A specifier is followed when it starts with `./`, `../`, `/`, or ends with
+// `.blood` / `.bsx`. Targets that do not exist are ignored; imported files are
+// de-duplicated and scanned once.
 
 priv fn is_ident(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
@@ -72,6 +83,85 @@ priv fn scan_line(line: str, spans: [syntax.Span], mut keys: Vec<str>) {
     }
 }
 
+priv fn first_word(line: str) -> str {
+    let i: u64 = 0
+    while i < line.len() && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+        i += 1
+    }
+    let s = i
+    while i < line.len() && is_ident(line.byte(i)) {
+        i += 1
+    }
+    line[s..i].clone()
+}
+
+priv fn looks_like_import_path(spec: str) -> bool {
+    spec.starts_with("./") || spec.starts_with("../") || spec.starts_with("/") || spec.ends_with(".blood") || spec.ends_with(".bsx")
+}
+
+priv fn scan_imports(line: str, spans: [syntax.Span], mut specs: Vec<str>) {
+    let w = first_word(line)
+    if w != "import" && w != "export" && w != "use" {
+        return
+    }
+    for sp in spans {
+        if sp.tone == .StringLit {
+            let raw = line[sp.start..sp.end].clone()
+            let spec = unquote(raw)
+            if looks_like_import_path(spec) {
+                specs.push(spec)
+            }
+        }
+    }
+}
+
+priv fn collect_import_specs(file: str, text: str, mut specs: Vec<str>) {
+    let lexer = syntax.start(lang_for(file))
+    let spans: Vec<syntax.Span> = Vec.with_capacity(16)
+    for line in text.lines() {
+        syntax.lex_line(mut lexer, line, mut spans)
+        scan_imports(line, spans.view_of(), mut specs)
+    }
+}
+
+priv fn collect_graph(entries: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    for e in entries {
+        if !contains(files.view_of(), e) {
+            files.push(e.clone())
+        }
+    }
+    let i: u64 = 0
+    while i < files.len() {
+        let file = files[i].clone()
+        let text = std.sys.Fs.read_text(file) catch {
+            _ => {
+                i += 1
+                continue
+            }
+        }
+        let specs: Vec<str> = []
+        collect_import_specs(file, text, mut specs)
+        let base = std.path.parent(file) catch {
+            _ => ""
+        }
+        for spec in specs {
+            let joined = std.path.join(base, spec)
+            let resolved = std.path.normalize(joined)
+            if !contains(files.view_of(), resolved) {
+                let present = std.sys.Fs.exists(resolved) catch {
+                    _ => false
+                }
+                if present {
+                    files.push(resolved)
+                }
+            }
+        }
+        i += 1
+    }
+    files
+}
+
 priv fn contains(xs: [str], want: str) -> bool {
     for x in xs {
         if x == want {
@@ -86,8 +176,13 @@ pub fn run(args: glotte.cli.ExtractArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio
         std.sys.Stdio.eprintln("glotte extract: no source files given")
         return 2
     }
+    let sources: Vec<str> = if args.graph {
+        collect_graph(args.files.view_of())
+    } else {
+        args.files.clone()
+    }
     let keys: Vec<str> = []
-    for file in args.files {
+    for file in sources {
         let text = std.sys.Fs.read_text(file) catch {
             _ => {
                 std.sys.Stdio.eprintln("${file}: GLT-0201: cannot read source file")
@@ -148,6 +243,42 @@ test "extracts t() keys through the shared lexer" {
             assert text.contains("greet = greet")
             assert text.contains("bye = bye")
             assert !text.contains("ignored")
+        }
+    }
+}
+
+test "graph follows imports, resolves relative paths and ignores missing targets" {
+    provide { std.sys.Stdio.Capture } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("src/lib") catch {
+                _ => ()
+            }
+            std.sys.write_text("src/main.bsx", "import { a } from \"./a.bsx\"\nimport \"./missing.bsx\"\nlet k = t(\"root_key\")\n") catch {
+                _ => ()
+            }
+            std.sys.write_text("src/a.bsx", "import \"./lib/b.blood\"\nlet k = t(\"a_key\")\n") catch {
+                _ => ()
+            }
+            std.sys.write_text("src/lib/b.blood", "use \"./c.blood\"\nlet k = t(\"b_key\")\n") catch {
+                _ => ()
+            }
+            std.sys.write_text("src/lib/c.blood", "let k = t(\"c_key\")\n") catch {
+                _ => ()
+            }
+            std.sys.write_text("src/unused.blood", "let k = t(\"unused_key\")\n") catch {
+                _ => ()
+            }
+            let args = glotte.cli.ExtractArgs { locale: "en", out: "out.mf2", graph: true, files: ["src/main.bsx"] }
+            let code = run(args)
+            assert code == 0
+            let text = std.sys.Fs.read_text("out.mf2") catch {
+                _ => ""
+            }
+            assert text.contains("root_key = root_key")
+            assert text.contains("a_key = a_key")
+            assert text.contains("b_key = b_key")
+            assert text.contains("c_key = c_key")
+            assert !text.contains("unused_key")
         }
     }
 }

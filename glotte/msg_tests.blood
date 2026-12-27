@@ -168,6 +168,31 @@ test "zero allocation on simple render hot path" {
     assert (out.to_str() ?? "") == "hello world"
 }
 
+@budget(max_heap_allocs: 0)
+fn budget_render_dialogue(plan: Plan, args: [Arg], loc: glotte.locale.Locale, mut out: std.bytes.Bytes) -> Option<MsgError> {
+    render(plan, args, loc, mut out)
+}
+
+test "zero allocation on dialogue render with number and string args" {
+    let en = glotte.locale.parse("en") ?? glotte.locale.root()
+    let plan = compile(r".input {$n :number} .input {$who :string} .match $n one {{{$who} has one item}} * {{{$who} has {$n} items}}")
+    assert plan.fast
+    let args: [Arg] = [
+        Arg { name: "n", value: ArgValue.Number("5") },
+        Arg { name: "who", value: ArgValue.Str("Ada") },
+    ]
+    let out = std.bytes.Bytes.with_capacity(64)
+    let e = budget_render_dialogue(plan, args, en, mut out)
+    assert e.is_none()
+    assert (out.to_str() ?? "") == "Ada has 5 items"
+}
+
+test "benchmark messages take the fast path" {
+    assert compile("Hello, world!").fast
+    assert compile(r".input {$n :number} .match $n one {{one item}} * {{many items}}").fast
+    assert compile(r".input {$g :string} .match $g male {{He replied}} female {{She replied}} * {{They replied}}").fast
+}
+
 test "number options map to glotte.num" {
     let en = glotte.locale.parse("en") ?? glotte.locale.root()
     let (s, e) = render_to_string(r"{1234.5 :number useGrouping=false}", [], en)

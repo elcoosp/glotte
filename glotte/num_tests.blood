@@ -94,6 +94,9 @@ priv fn budget_hot(mut out: std.bytes.Bytes, l: glotte.locale.Locale, d: decimal
     format(d, l, NumberOptions { style: .Percent }, mut out)
     format(d, l, NumberOptions { style: .Scientific }, mut out)
     format(d, l, NumberOptions { style: .Currency }, mut out)
+    format(d, l, NumberOptions { style: .Compact }, mut out)
+    format(d, l, with_unit(NumberOptions {}, "length-kilometer"), mut out)
+    format(d, l, with_unit_long(NumberOptions {}, "duration-hour"), mut out)
 }
 
 test "formatting does not allocate on the heap" {

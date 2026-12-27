@@ -1,7 +1,7 @@
 namespace glotte.cli
 
 priv fn usage() -> str {
-    "glotte <command> [options]\n\nCommands:\n  check     validate catalogues (missing keys, malformed MF2, plural categories)\n  extract   scan .blood/.bsx sources for t(\"key\") literals\n  fmt       print a catalogue in canonical form\n  debug     explain locale resolution, plural operands and resolved patterns\n  pseudo    pseudo-localize a catalogue\n"
+    "glotte <command> [options]\n\nCommands:\n  check     validate catalogues (missing keys, malformed MF2, plural categories)\n  extract   scan .blood/.bsx sources for t(\"key\") literals (--graph follows imports)\n  fmt       print a catalogue in canonical form\n  debug     explain locale resolution, plural operands and resolved patterns\n  pseudo    pseudo-localize a catalogue\n  lsp       run the Language Server Protocol server over stdio\n"
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
@@ -44,6 +44,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
         }
         return glotte.cli.pseudo.run(a)
     }
+    if cmd == "lsp" {
+        let a = aorte.parse<LspArgs>(ext("glotte lsp"), rest) catch {
+            _ => return 2
+        }
+        return glotte.cli.lsp.run(a)
+    }
     if cmd == "--version" || cmd == "-V" {
         std.sys.Stdio.write_out("glotte 0.1.0\n") catch {
             _ => return 1
@@ -61,4 +67,5 @@ test "usage lists every subcommand" {
     assert text.contains("fmt")
     assert text.contains("debug")
     assert text.contains("pseudo")
+    assert text.contains("lsp")
 }

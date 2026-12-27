@@ -61,6 +61,19 @@ priv fn opt_str(c: std.json.Cursor, key: str) -> Option<str> fails { glotte.gen.
     }
 }
 
+priv fn json_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    let o = c.get_field(key) catch {
+        _ => return .None
+    }
+    if o is .Some(vc) {
+        let s = vc.as_str() catch {
+            _ => return .None
+        }
+        return .Some(s.clone())
+    }
+    .None
+}
+
 priv fn is_placeholder(b: u8) -> bool {
     b == '#' || b == '0' || (b >= '1' && b <= '9') || b == '@'
 }
@@ -290,60 +303,33 @@ priv fn emit_str(mut out: std.bytes.Bytes, s: str) {
     out.push_byte('"')
 }
 
-priv fn emit_str_fn(mut out: std.bytes.Bytes, name: str, values: Vec<str>, fallback: str) {
-    out.push_str("pub fn ")
-    out.push_str(name)
-    out.push_str("(i: u64) -> str {\n    ")
+priv fn emit_str_array(mut out: std.bytes.Bytes, name: str, values: Vec<str>) {
+    out.push_str("priv const ${name}: [str; ${values.len()}] = [\n")
     let n: u64 = 0
     while n < values.len() {
-        out.push_str("if i == ${n} { ")
+        out.push_str("    ")
         emit_str(mut out, values[n])
-        out.push_str(" } else ")
+        if n + 1 < values.len() {
+            out.push_str(",")
+        }
+        out.push_str("\n")
         n += 1
     }
-    out.push_str("{\n        ")
-    emit_str(mut out, fallback)
-    out.push_str("\n    }\n}\n\n")
+    out.push_str("]\n\n")
 }
 
-priv fn emit_u64_fn(mut out: std.bytes.Bytes, name: str, values: Vec<u64>, fallback: u64) {
-    out.push_str("pub fn ")
-    out.push_str(name)
-    out.push_str("(i: u64) -> u64 {\n    ")
+priv fn emit_u64_array(mut out: std.bytes.Bytes, name: str, values: Vec<u64>) {
+    out.push_str("priv const ${name}: [u64; ${values.len()}] = [\n")
     let n: u64 = 0
     while n < values.len() {
-        out.push_str("if i == ${n} { ${values[n]} } else ")
+        out.push_str("    ${values[n]}")
+        if n + 1 < values.len() {
+            out.push_str(",")
+        }
+        out.push_str("\n")
         n += 1
     }
-    out.push_str("{\n        ${fallback}\n    }\n}\n\n")
-}
-
-priv fn emit_bool_fn(mut out: std.bytes.Bytes, name: str, values: Vec<bool>, fallback: bool) {
-    out.push_str("pub fn ")
-    out.push_str(name)
-    out.push_str("(i: u64) -> bool {\n    ")
-    let n: u64 = 0
-    while n < values.len() {
-        out.push_str("if i == ${n} { ${values[n]} } else ")
-        n += 1
-    }
-    out.push_str("{\n        ${fallback}\n    }\n}\n\n")
-}
-
-priv fn emit_digit_fn(mut out: std.bytes.Bytes, name: str, digits: Vec<str>, offset: u64) {
-    out.push_str("priv fn ")
-    out.push_str(name)
-    out.push_str("(d: u8) -> str {\n    ")
-    let n: u64 = 0
-    while n < 10 {
-        out.push_str("if d == ${n} { ")
-        emit_str(mut out, digits[offset + n])
-        out.push_str(" } else ")
-        n += 1
-    }
-    out.push_str("{\n        ")
-    emit_str(mut out, digits[offset])
-    out.push_str("\n    }\n}\n\n")
+    out.push_str("]\n\n")
 }
 
 priv fn emit_lang_fn(mut out: std.bytes.Bytes, rows: Vec<Row>) {
@@ -357,12 +343,317 @@ priv fn emit_lang_fn(mut out: std.bytes.Bytes, rows: Vec<Row>) {
     out.push_str("{\n        0\n    }\n}\n\n")
 }
 
+priv fn cat_name(i: u64) -> str {
+    if i == 0 {
+        "zero"
+    } else if i == 1 {
+        "one"
+    } else if i == 2 {
+        "two"
+    } else if i == 3 {
+        "few"
+    } else if i == 4 {
+        "many"
+    } else {
+        "other"
+    }
+}
+
+priv fn pow10_u64(exp: u64) -> u64 {
+    let v: u64 = 1
+    let i: u64 = 0
+    while i < exp {
+        v = v * 10
+        i += 1
+    }
+    v
+}
+
+priv fn unquote_pattern(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == '\'' {
+            if i + 1 < n && s.byte(i + 1) == '\'' {
+                out.push_byte('\'')
+                i += 2
+                continue
+            }
+            i += 1
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn intern(mut pool: Vec<str>, s: str) -> u64 {
+    let i: u64 = 0
+    while i < pool.len() {
+        if pool[i] == s {
+            return i
+        }
+        i += 1
+    }
+    pool.push(s.clone())
+    pool.len() - 1
+}
+
+priv fn read_compact(
+    ctx: glotte.gen.Context,
+    loc: str,
+    mut prefixes: Vec<str>,
+    mut suffixes: Vec<str>,
+    mut prefix_ids: Vec<u64>,
+    mut suffix_ids: Vec<u64>,
+    mut zeros: Vec<u64>,
+    mut scales: Vec<u64>,
+) needs { std.sys.Fs } fails { glotte.gen.Error } {
+    let path = "${ctx.cldr_root}/cldr-numbers-full/main/${loc}/numbers.json"
+    let raw = glotte.gen.read_text(path)?
+    let bytes = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let nums = field(field(field(root, "main")?, loc)?, "numbers")?
+    let df_all = field(nums, "decimalFormats-numberSystem-latn")?
+    let empty_pid = intern(mut prefixes, "")
+    let empty_sid = intern(mut suffixes, "")
+    let st: u64 = 0
+    while st < 2 {
+        let style_name = if st == 0 { "short" } else { "long" }
+        let df = field(field(df_all, style_name)?, "decimalFormat")?
+        let bi: u64 = 0
+        while bi < 17 {
+            let exp = bi + 3
+            let mag = pow10_u64(exp)
+            let other_raw = ""
+            let has_other = false
+            if json_opt_str(df, "${mag}-count-other") is .Some(s) {
+                other_raw = s.clone()
+                has_other = true
+            }
+            let ci: u64 = 0
+            while ci < 6 {
+                let key = "${mag}-count-${cat_name(ci)}"
+                let pat_raw = ""
+                let valid = false
+                if json_opt_str(df, key) is .Some(s) {
+                    pat_raw = s.clone()
+                    valid = true
+                } else if has_other {
+                    pat_raw = other_raw.clone()
+                    valid = true
+                }
+                if !valid {
+                    prefix_ids.push(empty_pid)
+                    suffix_ids.push(empty_sid)
+                    zeros.push(0)
+                    scales.push(0)
+                    ci += 1
+                    continue
+                }
+                let pat = unquote_pattern(pat_raw)
+                let first = first_placeholder(pat)
+                let n = pat.len()
+                if first >= n {
+                    prefix_ids.push(empty_pid)
+                    suffix_ids.push(empty_sid)
+                    zeros.push(0)
+                    scales.push(0)
+                    ci += 1
+                    continue
+                }
+                let last = last_placeholder(pat)
+                let z: u64 = 0
+                let k: u64 = first
+                while k < last {
+                    let ch = pat.byte(k)
+                    if ch == '0' || ch == '#' || ch == '@' {
+                        z += 1
+                    }
+                    k += 1
+                }
+                if z == 0 {
+                    prefix_ids.push(empty_pid)
+                    suffix_ids.push(empty_sid)
+                    zeros.push(0)
+                    scales.push(0)
+                    ci += 1
+                    continue
+                }
+                let prefix = if first > 0 { pat[0..first].clone() } else { "" }
+                let suffix = if last < n { pat[last..n].clone() } else { "" }
+                let pid = intern(mut prefixes, prefix)
+                let sid = intern(mut suffixes, suffix)
+                prefix_ids.push(pid)
+                suffix_ids.push(sid)
+                zeros.push(z)
+                scales.push(if exp + 1 >= z { exp + 1 - z } else { 0 })
+                ci += 1
+            }
+            bi += 1
+        }
+        st += 1
+    }
+}
+
+priv fn next_field(mut c: std.json.Cursor) -> Option<std.json.Field> fails { glotte.gen.Error } {
+    c.next_field() catch {
+        _ => fail .Bad
+    }
+}
+
+priv fn field_key(f: std.json.Field) -> str fails { glotte.gen.Error } {
+    std.json.key_str(f.key_raw) catch {
+        _ => fail .Bad
+    }
+}
+
+priv fn collect_unit_ids(units: std.json.Cursor, mut ids: Vec<str>) fails { glotte.gen.Error } {
+    for sn in ["long", "short"] {
+        let st = field(units, sn)?
+        let it = st
+        loop {
+            let nf = next_field(mut it)?
+            let .Some(f) = nf else { break }
+            let key = field_key(f)?
+            let has_other = f.value.get_field("unitPattern-count-other") catch {
+                _ => fail .Bad
+            }
+            if has_other is .Some(_) {
+                let exists = false
+                let i: u64 = 0
+                while i < ids.len() {
+                    if ids[i] == key {
+                        exists = true
+                    }
+                    i += 1
+                }
+                if !exists {
+                    ids.push(key.clone())
+                }
+            }
+        }
+    }
+}
+
+priv fn unit_raw(entry_opt: Option<std.json.Cursor>, cat: u64) -> Option<str> {
+    if entry_opt is .Some(entry) {
+        if json_opt_str(entry, "unitPattern-count-${cat_name(cat)}") is .Some(s) {
+            return .Some(s)
+        }
+        if json_opt_str(entry, "unitPattern-count-other") is .Some(s) {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+priv fn read_units(
+    ctx: glotte.gen.Context,
+    loc: str,
+    ids: Vec<str>,
+    mut prefixes: Vec<str>,
+    mut suffixes: Vec<str>,
+    mut prefix_ids: Vec<u64>,
+    mut suffix_ids: Vec<u64>,
+    mut has_nums: Vec<u64>,
+) needs { std.sys.Fs } fails { glotte.gen.Error } {
+    let path = "${ctx.cldr_root}/cldr-units-full/main/${loc}/units.json"
+    let raw = glotte.gen.read_text(path)?
+    let bytes = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let units = field(field(field(root, "main")?, loc)?, "units")?
+    let long_c = field(units, "long")?
+    let short_c = field(units, "short")?
+    let empty_pid = intern(mut prefixes, "")
+    let empty_sid = intern(mut suffixes, "")
+    let ui: u64 = 0
+    while ui < ids.len() {
+        let uid = ids[ui]
+        let long_e = long_c.get_field(uid) catch {
+            _ => fail .Bad
+        }
+        let short_e = short_c.get_field(uid) catch {
+            _ => fail .Bad
+        }
+        let st: u64 = 0
+        while st < 2 {
+            let ci: u64 = 0
+            while ci < 6 {
+                let chosen = if st == 0 {
+                    unit_raw(short_e, ci)
+                } else {
+                    unit_raw(long_e, ci)
+                }
+                if chosen is .Some(raw_pat) {
+                    let pat = unquote_pattern(raw_pat)
+                    let pos = pat.find("{0}") catch {
+                        _ => pat.len()
+                    }
+                    if pos >= pat.len() {
+                        let pid = intern(mut prefixes, pat)
+                        prefix_ids.push(pid)
+                        suffix_ids.push(empty_sid)
+                        has_nums.push(0)
+                    } else {
+                        let pre = if pos > 0 { pat[0..pos].clone() } else { "" }
+                        let suf = pat[pos + 3..pat.len()].clone()
+                        let pid = intern(mut prefixes, pre)
+                        let sid = intern(mut suffixes, suf)
+                        prefix_ids.push(pid)
+                        suffix_ids.push(sid)
+                        has_nums.push(1)
+                    }
+                } else {
+                    prefix_ids.push(empty_pid)
+                    suffix_ids.push(empty_sid)
+                    has_nums.push(1)
+                }
+                ci += 1
+            }
+            st += 1
+        }
+        ui += 1
+    }
+}
+
+priv fn emit_unit_lookup(mut out: std.bytes.Bytes, ids: Vec<str>) {
+    out.push_str("/// Unit index+1 for a unit identifier like \"length-kilometer\", or 0 when unknown.\n")
+    out.push_str("pub fn unit_lookup(id: str) -> u64 {\n")
+    let i: u64 = 0
+    while i < ids.len() {
+        out.push_str("    if id == ")
+        emit_str(mut out, ids[i])
+        out.push_str(" {\n        return ${i + 1}\n    }\n")
+        i += 1
+    }
+    out.push_str("    0\n}\n\n")
+}
+
 priv fn emit_footer(
     mut out: std.bytes.Bytes,
     rows: Vec<Row>,
     digits: Vec<str>,
+    prefixes: Vec<str>,
+    suffixes: Vec<str>,
+    comp_pids: Vec<u64>,
+    comp_sids: Vec<u64>,
+    comp_zeros: Vec<u64>,
+    comp_scales: Vec<u64>,
+    unit_ids: Vec<str>,
+    unit_prefixes: Vec<str>,
+    unit_suffixes: Vec<str>,
+    unit_pids: Vec<u64>,
+    unit_sids: Vec<u64>,
+    unit_has: Vec<u64>,
 ) {
     emit_lang_fn(mut out, rows)
+    out.push_str("pub const LOCALE_COUNT: u64 = ${rows.len()}\n")
+    out.push_str("pub const COMPACT_BUCKETS: u64 = 17\n")
+    out.push_str("pub const UNIT_COUNT: u64 = ${unit_ids.len()}\n\n")
     let dec: Vec<str> = []
     let grp: Vec<str> = []
     let minus: Vec<str> = []
@@ -409,28 +700,92 @@ priv fn emit_footer(
         cmx.push(r.meta.currency_max_fraction.to_u64())
     }
     out.push_str("pub fn system_row(locale: u64, native: bool) -> u64 {\n    if native { locale * 2 + 1 } else { locale * 2 }\n}\n\n")
-    emit_str_fn(mut out, "decimal_sep", dec, ".")
-    emit_str_fn(mut out, "group_sep", grp, ",")
-    emit_str_fn(mut out, "minus_sign", minus, "-")
-    emit_str_fn(mut out, "plus_sign", plus, "+")
-    emit_str_fn(mut out, "infinity", inf, "∞")
-    emit_str_fn(mut out, "nan_str", nan_s, "NaN")
-    emit_str_fn(mut out, "percent_prefix", pp, "")
-    emit_str_fn(mut out, "percent_suffix", ps, "%")
-    emit_u64_fn(mut out, "digits_index", didx, 0)
-    emit_u64_fn(mut out, "group_primary", gp, 3)
-    emit_u64_fn(mut out, "group_secondary", gs, 3)
-    emit_u64_fn(mut out, "min_grouping_digits", mgd, 1)
-    emit_str_fn(mut out, "currency_prefix", cp, "")
-    emit_str_fn(mut out, "currency_suffix", cs, "")
-    emit_bool_fn(mut out, "currency_code_before", cb, true)
-    emit_u64_fn(mut out, "currency_min_fraction", cmn, 2)
-    emit_u64_fn(mut out, "currency_max_fraction", cmx, 2)
-    emit_digit_fn(mut out, "latn_digit", digits, 0)
-    emit_digit_fn(mut out, "arab_digit", digits, 10)
+    emit_str_array(mut out, "DECIMAL_SEP", dec)
+    emit_str_array(mut out, "GROUP_SEP", grp)
+    emit_str_array(mut out, "MINUS_SIGN", minus)
+    emit_str_array(mut out, "PLUS_SIGN", plus)
+    emit_str_array(mut out, "INFINITY", inf)
+    emit_str_array(mut out, "NAN_STR", nan_s)
+    emit_str_array(mut out, "PERCENT_PREFIX", pp)
+    emit_str_array(mut out, "PERCENT_SUFFIX", ps)
+    emit_u64_array(mut out, "DIGITS_INDEX", didx)
+    emit_u64_array(mut out, "GROUP_PRIMARY", gp)
+    emit_u64_array(mut out, "GROUP_SECONDARY", gs)
+    emit_u64_array(mut out, "MIN_GROUPING_DIGITS", mgd)
+    emit_str_array(mut out, "CURRENCY_PREFIX", cp)
+    emit_str_array(mut out, "CURRENCY_SUFFIX", cs)
+    let cb_u: Vec<u64> = []
+    for b in cb {
+        cb_u.push(if b { 1 } else { 0 })
+    }
+    emit_u64_array(mut out, "CURRENCY_CODE_BEFORE", cb_u)
+    emit_u64_array(mut out, "CURRENCY_MIN_FRACTION", cmn)
+    emit_u64_array(mut out, "CURRENCY_MAX_FRACTION", cmx)
+    let latn: Vec<str> = []
+    let arab: Vec<str> = []
+    let di: u64 = 0
+    while di < 10 {
+        latn.push(digits[di].clone())
+        arab.push(digits[10 + di].clone())
+        di += 1
+    }
+    emit_str_array(mut out, "LATN_DIGITS", latn)
+    emit_str_array(mut out, "ARAB_DIGITS", arab)
+
+    out.push_str("pub fn decimal_sep(i: u64) -> str {\n    if i < DECIMAL_SEP.len() { DECIMAL_SEP[i] } else { \".\" }\n}\n\n")
+    out.push_str("pub fn group_sep(i: u64) -> str {\n    if i < GROUP_SEP.len() { GROUP_SEP[i] } else { \",\" }\n}\n\n")
+    out.push_str("pub fn minus_sign(i: u64) -> str {\n    if i < MINUS_SIGN.len() { MINUS_SIGN[i] } else { \"-\" }\n}\n\n")
+    out.push_str("pub fn plus_sign(i: u64) -> str {\n    if i < PLUS_SIGN.len() { PLUS_SIGN[i] } else { \"+\" }\n}\n\n")
+    out.push_str("pub fn infinity(i: u64) -> str {\n    if i < INFINITY.len() { INFINITY[i] } else { \"∞\" }\n}\n\n")
+    out.push_str("pub fn nan_str(i: u64) -> str {\n    if i < NAN_STR.len() { NAN_STR[i] } else { \"NaN\" }\n}\n\n")
+    out.push_str("pub fn percent_prefix(i: u64) -> str {\n    if i < PERCENT_PREFIX.len() { PERCENT_PREFIX[i] } else { \"\" }\n}\n\n")
+    out.push_str("pub fn percent_suffix(i: u64) -> str {\n    if i < PERCENT_SUFFIX.len() { PERCENT_SUFFIX[i] } else { \"%\" }\n}\n\n")
+    out.push_str("pub fn digits_index(i: u64) -> u64 {\n    if i < DIGITS_INDEX.len() { DIGITS_INDEX[i] } else { 0 }\n}\n\n")
+    out.push_str("pub fn group_primary(i: u64) -> u64 {\n    if i < GROUP_PRIMARY.len() { GROUP_PRIMARY[i] } else { 3 }\n}\n\n")
+    out.push_str("pub fn group_secondary(i: u64) -> u64 {\n    if i < GROUP_SECONDARY.len() { GROUP_SECONDARY[i] } else { 3 }\n}\n\n")
+    out.push_str("pub fn min_grouping_digits(i: u64) -> u64 {\n    if i < MIN_GROUPING_DIGITS.len() { MIN_GROUPING_DIGITS[i] } else { 1 }\n}\n\n")
+    out.push_str("pub fn currency_prefix(i: u64) -> str {\n    if i < CURRENCY_PREFIX.len() { CURRENCY_PREFIX[i] } else { \"\" }\n}\n\n")
+    out.push_str("pub fn currency_suffix(i: u64) -> str {\n    if i < CURRENCY_SUFFIX.len() { CURRENCY_SUFFIX[i] } else { \"\" }\n}\n\n")
+    out.push_str("pub fn currency_code_before(i: u64) -> bool {\n    if i < CURRENCY_CODE_BEFORE.len() { CURRENCY_CODE_BEFORE[i] != 0 } else { true }\n}\n\n")
+    out.push_str("pub fn currency_min_fraction(i: u64) -> u64 {\n    if i < CURRENCY_MIN_FRACTION.len() { CURRENCY_MIN_FRACTION[i] } else { 2 }\n}\n\n")
+    out.push_str("pub fn currency_max_fraction(i: u64) -> u64 {\n    if i < CURRENCY_MAX_FRACTION.len() { CURRENCY_MAX_FRACTION[i] } else { 2 }\n}\n\n")
     out.push_str("pub fn digit(row: u64, d: u8) -> str {\n")
-    out.push_str("    if digits_index(row) == 1 { arab_digit(d) } else { latn_digit(d) }\n}\n\n")
-    out.push_str("pub fn schema_version() -> u64 {\n    2\n}\n")
+    out.push_str("    let dd = if d < 10 { d.to_u64() } else { 0 }\n")
+    out.push_str("    if digits_index(row) == 1 { ARAB_DIGITS[dd] } else { LATN_DIGITS[dd] }\n}\n\n")
+
+    emit_str_array(mut out, "COMPACT_PREFIXES", prefixes)
+    emit_str_array(mut out, "COMPACT_SUFFIXES", suffixes)
+    emit_u64_array(mut out, "COMPACT_PREFIX_ID", comp_pids)
+    emit_u64_array(mut out, "COMPACT_SUFFIX_ID", comp_sids)
+    emit_u64_array(mut out, "COMPACT_ZEROS", comp_zeros)
+    emit_u64_array(mut out, "COMPACT_SCALE", comp_scales)
+    out.push_str("pub struct CompactPattern {\n    pub zeros: u64,\n    pub scale: u64,\n    pub prefix: str,\n    pub suffix: str,\n}\n\n")
+    out.push_str("pub fn compact_pattern(locale: u64, long: bool, bucket: u64, cat: u64) -> CompactPattern {\n")
+    out.push_str("    if locale >= LOCALE_COUNT || bucket >= COMPACT_BUCKETS {\n")
+    out.push_str("        return CompactPattern { zeros: 0, scale: 0, prefix: \"\", suffix: \"\" }\n    }\n")
+    out.push_str("    let c = if cat < 6 { cat } else { 5 }\n")
+    out.push_str("    let st = if long { 1 } else { 0 }\n")
+    out.push_str("    let i = (((locale * 2 + st) * COMPACT_BUCKETS + bucket) * 6 + c)\n")
+    out.push_str("    CompactPattern { zeros: COMPACT_ZEROS[i], scale: COMPACT_SCALE[i], prefix: COMPACT_PREFIXES[COMPACT_PREFIX_ID[i]], suffix: COMPACT_SUFFIXES[COMPACT_SUFFIX_ID[i]] }\n")
+    out.push_str("}\n\n")
+
+    emit_str_array(mut out, "UNIT_IDS", unit_ids)
+    emit_str_array(mut out, "UNIT_PREFIXES", unit_prefixes)
+    emit_str_array(mut out, "UNIT_SUFFIXES", unit_suffixes)
+    emit_u64_array(mut out, "UNIT_PREFIX_ID", unit_pids)
+    emit_u64_array(mut out, "UNIT_SUFFIX_ID", unit_sids)
+    emit_u64_array(mut out, "UNIT_HAS_NUM", unit_has)
+    emit_unit_lookup(mut out, unit_ids)
+    out.push_str("pub struct UnitPattern {\n    pub prefix: str,\n    pub suffix: str,\n    pub has_number: bool,\n}\n\n")
+    out.push_str("pub fn unit_pattern(code: u64, locale: u64, long: bool, cat: u64) -> UnitPattern {\n")
+    out.push_str("    if code == 0 || code > UNIT_COUNT {\n        return UnitPattern { prefix: \"\", suffix: \"\", has_number: true }\n    }\n")
+    out.push_str("    let l = if locale < LOCALE_COUNT { locale } else { 0 }\n")
+    out.push_str("    let c = if cat < 6 { cat } else { 5 }\n")
+    out.push_str("    let st = if long { 1 } else { 0 }\n")
+    out.push_str("    let i = (((l * UNIT_COUNT + (code - 1)) * 2 + st) * 6 + c)\n")
+    out.push_str("    UnitPattern { prefix: UNIT_PREFIXES[UNIT_PREFIX_ID[i]], suffix: UNIT_SUFFIXES[UNIT_SUFFIX_ID[i]], has_number: UNIT_HAS_NUM[i] != 0 }\n")
+    out.push_str("}\n\n")
+    out.push_str("pub fn schema_version() -> u64 {\n    3\n}\n")
 }
 
 /// Generate the num tables into the data package. Returns a report line.
@@ -440,10 +795,50 @@ pub fn generate(ctx: glotte.gen.Context) -> str needs { std.sys.Fs } fails { glo
     for loc in ctx.locales {
         rows.push(read_locale(ctx, loc)?)
     }
-    let out = std.bytes.Bytes.with_capacity(8192)
+    let prefixes: Vec<str> = []
+    let suffixes: Vec<str> = []
+    let comp_pids: Vec<u64> = []
+    let comp_sids: Vec<u64> = []
+    let comp_zeros: Vec<u64> = []
+    let comp_scales: Vec<u64> = []
+    for loc in ctx.locales {
+        read_compact(ctx, loc, mut prefixes, mut suffixes, mut comp_pids, mut comp_sids, mut comp_zeros, mut comp_scales)?
+    }
+    let unit_ids: Vec<str> = []
+    let first_path = "${ctx.cldr_root}/cldr-units-full/main/${ctx.locales[0]}/units.json"
+    let raw0 = glotte.gen.read_text(first_path)?
+    let bytes0 = std.bytes.of_str(raw0)
+    let root0 = std.json.Cursor.new(bytes0.view_of())
+    let units0 = field(field(field(root0, "main")?, ctx.locales[0])?, "units")?
+    collect_unit_ids(units0, mut unit_ids)?
+    let unit_prefixes: Vec<str> = []
+    let unit_suffixes: Vec<str> = []
+    let unit_pids: Vec<u64> = []
+    let unit_sids: Vec<u64> = []
+    let unit_has: Vec<u64> = []
+    for loc in ctx.locales {
+        read_units(ctx, loc, unit_ids, mut unit_prefixes, mut unit_suffixes, mut unit_pids, mut unit_sids, mut unit_has)?
+    }
+    let out = std.bytes.Bytes.with_capacity(65536)
     out.push_str("// Generated by glotte.gen.num from vendored CLDR data. Do not edit.\n")
     out.push_str("namespace glotte.data.num\n\n")
-    emit_footer(mut out, rows, digit_strings)
+    emit_footer(
+        mut out,
+        rows,
+        digit_strings,
+        prefixes,
+        suffixes,
+        comp_pids,
+        comp_sids,
+        comp_zeros,
+        comp_scales,
+        unit_ids,
+        unit_prefixes,
+        unit_suffixes,
+        unit_pids,
+        unit_sids,
+        unit_has,
+    )
     let path = "${ctx.out_root}/num_data.blood"
     glotte.gen.write_text(path, out.to_str() ?? "")?
     "num: generated ${ctx.locales.len()} locales"

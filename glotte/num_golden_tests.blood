@@ -130,3 +130,91 @@ test "golden scientific carry and fraction options" {
     let s3 = NumberOptions { style: .Scientific, min_fraction: 2, max_fraction: 2 }
     assert gfmt("1.5", "en", s3) == "1.50E0"
 }
+
+test "golden compact short all locales" {
+    let c = NumberOptions { style: .Compact }
+    assert format_i64_str(1000, gloc("en"), c) == "1K"
+    assert format_i64_str(12000, gloc("en"), c) == "12K"
+    assert format_i64_str(1200000, gloc("en"), c) == "1.2M"
+    assert format_i64_str(1200000000, gloc("en"), c) == "1.2B"
+
+    assert format_i64_str(1000, gloc("fr"), c) == "1\u{a0}k"
+    assert format_i64_str(12000, gloc("fr"), c) == "12\u{a0}k"
+    assert format_i64_str(1200000, gloc("fr"), c) == "1,2\u{a0}M"
+    assert format_i64_str(1200000000, gloc("fr"), c) == "1,2\u{a0}Md"
+
+    assert format_i64_str(1000, gloc("ar"), c) == "\u{661}\u{a0}ألف"
+    assert format_i64_str(12000, gloc("ar"), c) == "\u{661}\u{662}\u{a0}ألف"
+    assert format_i64_str(1200000, gloc("ar"), c) == "\u{661}\u{66b}\u{662}\u{a0}مليون"
+    assert format_i64_str(1200000000, gloc("ar"), c) == "\u{661}\u{66b}\u{662}\u{a0}مليار"
+
+    assert format_i64_str(1000, gloc("ja"), c) == "1,000"
+    assert format_i64_str(12000, gloc("ja"), c) == "1.2万"
+    assert format_i64_str(1200000, gloc("ja"), c) == "120万"
+    assert format_i64_str(1200000000, gloc("ja"), c) == "12億"
+
+    assert format_i64_str(1000, gloc("ru"), c) == "1\u{a0}тыс."
+    assert format_i64_str(12000, gloc("ru"), c) == "12\u{a0}тыс."
+    assert format_i64_str(1200000, gloc("ru"), c) == "1,2\u{a0}млн"
+    assert format_i64_str(1200000000, gloc("ru"), c) == "1,2\u{a0}млрд"
+}
+
+test "golden compact long and options" {
+    let cl = NumberOptions { style: .Compact, compact_long: true }
+    assert format_i64_str(1200000, gloc("en"), cl) == "1.2 million"
+    assert format_i64_str(1200000, gloc("fr"), cl) == "1,2 million"
+    assert format_i64_str(1200000, gloc("ru"), cl) == "1,2 миллиона"
+    assert format_i64_str(1200000000, gloc("ar"), cl) == "\u{661}\u{66b}\u{662} مليار"
+    let c = NumberOptions { style: .Compact }
+    let c0 = NumberOptions { style: .Compact, max_fraction: 0 }
+    assert format_i64_str(1200000, gloc("en"), c0) == "1M"
+    let c2 = NumberOptions { style: .Compact, max_fraction: 2 }
+    assert format_i64_str(1234567, gloc("en"), c2) == "1.23M"
+    assert format_i64_str(999999, gloc("en"), c) == "1M"
+    assert format_i64_str(9999999, gloc("en"), c) == "10M"
+    let cs = NumberOptions { style: .Compact, compact_long: true }
+    assert format_i64_str(12000, gloc("ru"), cs) == "12 тысяч"
+}
+
+test "golden unit lengths en" {
+    let o = NumberOptions {}
+    assert format_str(gdec("5"), gloc("en"), with_unit(o, "length-kilometer")) == "5 km"
+    assert format_str(gdec("1"), gloc("en"), with_unit_long(o, "length-kilometer")) == "1 kilometer"
+    assert format_str(gdec("5"), gloc("en"), with_unit_long(o, "length-kilometer")) == "5 kilometers"
+    assert format_str(gdec("1"), gloc("en"), with_unit_long(o, "duration-hour")) == "1 hour"
+    assert format_str(gdec("5"), gloc("en"), with_unit_long(o, "duration-hour")) == "5 hours"
+    assert format_str(gdec("1"), gloc("en"), with_unit_long(o, "mass-kilogram")) == "1 kilogram"
+    assert format_str(gdec("5"), gloc("en"), with_unit_long(o, "mass-kilogram")) == "5 kilograms"
+    let out = std.bytes.Bytes.with_capacity(32)
+    format_unit(gdec("5"), gloc("en"), o, "length-kilometer", mut out)
+    assert (out.to_str() ?? "") == "5 km"
+}
+
+test "golden unit lengths fr, ar, ja, ru" {
+    let o = NumberOptions {}
+    assert format_str(gdec("1"), gloc("fr"), with_unit_long(o, "length-kilometer")) == "1\u{a0}kilomètre"
+    assert format_str(gdec("5"), gloc("fr"), with_unit_long(o, "length-kilometer")) == "5\u{a0}kilomètres"
+    assert format_str(gdec("5"), gloc("fr"), with_unit(o, "length-kilometer")) == "5\u{202f}km"
+    assert format_str(gdec("5"), gloc("fr"), with_unit_long(o, "duration-hour")) == "5\u{a0}heures"
+    assert format_str(gdec("5"), gloc("fr"), with_unit_long(o, "mass-kilogram")) == "5\u{a0}kilogrammes"
+
+    assert format_str(gdec("5"), gloc("ar"), with_unit(o, "length-kilometer")) == "٥ كم"
+    assert format_str(gdec("1"), gloc("ar"), with_unit_long(o, "length-kilometer")) == "١ كيلومتر"
+    assert format_str(gdec("5"), gloc("ar"), with_unit_long(o, "length-kilometer")) == "٥ كيلومترات"
+    assert format_str(gdec("1"), gloc("ar"), with_unit_long(o, "duration-hour")) == "ساعة"
+    assert format_str(gdec("5"), gloc("ar"), with_unit_long(o, "duration-hour")) == "٥ ساعات"
+    assert format_str(gdec("5"), gloc("ar"), with_unit_long(o, "mass-kilogram")) == "٥ كيلوغرام"
+
+    assert format_str(gdec("5"), gloc("ja"), with_unit(o, "length-kilometer")) == "5 km"
+    assert format_str(gdec("5"), gloc("ja"), with_unit_long(o, "length-kilometer")) == "5 キロメートル"
+    assert format_str(gdec("1"), gloc("ja"), with_unit_long(o, "duration-hour")) == "1 時間"
+    assert format_str(gdec("1"), gloc("ja"), with_unit_long(o, "mass-kilogram")) == "1 キログラム"
+
+    assert format_str(gdec("1"), gloc("ru"), with_unit_long(o, "length-kilometer")) == "1 километр"
+    assert format_str(gdec("2"), gloc("ru"), with_unit_long(o, "length-kilometer")) == "2 километра"
+    assert format_str(gdec("5"), gloc("ru"), with_unit_long(o, "length-kilometer")) == "5 километров"
+    assert format_str(gdec("1"), gloc("ru"), with_unit_long(o, "duration-hour")) == "1 час"
+    assert format_str(gdec("5"), gloc("ru"), with_unit_long(o, "duration-hour")) == "5 часов"
+    assert format_str(gdec("1"), gloc("ru"), with_unit_long(o, "mass-kilogram")) == "1 килограмм"
+    assert format_str(gdec("5"), gloc("ru"), with_unit_long(o, "mass-kilogram")) == "5 килограмм"
+}

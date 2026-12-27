@@ -1,0 +1,40 @@
+namespace glotte.bench
+
+pub fn bench_collate_compare(mut b: std.perf.Bencher) -> u64 {
+    let c = glotte.collate.root()
+    let xs: [str] = ["Apple", "apple", "banana", "Éclair", "eclair", "zebra", "straße", "strasse", "a10", "a2", "äpfel", "apfel"]
+    let n = xs.len()
+    let acc: u64 = 0u64
+    while b.step() {
+        let i: u64 = 0
+        while i < n {
+            let j: u64 = 0
+            while j < n {
+                let r = glotte.collate.compare(c, xs[i], xs[j])
+                if r == .Less {
+                    acc = acc.wrapping_add(1)
+                }
+                j += 1
+            }
+            i += 1
+        }
+    }
+    acc
+}
+
+pub fn bench_collate_sort_key(mut b: std.perf.Bencher) -> u64 {
+    let c = glotte.collate.root()
+    let xs: [str] = ["Apple", "apple", "banana", "Éclair", "eclair", "zebra", "straße", "strasse", "a10", "a2", "äpfel", "apfel"]
+    let key = std.bytes.Bytes.with_capacity(64)
+    let n = xs.len()
+    let acc: u64 = 0u64
+    while b.step() {
+        let i: u64 = 0
+        while i < n {
+            glotte.collate.sort_key(c, xs[i], mut key)
+            acc = acc.wrapping_add(key.len())
+            i += 1
+        }
+    }
+    acc
+}

@@ -353,3 +353,162 @@ test "time unknown skeleton" {
     assert !ok
     assert out.len() == 0
 }
+
+priv fn zone_fmt(tag: str, zone: str, offset: i32, style: ZoneStyle) -> str {
+    let out = std.bytes.Bytes.new()
+    let _ok = format_zone(zone, offset, loc(tag), style, mut out)
+    out.to_str() ?? ""
+}
+
+priv fn zdt(when: std.time.DateTime, tag: str, zone: str, offset: i32, skeleton: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let ok = format_datetime(when, zone, offset, loc(tag), skeleton, mut out)
+    if !ok {
+        return "!miss"
+    }
+    out.to_str() ?? ""
+}
+
+priv fn pat_fmt(when: std.time.DateTime, tag: str, zone: str, offset: i32, pattern: str) -> str {
+    let out = std.bytes.Bytes.new()
+    format_pattern(when, zone, offset, loc(tag), pattern, mut out)
+    out.to_str() ?? ""
+}
+
+test "zone long names" {
+    assert zone_fmt("en", "America/New_York", -300, .Long) == "Eastern Standard Time"
+    assert zone_fmt("fr", "America/New_York", 60, .Long) == "heure normale de l’Est nord-américain"
+    assert zone_fmt("ar", "America/New_York", -300, .Long) == "التوقيت الرسمي الشرقي لأمريكا الشمالية"
+    assert zone_fmt("ja", "America/New_York", -300, .Long) == "米国東部標準時"
+    assert zone_fmt("ru", "America/New_York", -300, .Long) == "Восточная Америка, стандартное время"
+    assert zone_fmt("en", "Europe/Paris", 60, .Long) == "Central European Standard Time"
+    assert zone_fmt("fr", "Europe/Paris", 60, .Long) == "heure normale d’Europe centrale"
+    assert zone_fmt("ar", "Europe/Paris", 60, .Long) == "توقيت وسط أوروبا الرسمي"
+    assert zone_fmt("ja", "Europe/Paris", 60, .Long) == "中央ヨーロッパ標準時"
+    assert zone_fmt("ru", "Europe/Paris", 60, .Long) == "Центральная Европа, стандартное время"
+    assert zone_fmt("en", "Asia/Tokyo", 540, .Long) == "Japan Standard Time"
+    assert zone_fmt("fr", "Asia/Tokyo", 540, .Long) == "heure normale du Japon"
+    assert zone_fmt("ar", "Asia/Tokyo", 540, .Long) == "توقيت اليابان الرسمي"
+    assert zone_fmt("ja", "Asia/Tokyo", 540, .Long) == "日本標準時"
+    assert zone_fmt("ru", "Asia/Tokyo", 540, .Long) == "Япония, стандартное время"
+}
+
+test "zone short names and fallback" {
+    assert zone_fmt("en", "America/New_York", -300, .Short) == "EST"
+    assert zone_fmt("ja", "Asia/Tokyo", 540, .Short) == "JST"
+    assert zone_fmt("fr", "America/New_York", -300, .Short) == "heure normale de l’Est nord-américain"
+    assert zone_fmt("en", "Europe/Paris", 60, .Short) == "Central European Standard Time"
+    assert zone_fmt("en", "Etc/UTC", 0, .Long) == "Coordinated Universal Time"
+    assert zone_fmt("en", "Etc/UTC", 0, .Short) == "UTC"
+    assert zone_fmt("fr", "Etc/UTC", 0, .Long) == "temps universel coordonné"
+    assert zone_fmt("fr", "Etc/UTC", 0, .Short) == "TU"
+}
+
+test "zone offset formatting" {
+    assert zone_fmt("en", "Atlantis/Nowhere", -300, .Long) == "GMT-5"
+    assert zone_fmt("fr", "Atlantis/Nowhere", -300, .Long) == "UTC−5"
+    assert zone_fmt("en", "Atlantis/Nowhere", 330, .Long) == "GMT+5:30"
+    assert zone_fmt("en", "Atlantis/Nowhere", 0, .Long) == "GMT"
+    assert zone_fmt("fr", "Atlantis/Nowhere", 0, .Long) == "UTC"
+    assert zone_fmt("ar", "Atlantis/Nowhere", 0, .Long) == "غرينتش"
+    assert zone_fmt("ar", "Atlantis/Nowhere", -300, .Short) == "غرينتش-5"
+    assert zone_fmt("ja", "Atlantis/Nowhere", 540, .Offset) == "GMT+9"
+    assert zone_fmt("en", "America/New_York", -300, .Offset) == "GMT-5"
+    assert zone_fmt("fr", "America/New_York", 60, .Offset) == "UTC+1"
+}
+
+test "format_datetime includes zone from skeleton" {
+    let when = std.time.DateTime { date: d(), time: std.time.TimeOfDay { hour: 14, minute: 5, second: 0, nano: 0 } }
+    assert zdt(when, "en", "America/New_York", -300, "Hmv") == "14:05 EST"
+    assert zdt(when, "fr", "America/New_York", -300, "Hmv") == "14:05 heure normale de l’Est nord-américain"
+    assert zdt(when, "ar", "America/New_York", -300, "Hmv") == "14:05 التوقيت الرسمي الشرقي لأمريكا الشمالية"
+    assert zdt(when, "ja", "America/New_York", -300, "Hmv") == "14:05 米国東部標準時"
+    assert zdt(when, "ru", "America/New_York", -300, "Hmv") == "14:05 Восточная Америка, стандартное время"
+    assert zdt(when, "en", "Asia/Tokyo", 540, "Hmv") == "14:05 Japan Standard Time"
+    assert zdt(when, "en", "America/New_York", -300, "Hm") == "14:05"
+    assert zdt(when, "en", "America/New_York", -300, "noSuchSkeleton") == "!miss"
+}
+
+test "format_pattern zone fields" {
+    let when = std.time.DateTime { date: d(), time: std.time.TimeOfDay { hour: 14, minute: 5, second: 0, nano: 0 } }
+    assert pat_fmt(when, "en", "America/New_York", -300, "HH:mm zzzz") == "14:05 Eastern Standard Time"
+    assert pat_fmt(when, "en", "America/New_York", -300, "HH:mm z") == "14:05 EST"
+    assert pat_fmt(when, "en", "America/New_York", -300, "HH:mm v") == "14:05 EST"
+    assert pat_fmt(when, "en", "Asia/Tokyo", 540, "HH:mm vvvv") == "14:05 Japan Standard Time"
+    assert pat_fmt(when, "en", "Atlantis/Nowhere", -300, "HH:mm z") == "14:05 GMT-5"
+    assert pat_fmt(when, "fr", "Atlantis/Nowhere", -300, "HH:mm X") == "14:05 UTC−5"
+}
+
+priv fn cldr_zone_mzone(text: str, zone: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    let supp = root.field("supplemental") catch { _ => return "" }
+    let mzs = supp.field("metaZones") catch { _ => return "" }
+    let info = mzs.field("metazoneInfo") catch { _ => return "" }
+    let cur = info.field("timezone") catch { _ => return "" }
+    let parts = zone.split("/")
+    let i: u64 = 0
+    while i < parts.len() {
+        let next = cur.field(parts[i]) catch { _ => return "" }
+        cur = next
+        i += 1
+    }
+    let arr = cur
+    let chosen = ""
+    loop {
+        let maybe = arr.next_elem() catch { _ => .None }
+        let .Some(el) = maybe else { break }
+        let um = el.field("usesMetazone") catch { _ => continue }
+        let mz = um.field("_mzone") catch { _ => continue }
+        let s = mz.as_str() catch { _ => continue }
+        if !s.is_empty() {
+            chosen = s.clone()
+        }
+    }
+    chosen
+}
+
+priv fn cldr_metazone_name(text: str, loc_tag: str, mzone: str, width: str, kind: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    let main = root.field("main") catch { _ => return "" }
+    let lc = main.field(loc_tag) catch { _ => return "" }
+    let dates = lc.field("dates") catch { _ => return "" }
+    let tzn = dates.field("timeZoneNames") catch { _ => return "" }
+    let mzs = tzn.field("metazone") catch { _ => return "" }
+    let mz = mzs.field(mzone) catch { _ => return "" }
+    let w = mz.field(width) catch { _ => return "" }
+    let k = w.field(kind) catch { _ => return "" }
+    k.as_str() catch { _ => "" }
+}
+
+test "zone names match vendored CLDR" {
+    provide { std.sys.Host } {
+        let meta_text = std.sys.Fs.read_text("data/cldr/cldr-core/supplemental/metaZones.json") catch { _ => "" }
+        assert !meta_text.is_empty()
+        let locales: [str] = ["en", "fr", "ar", "ja", "ru"]
+        let zones: [str] = ["America/New_York", "Europe/Paris", "Asia/Tokyo"]
+        let checked: u64 = 0
+        for ltag in locales {
+            let tz_text = std.sys.Fs.read_text("data/cldr/cldr-dates-full/main/${ltag}/timeZoneNames.json") catch { _ => "" }
+            assert !tz_text.is_empty()
+            for zone in zones {
+                let mzone = cldr_zone_mzone(meta_text, zone)
+                assert !mzone.is_empty()
+                let expected = cldr_metazone_name(tz_text, ltag, mzone, "long", "standard")
+                let out = std.bytes.Bytes.new()
+                let ok = format_zone(zone, 0, loc(ltag), .Long, mut out)
+                assert ok
+                assert (out.to_str() ?? "") == expected
+                let short = cldr_metazone_name(tz_text, ltag, mzone, "short", "standard")
+                let short_expected = if short.is_empty() { expected } else { short }
+                let out_short = std.bytes.Bytes.new()
+                let ok_short = format_zone(zone, 0, loc(ltag), .Short, mut out_short)
+                assert ok_short
+                assert (out_short.to_str() ?? "") == short_expected
+                checked += 1
+            }
+        }
+        assert checked == 15
+    }
+}

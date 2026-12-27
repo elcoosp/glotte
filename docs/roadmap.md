@@ -6,7 +6,7 @@
 | M1 | Date + relative + list + tooling v1 | **Done** (time zones deferred: `pkg/time` needs `.Fs`) | [m1.md](milestones/m1.md) |
 | M2 | MessageFormat 2: compile-and-check | **Done** — official suite 462/462 | [m2.md](milestones/m2.md) |
 | M3 | Collation: UCA + sortkeys | **Done** — SHORT corpora 0 inversions | [m3.md](milestones/m3.md) |
-| M4 | Polish & extension | **Mostly done** — display names, date intervals, hour cycles, numeric collation, calendar guard; LSP/wasm size deferred | [m4.md](milestones/m4.md) |
+| M4 | Polish & extension | **Done** — display names, intervals, hour cycles, zones, numeric collation, tailorings, LSP, import-graph extract, wasm size | [m4.md](milestones/m4.md) |
 
 ## M0 — Foundations: locale + plural + num + pipeline (5 locales)
 
@@ -47,4 +47,5 @@
 
 - Display names (languages/regions/scripts/currencies), date intervals, hour cycles,
   numeric ordering, calendar guard.
-- Deferred: `glotte lsp`, import-graph extraction, wasm size verification.
+- LSP server (`glotte lsp`: hover + key completion), import-graph extraction (`extract --graph`),
+  wasm size verification (`docs/wasm-size.md`).

@@ -18,3 +18,33 @@ pub fn bench_locale_match_accept(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+pub fn bench_locale_canonicalize(mut b: std.perf.Bencher) -> u64 {
+    let base = locale_of("en-Latn-US-u-ca-gregory")
+    let acc: u64 = 0u64
+    while b.step() {
+        let c = glotte.locale.canonicalize(base)
+        acc = acc.wrapping_add(c.len.to_u64())
+    }
+    acc
+}
+
+pub fn bench_locale_canonicalize_base(mut b: std.perf.Bencher) -> u64 {
+    let base = locale_of("fr-CA")
+    let acc: u64 = 0u64
+    while b.step() {
+        let c = glotte.locale.canonicalize(base)
+        acc = acc.wrapping_add(c.len.to_u64())
+    }
+    acc
+}
+
+pub fn bench_locale_chain(mut b: std.perf.Bencher) -> u64 {
+    let base = locale_of("zh-Hant-TW")
+    let acc: u64 = 0u64
+    while b.step() {
+        let c = glotte.locale.chain(base)
+        acc = acc.wrapping_add(c.len())
+    }
+    acc
+}

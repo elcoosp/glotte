@@ -21,96 +21,102 @@ priv const AR_ORDINAL: [u8] = [5, 4, 0]
 priv const JA_ORDINAL: [u8] = [5, 4, 0]
 priv const RU_ORDINAL: [u8] = [5, 4, 0]
 
-priv fn lang_eq(tag: [u8; 48], lang_len: u64, code: str) -> bool {
-    if lang_len != code.len() {
-        return false
-    }
-    let i: u64 = 0
-    while i < lang_len {
-        let a = tag[i]
-        let b = code.byte(i)
-        let al = if a >= 65 && a <= 90 { a + 32 } else { a }
-        let bl = if b >= 65 && b <= 90 { b + 32 } else { b }
-        if al != bl {
-            return false
-        }
-        i += 1
-    }
-    true
-}
-
-/// Packed bytecode for a locale language tag and plural kind (0 cardinal, 1 ordinal).
-pub fn program(tag: [u8; 48], lang_len: u64, kind: u8) -> [u8] {
+/// Packed bytecode for a two-byte lowercase language code and plural kind (0 cardinal, 1 ordinal).
+pub fn program_code(code: u64, kind: u8) -> [u8] {
     if kind == 0 {
-        if lang_eq(tag, lang_len, "en") {
+        if code == 25966 {
             return EN_CARDINAL
         }
-        if lang_eq(tag, lang_len, "fr") {
+        if code == 26226 {
             return FR_CARDINAL
         }
-        if lang_eq(tag, lang_len, "ar") {
+        if code == 24946 {
             return AR_CARDINAL
         }
-        if lang_eq(tag, lang_len, "ja") {
+        if code == 27233 {
             return JA_CARDINAL
         }
-        if lang_eq(tag, lang_len, "ru") {
+        if code == 29301 {
             return RU_CARDINAL
         }
     } else {
-        if lang_eq(tag, lang_len, "en") {
+        if code == 25966 {
             return EN_ORDINAL
         }
-        if lang_eq(tag, lang_len, "fr") {
+        if code == 26226 {
             return FR_ORDINAL
         }
-        if lang_eq(tag, lang_len, "ar") {
+        if code == 24946 {
             return AR_ORDINAL
         }
-        if lang_eq(tag, lang_len, "ja") {
+        if code == 27233 {
             return JA_ORDINAL
         }
-        if lang_eq(tag, lang_len, "ru") {
+        if code == 29301 {
             return RU_ORDINAL
         }
     }
     EMPTY
 }
 
-/// Category mask for a locale language tag and plural kind.
-pub fn mask(tag: [u8; 48], lang_len: u64, kind: u8) -> u32 {
+/// Category mask for a two-byte lowercase language code and plural kind.
+pub fn mask_code(code: u64, kind: u8) -> u32 {
     if kind == 0 {
-        if lang_eq(tag, lang_len, "en") {
+        if code == 25966 {
             return 34
         }
-        if lang_eq(tag, lang_len, "fr") {
+        if code == 26226 {
             return 50
         }
-        if lang_eq(tag, lang_len, "ar") {
+        if code == 24946 {
             return 63
         }
-        if lang_eq(tag, lang_len, "ja") {
+        if code == 27233 {
             return 32
         }
-        if lang_eq(tag, lang_len, "ru") {
+        if code == 29301 {
             return 58
         }
     } else {
-        if lang_eq(tag, lang_len, "en") {
+        if code == 25966 {
             return 46
         }
-        if lang_eq(tag, lang_len, "fr") {
+        if code == 26226 {
             return 34
         }
-        if lang_eq(tag, lang_len, "ar") {
+        if code == 24946 {
             return 32
         }
-        if lang_eq(tag, lang_len, "ja") {
+        if code == 27233 {
             return 32
         }
-        if lang_eq(tag, lang_len, "ru") {
+        if code == 29301 {
             return 32
         }
     }
     BIT_OTHER
+}
+
+/// Packed bytecode for a locale language tag and plural kind (compatibility wrapper).
+pub fn program(tag: [u8; 48], lang_len: u64, kind: u8) -> [u8] {
+    if lang_len < 2 {
+        return EMPTY
+    }
+    let a = tag[0]
+    let b = tag[1]
+    let al = if a >= 65 && a <= 90 { a + 32 } else { a }
+    let bl = if b >= 65 && b <= 90 { b + 32 } else { b }
+    program_code(al.to_u64() * 256 + bl.to_u64(), kind)
+}
+
+/// Category mask for a locale language tag and plural kind (compatibility wrapper).
+pub fn mask(tag: [u8; 48], lang_len: u64, kind: u8) -> u32 {
+    if lang_len < 2 {
+        return BIT_OTHER
+    }
+    let a = tag[0]
+    let b = tag[1]
+    let al = if a >= 65 && a <= 90 { a + 32 } else { a }
+    let bl = if b >= 65 && b <= 90 { b + 32 } else { b }
+    mask_code(al.to_u64() * 256 + bl.to_u64(), kind)
 }

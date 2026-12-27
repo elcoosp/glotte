@@ -12,6 +12,182 @@ priv fn opt_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
     }
 }
 
+struct ZoneMetazone {
+    id: str,
+    mz: str,
+}
+
+priv fn collect_metazone_zones(c: std.json.Cursor, prefix: str, mut out: Vec<ZoneMetazone>) fails { glotte.gen.Error } {
+    let it = c
+    loop {
+        let maybe = it.next_field() catch {
+            _ => fail .Bad
+        }
+        let .Some(f) = maybe else { break }
+        let key = std.text.from_utf8_slice(f.key_raw) catch {
+            _ => fail .Bad
+        }
+        let path = if prefix.is_empty() { key.clone() } else { "${prefix}/${key}" }
+        let kind = f.value.kind() catch {
+            _ => fail .Bad
+        }
+        if kind is .Object {
+            collect_metazone_zones(f.value, path, mut out)?
+        } else if kind is .Array {
+            let chosen = latest_metazone(f.value)?
+            if !chosen.is_empty() {
+                out.push(ZoneMetazone { id: path.clone(), mz: chosen })
+            }
+        }
+    }
+}
+
+priv fn latest_metazone(arr: std.json.Cursor) -> str fails { glotte.gen.Error } {
+    let chosen = ""
+    let it = arr
+    loop {
+        let maybe = it.next_elem() catch {
+            _ => fail .Bad
+        }
+        let .Some(el) = maybe else { break }
+        let um = opt_field(el, "usesMetazone")
+        if um is .Some(u) {
+            let mz = get_text_or(u, "_mzone", "")
+            if !mz.is_empty() {
+                chosen = mz.clone()
+            }
+        }
+    }
+    chosen
+}
+
+priv fn push_six_names(long_opt: Option<std.json.Cursor>, short_opt: Option<std.json.Cursor>, mut out: Vec<str>) {
+    let kinds: [str] = ["standard", "generic", "daylight"]
+    for k in kinds {
+        let v = if long_opt is .Some(c) { get_text_or(c, k, "") } else { "" }
+        out.push(v)
+    }
+    for k in kinds {
+        let v = if short_opt is .Some(c) { get_text_or(c, k, "") } else { "" }
+        out.push(v)
+    }
+}
+
+priv fn collect_metazone_name_entries(c: std.json.Cursor, mut out: Vec<str>) fails { glotte.gen.Error } {
+    let it = c
+    loop {
+        let maybe = it.next_field() catch {
+            _ => fail .Bad
+        }
+        let .Some(f) = maybe else { break }
+        let key = std.text.from_utf8_slice(f.key_raw) catch {
+            _ => fail .Bad
+        }
+        let lo = opt_field(f.value, "long")
+        let sh = opt_field(f.value, "short")
+        out.push(key.clone())
+        push_six_names(lo, sh, mut out)
+    }
+}
+
+priv fn collect_zone_name_entries(c: std.json.Cursor, prefix: str, mut out: Vec<str>) fails { glotte.gen.Error } {
+    let it = c
+    loop {
+        let maybe = it.next_field() catch {
+            _ => fail .Bad
+        }
+        let .Some(f) = maybe else { break }
+        let key = std.text.from_utf8_slice(f.key_raw) catch {
+            _ => fail .Bad
+        }
+        let path = if prefix.is_empty() { key.clone() } else { "${prefix}/${key}" }
+        let lo = opt_field(f.value, "long")
+        let sh = opt_field(f.value, "short")
+        if lo.is_some() || sh.is_some() {
+            out.push(path.clone())
+            push_six_names(lo, sh, mut out)
+        } else {
+            let kind = f.value.kind() catch {
+                _ => fail .Bad
+            }
+            if kind is .Object {
+                collect_zone_name_entries(f.value, path, mut out)?
+            }
+        }
+    }
+}
+
+priv fn remove_placeholder(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if i + 2 < s.len() && s.byte(i) == '{' && s.byte(i + 1) == '0' && s.byte(i + 2) == '}' {
+            i += 3
+        } else {
+            out.push_byte(s.byte(i))
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn hour_sign(section: str) -> str {
+    let i: u64 = 0
+    while i < section.len() {
+        let b = section.byte(i)
+        if b == 'H' || b == 'h' || b == 'm' {
+            return section[0..i].clone()
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn hour_separator(section: str) -> str {
+    let after_h: u64 = 0
+    let first_m: u64 = 0
+    let saw_h = false
+    let saw_m = false
+    let i: u64 = 0
+    while i < section.len() {
+        let b = section.byte(i)
+        if b == 'H' || b == 'h' {
+            saw_h = true
+            after_h = i + 1
+        } else if b == 'm' && !saw_m {
+            first_m = i
+            saw_m = true
+        }
+        i += 1
+    }
+    if saw_h && saw_m && first_m > after_h {
+        return section[after_h..first_m].clone()
+    }
+    ""
+}
+
+priv fn find_str(items: [str], target: str) -> u64 {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == target {
+            return i
+        }
+        i += 1
+    }
+    std.u64.MAX
+}
+
+priv fn find_stride7(flat: [str], start: u64, end: u64, target: str) -> u64 {
+    let i = start
+    while i + 7 <= end {
+        if flat[i] == target {
+            return i
+        }
+        i += 7
+    }
+    std.u64.MAX
+}
+
 priv fn get_text_or(c: std.json.Cursor, key: str, fallback: str) -> str {
     let o = opt_field(c, key)
     if o is .Some(v) {
@@ -94,6 +270,19 @@ pub fn generate(ctx: glotte.gen.Context) -> str needs { std.sys.Fs } fails { glo
     let interval_fields: Vec<str> = []
     let interval_pats: Vec<str> = []
     let interval_offsets: Vec<u64> = []
+    let zone_pairs: Vec<ZoneMetazone> = []
+    let tz_gmt: Vec<str> = []
+    let tz_gmt_zero: Vec<str> = []
+    let tz_pos_sign: Vec<str> = []
+    let tz_neg_sign: Vec<str> = []
+    let tz_sep: Vec<str> = []
+    let tz_has_min: Vec<u64> = []
+    let mz_loc_flat: Vec<str> = []
+    let mz_loc_offsets: Vec<u64> = []
+    let zone_names_loc_flat: Vec<str> = []
+    let zone_names_loc_offsets: Vec<u64> = []
+    let mz_union: Vec<str> = []
+    let explicit_zone_union: Vec<str> = []
 
     let contexts: [str] = ["format", "stand-alone"]
     let month_widths: [str] = ["wide", "abbreviated", "narrow"]
@@ -117,6 +306,21 @@ pub fn generate(ctx: glotte.gen.Context) -> str needs { std.sys.Fs } fails { glo
     let units: [str] = ["second", "minute", "hour", "day", "week", "month", "year"]
     let dirs: [str] = ["relativeTime-type-past", "relativeTime-type-future"]
     let cats: [str] = ["zero", "one", "two", "few", "many", "other"]
+
+    let meta_path = "${ctx.cldr_root}/cldr-core/supplemental/metaZones.json"
+    let meta_text = glotte.gen.read_text(meta_path)?
+    let meta_bytes = std.bytes.of_str(meta_text)
+    let meta_root = std.json.Cursor.new(meta_bytes)
+    let meta_supp = need(meta_root, "supplemental")?
+    let meta_mzs = need(meta_supp, "metaZones")?
+    let meta_info = need(meta_mzs, "metazoneInfo")?
+    let meta_timezones = need(meta_info, "timezone")?
+    collect_metazone_zones(meta_timezones, "", mut zone_pairs)?
+    for zp in zone_pairs {
+        if find_str(mz_union, zp.mz) == std.u64.MAX {
+            mz_union.push(zp.mz.clone())
+        }
+    }
 
     for loc in ctx.locales {
         let path = "${ctx.cldr_root}/cldr-dates-full/main/${loc}/ca-gregorian.json"
@@ -298,10 +502,148 @@ pub fn generate(ctx: glotte.gen.Context) -> str needs { std.sys.Fs } fails { glo
             }
         }
 
+        let tz_path = "${ctx.cldr_root}/cldr-dates-full/main/${loc}/timeZoneNames.json"
+        let tz_text = glotte.gen.read_text(tz_path)?
+        let tz_bytes = std.bytes.of_str(tz_text)
+        let tz_root = std.json.Cursor.new(tz_bytes)
+        let tz_main = need(tz_root, "main")?
+        let tz_loc = need(tz_main, loc)?
+        let tz_dates = need(tz_loc, "dates")?
+        let tzn = need(tz_dates, "timeZoneNames")?
+
+        let gmt_format = get_text_or(tzn, "gmtFormat", "GMT{0}")
+        let gmt_zero = get_text_or(tzn, "gmtZeroFormat", "")
+        if gmt_zero.is_empty() {
+            tz_gmt_zero.push(remove_placeholder(gmt_format))
+        } else {
+            tz_gmt_zero.push(gmt_zero)
+        }
+        tz_gmt.push(gmt_format)
+        let hour_format = get_text_or(tzn, "hourFormat", "+HH:mm;-HH:mm")
+        let hf_parts = hour_format.split(";")
+        let pos_part = if hf_parts.len() > 0 { hf_parts[0] } else { "+HH:mm" }
+        let neg_part = if hf_parts.len() > 1 { hf_parts[1] } else { pos_part }
+        tz_pos_sign.push(hour_sign(pos_part))
+        tz_neg_sign.push(hour_sign(neg_part))
+        tz_sep.push(hour_separator(pos_part))
+        if hour_format.contains("m") {
+            tz_has_min.push(1)
+        } else {
+            tz_has_min.push(0)
+        }
+
+        mz_loc_offsets.push(mz_loc_flat.len())
+        let mz_node = need(tzn, "metazone")?
+        collect_metazone_name_entries(mz_node, mut mz_loc_flat)?
+        let mz_scan = mz_loc_offsets[mz_loc_offsets.len() - 1]
+        while mz_scan + 7 <= mz_loc_flat.len() {
+            let mz_id = mz_loc_flat[mz_scan]
+            if find_str(mz_union, mz_id) == std.u64.MAX {
+                mz_union.push(mz_id.clone())
+            }
+            mz_scan += 7
+        }
+
+        zone_names_loc_offsets.push(zone_names_loc_flat.len())
+        let tz_zone_node = need(tzn, "zone")?
+        collect_zone_name_entries(tz_zone_node, "", mut zone_names_loc_flat)?
+        let zn_scan = zone_names_loc_offsets[zone_names_loc_offsets.len() - 1]
+        while zn_scan + 7 <= zone_names_loc_flat.len() {
+            let zn_id = zone_names_loc_flat[zn_scan]
+            if find_str(explicit_zone_union, zn_id) == std.u64.MAX {
+                explicit_zone_union.push(zn_id.clone())
+            }
+            zn_scan += 7
+        }
+
         locales.push(loc.clone())
     }
     skel_offsets.push(skel_names.len())
     interval_offsets.push(interval_skels.len())
+    mz_loc_offsets.push(mz_loc_flat.len())
+    zone_names_loc_offsets.push(zone_names_loc_flat.len())
+
+    for zn_id in explicit_zone_union {
+        let known = false
+        for zp in zone_pairs {
+            if zp.id == zn_id {
+                known = true
+                break
+            }
+        }
+        if !known {
+            zone_pairs.push(ZoneMetazone { id: zn_id.clone(), mz: "" })
+        }
+    }
+    zone_pairs.sort_by { a, b => std.text.cmp(a.id, b.id) }
+    mz_union.sort_by { a, b => std.text.cmp(a, b) }
+
+    let metazones: Vec<str> = []
+    for id in mz_union {
+        if metazones.len() == 0 || metazones[metazones.len() - 1] != id {
+            metazones.push(id.clone())
+        }
+    }
+    let zone_ids: Vec<str> = []
+    let zone_mz_idx: Vec<u64> = []
+    for zp in zone_pairs {
+        if zone_ids.len() > 0 && zone_ids[zone_ids.len() - 1] == zp.id {
+            continue
+        }
+        zone_ids.push(zp.id.clone())
+        let mzi = find_str(metazones, zp.mz)
+        zone_mz_idx.push(mzi)
+    }
+
+    let metazone_names: Vec<str> = []
+    let lcount = locales.len()
+    let li: u64 = 0
+    while li < lcount {
+        let start = mz_loc_offsets[li]
+        let end = mz_loc_offsets[li + 1]
+        for mz_id in metazones {
+            let base = find_stride7(mz_loc_flat, start, end, mz_id)
+            if base == std.u64.MAX {
+                let k: u64 = 0
+                while k < 6 {
+                    metazone_names.push("")
+                    k += 1
+                }
+            } else {
+                let k: u64 = 1
+                while k < 7 {
+                    metazone_names.push(mz_loc_flat[base + k].clone())
+                    k += 1
+                }
+            }
+        }
+        li += 1
+    }
+
+    let override_zones: Vec<u64> = []
+    let override_locales: Vec<u64> = []
+    let override_names: Vec<str> = []
+    let zli: u64 = 0
+    while zli < lcount {
+        let start = zone_names_loc_offsets[zli]
+        let end = zone_names_loc_offsets[zli + 1]
+        let at = start
+        while at + 7 <= end {
+            let zid = zone_names_loc_flat[at]
+            let zi = find_str(zone_ids, zid)
+            if zi != std.u64.MAX {
+                override_zones.push(zi)
+                override_locales.push(zli)
+                let k: u64 = 1
+                while k < 7 {
+                    override_names.push(zone_names_loc_flat[at + k].clone())
+                    k += 1
+                }
+            }
+            at += 7
+        }
+        zli += 1
+    }
 
     let lines: Vec<str> = []
     lines.push("namespace glotte.data.date")
@@ -325,10 +667,23 @@ pub fn generate(ctx: glotte.gen.Context) -> str needs { std.sys.Fs } fails { glo
     emit_array(mut lines, "INTERVAL_FIELDS", interval_fields)
     emit_array(mut lines, "INTERVAL_PATTERNS", interval_pats)
     emit_u64_array(mut lines, "INTERVAL_OFFSETS", interval_offsets)
+    emit_array(mut lines, "TZ_GMT_FORMAT", tz_gmt)
+    emit_array(mut lines, "TZ_GMT_ZERO_FORMAT", tz_gmt_zero)
+    emit_array(mut lines, "TZ_POS_SIGN", tz_pos_sign)
+    emit_array(mut lines, "TZ_NEG_SIGN", tz_neg_sign)
+    emit_array(mut lines, "TZ_OFFSET_SEP", tz_sep)
+    emit_u64_array(mut lines, "TZ_HAS_MINUTES", tz_has_min)
+    emit_array(mut lines, "ZONE_IDS", zone_ids)
+    emit_u64_array(mut lines, "ZONE_METAZONE", zone_mz_idx)
+    emit_array(mut lines, "METAZONES", metazones)
+    emit_array(mut lines, "METAZONE_NAMES", metazone_names)
+    emit_u64_array(mut lines, "OVERRIDE_ZONES", override_zones)
+    emit_u64_array(mut lines, "OVERRIDE_LOCALES", override_locales)
+    emit_array(mut lines, "OVERRIDE_NAMES", override_names)
 
     lines.push("/// Schema version of these tables.")
     lines.push("pub fn schema_version() -> u64 {")
-    lines.push("    2")
+    lines.push("    3")
     lines.push("}")
     lines.push("")
     lines.push("/// Number of baked locales.")
@@ -460,9 +815,107 @@ pub fn generate(ctx: glotte.gen.Context) -> str needs { std.sys.Fs } fails { glo
     lines.push("    }")
     lines.push("    \"\"")
     lines.push("}")
+    lines.push("")
+    lines.push("/// GMT offset pattern with `{0}` placeholder, e.g. `GMT{0}`.")
+    lines.push("pub fn gmt_format(locale_i: u64) -> str {")
+    lines.push("    let l = pick_locale(locale_i)")
+    lines.push("    TZ_GMT_FORMAT[l]")
+    lines.push("}")
+    lines.push("")
+    lines.push("/// Format used for a zero GMT offset, e.g. `GMT` or `UTC`.")
+    lines.push("pub fn gmt_zero_format(locale_i: u64) -> str {")
+    lines.push("    let l = pick_locale(locale_i)")
+    lines.push("    TZ_GMT_ZERO_FORMAT[l]")
+    lines.push("}")
+    lines.push("")
+    lines.push("/// Sign written for positive offsets.")
+    lines.push("pub fn offset_positive_sign(locale_i: u64) -> str {")
+    lines.push("    let l = pick_locale(locale_i)")
+    lines.push("    TZ_POS_SIGN[l]")
+    lines.push("}")
+    lines.push("")
+    lines.push("/// Sign written for negative offsets.")
+    lines.push("pub fn offset_negative_sign(locale_i: u64) -> str {")
+    lines.push("    let l = pick_locale(locale_i)")
+    lines.push("    TZ_NEG_SIGN[l]")
+    lines.push("}")
+    lines.push("")
+    lines.push("/// Separator between offset hours and minutes.")
+    lines.push("pub fn offset_separator(locale_i: u64) -> str {")
+    lines.push("    let l = pick_locale(locale_i)")
+    lines.push("    TZ_OFFSET_SEP[l]")
+    lines.push("}")
+    lines.push("")
+    lines.push("/// Whether the locale's offset pattern includes minutes.")
+    lines.push("pub fn offset_has_minutes(locale_i: u64) -> bool {")
+    lines.push("    let l = pick_locale(locale_i)")
+    lines.push("    TZ_HAS_MINUTES[l] != 0")
+    lines.push("}")
+    lines.push("")
+    lines.push("/// Number of baked time-zone ids.")
+    lines.push("pub fn zone_count() -> u64 {")
+    lines.push("    ZONE_IDS.len()")
+    lines.push("}")
+    lines.push("")
+    lines.push("/// Index of a canonical IANA zone id, or `std.u64.MAX` when unknown.")
+    lines.push("pub fn zone_index(zone_id: str) -> u64 {")
+    lines.push("    let lo: u64 = 0")
+    lines.push("    let hi = ZONE_IDS.len()")
+    lines.push("    while lo < hi {")
+    lines.push("        let mid = lo + (hi - lo) / 2")
+    lines.push("        let cur = ZONE_IDS[mid]")
+    lines.push("        let ord = std.text.cmp(zone_id, cur)")
+    lines.push("        match ord {")
+    lines.push("            .Less => { hi = mid }")
+    lines.push("            .Greater => { lo = mid + 1 }")
+    lines.push("            .Equal => { return mid }")
+    lines.push("        }")
+    lines.push("    }")
+    lines.push("    std.u64.MAX")
+    lines.push("}")
+    lines.push("")
+    lines.push("/// Metazone index for a baked zone index, or `std.u64.MAX` when the zone")
+    lines.push("/// has no metazone.")
+    lines.push("pub fn zone_metazone(zone_i: u64) -> u64 {")
+    lines.push("    if zone_i >= ZONE_METAZONE.len() {")
+    lines.push("        return std.u64.MAX")
+    lines.push("    }")
+    lines.push("    ZONE_METAZONE[zone_i]")
+    lines.push("}")
+    lines.push("")
+    lines.push("/// Number of baked metazones.")
+    lines.push("pub fn metazone_count() -> u64 {")
+    lines.push("    METAZONES.len()")
+    lines.push("}")
+    lines.push("")
+    lines.push("/// Metazone display name; slot: 0 long standard, 1 long generic, 2 long daylight,")
+    lines.push("/// 3 short standard, 4 short generic, 5 short daylight. Empty when unknown.")
+    lines.push("pub fn metazone_name(mz_i: u64, locale_i: u64, slot: u64) -> str {")
+    lines.push("    if METAZONES.len() == 0 || mz_i >= METAZONES.len() {")
+    lines.push("        return \"\"")
+    lines.push("    }")
+    lines.push("    let l = pick_locale(locale_i)")
+    lines.push("    let s = if slot < 6 { slot } else { 0 }")
+    lines.push("    METAZONE_NAMES[(l * METAZONES.len() + mz_i) * 6 + s]")
+    lines.push("}")
+    lines.push("")
+    lines.push("/// Explicit zone display name overriding the metazone name; slot layout as")
+    lines.push("/// `metazone_name`. Empty when the zone has no explicit name.")
+    lines.push("pub fn zone_override_name(zone_i: u64, locale_i: u64, slot: u64) -> str {")
+    lines.push("    let l = pick_locale(locale_i)")
+    lines.push("    let s = if slot < 6 { slot } else { 0 }")
+    lines.push("    let i: u64 = 0")
+    lines.push("    while i < OVERRIDE_ZONES.len() {")
+    lines.push("        if OVERRIDE_ZONES[i] == zone_i && OVERRIDE_LOCALES[i] == l {")
+    lines.push("            return OVERRIDE_NAMES[i * 6 + s]")
+    lines.push("        }")
+    lines.push("        i += 1")
+    lines.push("    }")
+    lines.push("    \"\"")
+    lines.push("}")
 
     let output = std.text.join(lines, "\n")
     glotte.gen.write_text("${ctx.out_root}/date_data.blood", output)?
-    "date: ${locales.len()} locales, ${date_patterns.len()} patterns, ${skel_names.len()} skeletons, ${rel_pats.len()} relative patterns"
+    "date: ${locales.len()} locales, ${date_patterns.len()} patterns, ${skel_names.len()} skeletons, ${rel_pats.len()} relative patterns, ${zone_ids.len()} zones, ${metazones.len()} metazones"
 }
 

@@ -12,3 +12,35 @@ pub fn bench_date_format(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+pub fn bench_date_zone_format(mut b: std.perf.Bencher) -> u64 {
+    let fr = locale_of("fr")
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    let acc: u64 = 0u64
+    while b.step() {
+        out.clear()
+        let ok = glotte.date.format_zone("Europe/Paris", 60, fr, .Long, mut out)
+        acc = acc.wrapping_add(out.len())
+        if ok {
+            acc = acc.wrapping_add(1)
+        }
+    }
+    acc
+}
+
+pub fn bench_date_datetime_format(mut b: std.perf.Bencher) -> u64 {
+    let en = locale_of("en")
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    let date = std.time.date(2026, 12, 27) ?? std.time.civil_from_days(0)
+    let dt = std.time.DateTime { date: date, time: std.time.TimeOfDay { hour: 14, minute: 5, second: 0, nano: 0 } }
+    let acc: u64 = 0u64
+    while b.step() {
+        out.clear()
+        let ok = glotte.date.format_datetime(dt, "America/New_York", -300, en, "Hmv", mut out)
+        acc = acc.wrapping_add(out.len())
+        if ok {
+            acc = acc.wrapping_add(1)
+        }
+    }
+    acc
+}

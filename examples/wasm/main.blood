@@ -1,0 +1,32 @@
+namespace wasm
+
+// Minimal pure program exercising the glotte numeric, plural and date paths
+// so the library can be compiled for a wasm target and its size measured.
+
+pub fn render(n: i64) -> str {
+    let loc = glotte.locale.parse("en") ?? glotte.locale.root()
+    let num = std.bytes.Bytes.with_capacity(32)
+    glotte.num.format_i64(n, loc, glotte.num.NumberOptions {}, mut num)
+    let cat = glotte.plural.category_i64(loc, n, .Cardinal)
+    let date_out = std.bytes.Bytes.with_capacity(32)
+    let date = std.time.date(2026, std.time.Month(12), std.time.Day(27)) catch {
+        _ => return ""
+    }
+    glotte.date.format(date, loc, .Medium, mut date_out)
+    "number=${num.to_str() ?? ""} category=${glotte.plural.category_name(cat)} date=${date_out.to_str() ?? ""}"
+}
+
+pub fn main() -> u8 {
+    let out = render(1234)
+    if out.is_empty() {
+        return 1
+    }
+    0
+}
+
+test "renders a number, plural category and date" {
+    let out = render(1234)
+    assert out.contains("number=1,234")
+    assert out.contains("category=other")
+    assert out.contains("date=")
+}

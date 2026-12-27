@@ -444,32 +444,13 @@ pub fn generate(ctx: glotte.gen.Context) -> str needs { std.sys.Fs } fails { glo
         rule_count += s.rules
     }
     out.push_str("\n")
-    out.push_str("priv fn lang_eq(tag: [u8; 48], lang_len: u64, code: str) -> bool {\n")
-    out.push_str("    if lang_len != code.len() {\n")
-    out.push_str("        return false\n")
-    out.push_str("    }\n")
-    out.push_str("    let i: u64 = 0\n")
-    out.push_str("    while i < lang_len {\n")
-    out.push_str("        let a = tag[i]\n")
-    out.push_str("        let b = code.byte(i)\n")
-    out.push_str("        let al = if a >= 65 && a <= 90 { a + 32 } else { a }\n")
-    out.push_str("        let bl = if b >= 65 && b <= 90 { b + 32 } else { b }\n")
-    out.push_str("        if al != bl {\n")
-    out.push_str("            return false\n")
-    out.push_str("        }\n")
-    out.push_str("        i += 1\n")
-    out.push_str("    }\n")
-    out.push_str("    true\n")
-    out.push_str("}\n\n")
-
-    out.push_str("/// Packed bytecode for a locale language tag and plural kind (0 cardinal, 1 ordinal).\n")
-    out.push_str("pub fn program(tag: [u8; 48], lang_len: u64, kind: u8) -> [u8] {\n")
+    out.push_str("/// Packed bytecode for a two-byte lowercase language code and plural kind (0 cardinal, 1 ordinal).\n")
+    out.push_str("pub fn program_code(code: u64, kind: u8) -> [u8] {\n")
     out.push_str("    if kind == 0 {\n")
     for s in sets {
         if s.kind == 0 {
-            out.push_str("        if lang_eq(tag, lang_len, \"")
-            out.push_str(s.loc)
-            out.push_str("\") {\n            return ")
+            let code = s.loc.byte(0).to_u64() * 256 + s.loc.byte(1).to_u64()
+            out.push_str("        if code == ${code} {\n            return ")
             out.push_str(const_name(s.loc, s.kind))
             out.push_str("\n        }\n")
         }
@@ -477,9 +458,8 @@ pub fn generate(ctx: glotte.gen.Context) -> str needs { std.sys.Fs } fails { glo
     out.push_str("    } else {\n")
     for s in sets {
         if s.kind == 1 {
-            out.push_str("        if lang_eq(tag, lang_len, \"")
-            out.push_str(s.loc)
-            out.push_str("\") {\n            return ")
+            let code = s.loc.byte(0).to_u64() * 256 + s.loc.byte(1).to_u64()
+            out.push_str("        if code == ${code} {\n            return ")
             out.push_str(const_name(s.loc, s.kind))
             out.push_str("\n        }\n")
         }
@@ -488,14 +468,13 @@ pub fn generate(ctx: glotte.gen.Context) -> str needs { std.sys.Fs } fails { glo
     out.push_str("    EMPTY\n")
     out.push_str("}\n\n")
 
-    out.push_str("/// Category mask for a locale language tag and plural kind.\n")
-    out.push_str("pub fn mask(tag: [u8; 48], lang_len: u64, kind: u8) -> u32 {\n")
+    out.push_str("/// Category mask for a two-byte lowercase language code and plural kind.\n")
+    out.push_str("pub fn mask_code(code: u64, kind: u8) -> u32 {\n")
     out.push_str("    if kind == 0 {\n")
     for s in sets {
         if s.kind == 0 {
-            out.push_str("        if lang_eq(tag, lang_len, \"")
-            out.push_str(s.loc)
-            out.push_str("\") {\n            return ")
+            let code = s.loc.byte(0).to_u64() * 256 + s.loc.byte(1).to_u64()
+            out.push_str("        if code == ${code} {\n            return ")
             out.push_u64(s.mask.to_u64())
             out.push_str("\n        }\n")
         }
@@ -503,15 +482,32 @@ pub fn generate(ctx: glotte.gen.Context) -> str needs { std.sys.Fs } fails { glo
     out.push_str("    } else {\n")
     for s in sets {
         if s.kind == 1 {
-            out.push_str("        if lang_eq(tag, lang_len, \"")
-            out.push_str(s.loc)
-            out.push_str("\") {\n            return ")
+            let code = s.loc.byte(0).to_u64() * 256 + s.loc.byte(1).to_u64()
+            out.push_str("        if code == ${code} {\n            return ")
             out.push_u64(s.mask.to_u64())
             out.push_str("\n        }\n")
         }
     }
     out.push_str("    }\n")
     out.push_str("    BIT_OTHER\n")
+    out.push_str("}\n\n")
+
+    out.push_str("/// Packed bytecode for a locale language tag and plural kind (compatibility wrapper).\n")
+    out.push_str("pub fn program(tag: [u8; 48], lang_len: u64, kind: u8) -> [u8] {\n")
+    out.push_str("    if lang_len < 2 {\n        return EMPTY\n    }\n")
+    out.push_str("    let a = tag[0]\n    let b = tag[1]\n")
+    out.push_str("    let al = if a >= 65 && a <= 90 { a + 32 } else { a }\n")
+    out.push_str("    let bl = if b >= 65 && b <= 90 { b + 32 } else { b }\n")
+    out.push_str("    program_code(al.to_u64() * 256 + bl.to_u64(), kind)\n")
+    out.push_str("}\n\n")
+
+    out.push_str("/// Category mask for a locale language tag and plural kind (compatibility wrapper).\n")
+    out.push_str("pub fn mask(tag: [u8; 48], lang_len: u64, kind: u8) -> u32 {\n")
+    out.push_str("    if lang_len < 2 {\n        return BIT_OTHER\n    }\n")
+    out.push_str("    let a = tag[0]\n    let b = tag[1]\n")
+    out.push_str("    let al = if a >= 65 && a <= 90 { a + 32 } else { a }\n")
+    out.push_str("    let bl = if b >= 65 && b <= 90 { b + 32 } else { b }\n")
+    out.push_str("    mask_code(al.to_u64() * 256 + bl.to_u64(), kind)\n")
     out.push_str("}\n")
 
     let path = "${ctx.out_root}/plural_data.blood"

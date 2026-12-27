@@ -1034,11 +1034,938 @@ priv fn variant_matches(v: Variant, sels: Vec<str>) -> bool {
     true
 }
 
+// ---- Fast zero-allocation renderer ----
+// Handles ASCII string/number/integer/percent messages with up to FSLOTS declarations and
+// selectors. Everything else falls back to the general renderer below.
+
+const FSLOTS: u64 = 4
+
+const F_FAILED: u8 = 1
+const F_SEL_FAILED: u8 = 2
+const F_NO_SEL: u8 = 4
+const F_UNRESOLVED: u8 = 8
+const F_SELECT_ONLY: u8 = 16
+const F_FORMATTED: u8 = 32
+const F_PERCENT: u8 = 64
+
+@derive(Copy)
+priv struct FVal {
+    raw: view str,
+    sel: view str,
+    kind: u8,
+    sign: u8,
+    nkind: u8,
+    nsign: u8,
+    flags: u8,
+    num: decimal.Decimal,
+    no: glotte.num.NumberOptions,
+}
+
+priv fn f_no_default() -> glotte.num.NumberOptions {
+    glotte.num.NumberOptions { style: .Decimal, min_fraction: 0, max_fraction: 3, grouping: .Auto, numbering: .Auto }
+}
+
+priv fn fval_unset() -> FVal {
+    FVal {
+        raw: "",
+        sel: "",
+        kind: 0,
+        sign: 0,
+        nkind: 0,
+        nsign: 0,
+        flags: 0,
+        num: decimal.Decimal.zero(),
+        no: f_no_default(),
+    }
+}
+
+priv fn fval_str(s: view str) -> FVal {
+    let v = fval_unset()
+    v.raw = s
+    v.kind = 1
+    v
+}
+
+priv fn fval_lit(kind: LitKind, value: view str) -> FVal {
+    let v = fval_unset()
+    match kind {
+        .Quoted => {
+            v.kind = 1
+            v.raw = value
+        }
+        .Number => {
+            v.kind = 2
+            v.raw = value
+            v.nkind = 0
+        }
+        .Bare => {
+            v.kind = 1
+            v.raw = value
+        }
+    }
+    v
+}
+
+priv fn farg_to_val(a: Arg) -> FVal {
+    let v = fval_unset()
+    match a.value {
+        .Str(s) => {
+            v.kind = 1
+            v.raw = s
+        }
+        .Number(n) => {
+            v.kind = 2
+            v.raw = n
+            v.nkind = 6
+        }
+        .Bool(b) => {
+            v.kind = 3
+            v.raw = if b { "true" } else { "false" }
+        }
+        .DateTime(s) => {
+            v.kind = 4
+            v.raw = s
+        }
+    }
+    v
+}
+
+@derive(Copy)
+struct FEnv {
+    s0: FVal,
+    s1: FVal,
+    s2: FVal,
+    s3: FVal,
+    n: u8,
+    loc: glotte.locale.Locale,
+}
+
+priv fn fenv_lookup(move env: FEnv, decls: [Decl], args: [Arg], name: str) -> Option<FVal> {
+    if env.n > 0 && decls[0].name == name {
+        return .Some(env.s0)
+    }
+    if env.n > 1 && decls[1].name == name {
+        return .Some(env.s1)
+    }
+    if env.n > 2 && decls[2].name == name {
+        return .Some(env.s2)
+    }
+    if env.n > 3 && decls[3].name == name {
+        return .Some(env.s3)
+    }
+    return fenv_find_arg(args, name)
+}
+
+priv fn fenv_find_arg(args: [Arg], name: str) -> Option<FVal> {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i].name == name {
+            return .Some(farg_to_val(args[i]))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn fparse_num_opts(e: Expr) -> NumOptions {
+    let opts = NumOptions { min_frac: 0, max_frac: 3, sign: 0, grouping: .Auto, numbering: .Auto, select_exact: false, bad: false, bad_select: false }
+    for o in e.options {
+        let lit = false
+        let s = ""
+        if o.value is .Literal(l) {
+            lit = true
+            s = l.value
+        }
+        if !lit {
+            opts.bad = true
+        } else if o.name == "minimumFractionDigits" || o.name == "maximumFractionDigits" || o.name == "minimumSignificantDigits" || o.name == "maximumSignificantDigits" {
+            if parse_u8_option(s) is .None {
+                opts.bad = true
+            } else if o.name == "minimumFractionDigits" {
+                opts.min_frac = parse_u8_option(s) ?? 0
+            } else if o.name == "maximumFractionDigits" {
+                opts.max_frac = parse_u8_option(s) ?? 3
+            }
+        } else if o.name == "signDisplay" {
+            if s == "always" {
+                opts.sign = 1
+            } else if s == "exceptZero" {
+                opts.sign = 2
+            } else if s != "auto" && s != "negative" && s != "never" {
+                opts.bad = true
+            }
+        } else if o.name == "useGrouping" {
+            if s == "false" {
+                opts.grouping = .None
+            } else if s == "true" || s == "auto" {
+                opts.grouping = .Auto
+            } else if s == "always" {
+                opts.grouping = .Always
+            } else {
+                opts.bad = true
+            }
+        } else if o.name == "numberingSystem" {
+            if s == "latn" {
+                opts.numbering = .Latn
+            } else if s == "auto" {
+                opts.numbering = .Auto
+            } else if s.is_empty() {
+                opts.bad = true
+            } else {
+                opts.numbering = .Native
+            }
+        } else if o.name == "select" {
+            if s == "exact" {
+                opts.select_exact = true
+            } else {
+                opts.bad = true
+                opts.bad_select = true
+            }
+        }
+    }
+    opts
+}
+
+priv fn fround_dec(d: decimal.Decimal, max_frac: u8) -> decimal.Decimal {
+    let n = decimal.Decimal.normalize(d)
+    let natural = decimal.Decimal.scale(n)
+    let ts = if natural > max_frac { max_frac } else { natural }
+    decimal.Decimal.rescale(d, ts, .HalfEven) catch { _ => d }
+}
+
+priv fn fval_owned(v: FVal, loc: glotte.locale.Locale) -> str {
+    if v.kind == 2 || v.nkind != 0 {
+        let out = std.bytes.Bytes.with_capacity(32)
+        fwrite_number(v, loc, mut out)
+        return out.to_str() ?? ""
+    }
+    v.raw.clone()
+}
+
+priv fn fwrite_number(v: FVal, loc: glotte.locale.Locale, mut out: std.bytes.Bytes) {
+    let d = decimal.Decimal.zero()
+    if v.nkind == 6 {
+        if parse_dec(v.raw) is .Some(x) {
+            d = x
+        } else {
+            out.push_str(v.raw)
+            return
+        }
+    } else {
+        d = v.num
+    }
+    let no = if v.nkind == 6 { f_no_default() } else { v.no }
+    if v.nsign == 1 || (v.nsign == 2 && !d.is_zero()) {
+        if !d.is_negative() || d.is_zero() {
+            out.push_byte('+')
+        }
+    }
+    glotte.num.format(d, loc, no, mut out)
+}
+
+priv fn fwrite_display(v: FVal, loc: glotte.locale.Locale, mut out: std.bytes.Bytes) {
+    if v.nkind != 0 {
+        fwrite_number(v, loc, mut out)
+        return
+    }
+    out.push_str(v.raw)
+}
+
+priv fn fplural_loc(loc: glotte.locale.Locale) -> glotte.locale.Locale {
+    if loc.len == 0 {
+        return glotte.locale.parse("en") ?? loc
+    }
+    if loc.len >= 3 && loc.buf[0] == 'u' && loc.buf[1] == 'n' && loc.buf[2] == 'd' {
+        return glotte.locale.parse("en") ?? loc
+    }
+    loc
+}
+
+priv fn fplural_cat(d: decimal.Decimal, percent: bool, loc: glotte.locale.Locale) -> glotte.plural.Category {
+    let x = d
+    if percent {
+        x = decimal.Decimal.mul_with(d, decimal.Decimal.from_i64(100), .HalfEven) catch { _ => d }
+    }
+    glotte.plural.category(fplural_loc(loc), decimal.Decimal.normalize(x), .Cardinal)
+}
+
+priv fn fparse_operand_dec(operand: FVal, loc: glotte.locale.Locale) -> Option<decimal.Decimal> {
+    if operand.kind == 2 {
+        if operand.nkind == 1 {
+            return .Some(fround_dec(operand.num, operand.no.max_fraction))
+        }
+        if operand.nkind == 2 {
+            return .Some(fround_dec(operand.num, 3))
+        }
+        return parse_dec(operand.raw)
+    }
+    if operand.kind == 1 {
+        if operand.nkind == 0 {
+            return parse_dec(operand.raw)
+        }
+        let txt = fval_owned(operand, loc)
+        return parse_dec(txt)
+    }
+    .None
+}
+
+priv fn ffunc_name(e: Expr) -> str {
+    if e.func is .Some(f) {
+        return f.clone()
+    }
+    ""
+}
+
+priv fn fapply_func(e: Expr, move operand: FVal, has_operand: bool, loc: glotte.locale.Locale, mut errs: Vec<MsgError>) -> FVal {
+    let name = ffunc_name(e)
+    if name == "string" {
+        if !has_operand {
+            push_err(mut errs, .BadOperand)
+            let v = fval_unset()
+            v.flags = F_FAILED
+            v.kind = 0
+            return v
+        }
+        if operand.kind == 0 {
+            let v = fval_unset()
+            v.flags = F_FAILED | F_NO_SEL
+            return v
+        }
+        let v = fval_str(operand.raw)
+        v.sel = operand.raw
+        if operand.nkind == 1 || operand.nkind == 2 {
+            v.nkind = operand.nkind
+            v.num = operand.num
+            v.no = operand.no
+            v.nsign = operand.nsign
+        }
+        for o in e.options {
+            if o.name == "u:dir" {
+                if o.value is .Literal(l) {
+                    if l.value == "ltr" {
+                        v.sign = 1
+                    } else if l.value == "rtl" {
+                        v.sign = 2
+                    } else if l.value == "auto" {
+                        v.sign = 3
+                    }
+                }
+            }
+        }
+        return v
+    }
+    if !has_operand {
+        push_err(mut errs, .BadOperand)
+        let v = fval_unset()
+        v.flags = F_FAILED | F_SEL_FAILED
+        return v
+    }
+    if operand.kind == 0 || (operand.flags & F_FAILED) != 0 {
+        push_err(mut errs, .BadOperand)
+        let v = fval_unset()
+        v.flags = F_FAILED | F_SEL_FAILED
+        return v
+    }
+    if name == "number" || name == "integer" {
+        let opts = fparse_num_opts(e)
+        if name == "integer" {
+            opts.max_frac = 0
+            opts.min_frac = 0
+        }
+        if opts.bad {
+            push_err(mut errs, .BadOption)
+        }
+        let parsed = fparse_operand_dec(operand, loc)
+        if parsed is .None {
+            push_err(mut errs, .BadOperand)
+            let v = fval_unset()
+            v.flags = F_FAILED | F_SEL_FAILED
+            return v
+        }
+        if opts.select_exact && (operand.flags & F_FORMATTED) != 0 {
+            push_err(mut errs, .BadOption)
+            let v = fval_unset()
+            v.flags = F_FAILED | F_SEL_FAILED
+            return v
+        }
+        let d = parsed ?? decimal.Decimal.zero()
+        let no = glotte.num.NumberOptions {
+            style: .Decimal,
+            min_fraction: opts.min_frac,
+            max_fraction: opts.max_frac,
+            grouping: opts.grouping,
+            numbering: opts.numbering,
+        }
+        let v = fval_unset()
+        v.kind = 2
+        v.raw = operand.raw
+        v.nkind = 1
+        v.nsign = opts.sign
+        v.num = d
+        v.no = no
+        v.flags = F_FORMATTED
+        if opts.bad_select {
+            v.flags |= F_SEL_FAILED
+        }
+        if opts.select_exact {
+            v.flags |= F_SELECT_ONLY
+        }
+        if (operand.flags & F_SELECT_ONLY) != 0 {
+            push_err(mut errs, .BadOption)
+            v.flags |= F_SEL_FAILED
+        }
+        return v
+    }
+    if name == "percent" {
+        let opts = fparse_num_opts(e)
+        if opts.bad {
+            push_err(mut errs, .BadOption)
+        }
+        let parsed = fparse_operand_dec(operand, loc)
+        if parsed is .None {
+            push_err(mut errs, .BadOperand)
+            let v = fval_unset()
+            v.flags = F_FAILED | F_SEL_FAILED
+            return v
+        }
+        let d = parsed ?? decimal.Decimal.zero()
+        let no = glotte.num.NumberOptions {
+            style: .Percent,
+            min_fraction: opts.min_frac,
+            max_fraction: opts.max_frac,
+            grouping: opts.grouping,
+            numbering: opts.numbering,
+        }
+        let v = fval_unset()
+        v.kind = 2
+        v.raw = operand.raw
+        v.nkind = 2
+        v.nsign = opts.sign
+        v.num = d
+        v.no = no
+        v.flags = F_FORMATTED | F_PERCENT
+        return v
+    }
+    push_err(mut errs, .UnknownFunction)
+    let v = fval_unset()
+    v.flags = F_FAILED
+    v
+}
+
+priv fn foperand_var(n: view str, move env: FEnv, decls: [Decl], args: [Arg], mut errs: Vec<MsgError>) -> FVal {
+    if fenv_lookup(move env, decls, args, n) is .Some(v) {
+        return v
+    }
+    push_err(mut errs, .UnresolvedVariable)
+    let v = fval_unset()
+    v.flags = F_FAILED
+    v.raw = n
+    v
+}
+
+priv fn feval_decl(d: Decl, move env: FEnv, decls: [Decl], args: [Arg], mut errs: Vec<MsgError>) -> FVal {
+    if d.kind == .Input {
+        let found = fenv_find_arg(args, d.name)
+        let was_unresolved = found.is_none()
+        let base = found ?? {
+            let u = fval_unset()
+            u.flags = F_FAILED | F_UNRESOLVED
+            u
+        }
+        if d.expr.func is .Some(_) {
+            let res = fapply_func(d.expr, move base, true, env.loc, mut errs)
+            if was_unresolved {
+                res.flags |= F_UNRESOLVED
+            } else {
+                res.flags -= res.flags & F_UNRESOLVED
+            }
+            return res
+        }
+        return base
+    }
+    let base = fval_unset()
+    let has_operand = false
+    match d.expr.operand {
+        .Some(.Literal(l)) => {
+            has_operand = true
+            base = fval_lit(l.kind, l.value)
+        }
+        .Some(.Variable(n)) => {
+            has_operand = true
+            base = foperand_var(n, move env, decls, args, mut errs)
+        }
+        .None => ()
+    }
+    if d.expr.func is .Some(_) {
+        return fapply_func(d.expr, move base, has_operand, env.loc, mut errs)
+    }
+    base
+}
+
+priv fn frender_expr(e: Expr, move env: FEnv, decls: [Decl], args: [Arg], isolate: bool, mut out: std.bytes.Bytes, mut errs: Vec<MsgError>) {
+    if e.func is .Some(_) {
+        let name = ffunc_name(e)
+        let operand = fval_unset()
+        let has_operand = false
+        match e.operand {
+            .Some(.Literal(l)) => {
+                has_operand = true
+                operand = fval_lit(l.kind, l.value)
+            }
+            .Some(.Variable(n)) => {
+                has_operand = true
+                operand = foperand_var(n, move env, decls, args, mut errs)
+            }
+            .None => ()
+        }
+        if !has_operand {
+            push_err(mut errs, .BadOperand)
+            format_fallback_into(e, mut out)
+            return
+        }
+        if operand.kind == 0 || (operand.flags & F_FAILED) != 0 {
+            if name != "string" {
+                push_err(mut errs, .BadOperand)
+            }
+            format_fallback_into(e, mut out)
+            return
+        }
+        let v = fapply_func(e, move operand, true, env.loc, mut errs)
+        if (v.flags & F_FAILED) != 0 {
+            format_fallback_into(e, mut out)
+            return
+        }
+        let iso: u32 = 0
+        if isolate && name == "string" {
+            iso = 0x2068
+            for o in e.options {
+                if o.name == "u:dir" {
+                    if o.value is .Literal(l) {
+                        if l.value == "ltr" {
+                            iso = 0x2066
+                        } else if l.value == "rtl" {
+                            iso = 0x2067
+                        }
+                    }
+                }
+            }
+        }
+        if iso != 0 {
+            push_cp(mut out, iso)
+        }
+        fwrite_display(v, env.loc, mut out)
+        if iso != 0 {
+            push_cp(mut out, 0x2069)
+        }
+        return
+    }
+    match e.operand {
+        .Some(.Literal(l)) => {
+            if isolate {
+                push_cp(mut out, 0x2068)
+            }
+            out.push_str(l.value)
+            if isolate {
+                push_cp(mut out, 0x2069)
+            }
+        }
+        .Some(.Variable(n)) => {
+            if fenv_lookup(move env, decls, args, n) is .Some(v) {
+                if (v.flags & F_UNRESOLVED) != 0 {
+                    push_err(mut errs, .UnresolvedVariable)
+                }
+                if (v.flags & F_FAILED) != 0 || v.kind == 0 || (v.flags & F_UNRESOLVED) != 0 {
+                    out.push_str("{$")
+                    out.push_str(n)
+                    out.push_str("}")
+                } else {
+                    if isolate {
+                        if v.sign == 1 {
+                            push_cp(mut out, 0x2066)
+                        } else if v.sign == 2 {
+                            push_cp(mut out, 0x2067)
+                        } else {
+                            push_cp(mut out, 0x2068)
+                        }
+                    }
+                    fwrite_display(v, env.loc, mut out)
+                    if isolate {
+                        push_cp(mut out, 0x2069)
+                    }
+                }
+            } else {
+                push_err(mut errs, .UnresolvedVariable)
+                out.push_str("{$")
+                out.push_str(n)
+                out.push_str("}")
+            }
+        }
+        .None => ()
+    }
+}
+
+priv fn frender_pattern(items: Vec<Item>, move env: FEnv, decls: [Decl], args: [Arg], isolate: bool, mut out: std.bytes.Bytes, mut errs: Vec<MsgError>) {
+    for it in items {
+        match it {
+            .Text(t) => out.push_str(t),
+            .Expr(e) => frender_expr(e, move env, decls, args, isolate, mut out, mut errs),
+            .Markup(_) => ()
+        }
+    }
+}
+
+@derive(Copy)
+priv struct FSel {
+    mode: u8,
+    text: view str,
+    cat: glotte.plural.Category,
+    num: decimal.Decimal,
+    use_dec: bool,
+}
+
+priv fn fsel_unset() -> FSel {
+    FSel { mode: 3, text: "", cat: .Other, num: decimal.Decimal.zero(), use_dec: false }
+}
+
+priv fn fsel_plain(t: view str) -> FSel {
+    FSel { mode: 0, text: t, cat: .Other, num: decimal.Decimal.zero(), use_dec: false }
+}
+
+priv fn fselect_value(v: FVal, loc: glotte.locale.Locale, mut errs: Vec<MsgError>) -> FSel {
+    if v.kind == 0 {
+        if (v.flags & F_NO_SEL) != 0 {
+            return fsel_plain("")
+        }
+        push_err(mut errs, .BadSelector)
+        return fsel_plain("")
+    }
+    if (v.flags & F_SEL_FAILED) != 0 {
+        push_err(mut errs, .BadSelector)
+        return fsel_plain("")
+    }
+    if (v.flags & F_PERCENT) != 0 {
+        let rd = fround_dec(v.num, 3)
+        let cat = fplural_cat(rd, true, loc)
+        let s = fsel_unset()
+        s.mode = 2
+        s.cat = cat
+        return s
+    }
+    if v.kind == 2 {
+        if !v.sel.is_empty() {
+            return fsel_plain(v.sel)
+        }
+        let s = fsel_unset()
+        s.mode = 1
+        if v.nkind == 0 || v.nkind == 6 {
+            let d0 = parse_dec(v.raw) ?? decimal.Decimal.zero()
+            s.text = v.raw
+            s.cat = fplural_cat(d0, false, loc)
+            s.num = d0
+            s.use_dec = false
+        } else {
+            let rd = fround_dec(v.num, v.no.max_fraction)
+            s.cat = fplural_cat(rd, false, loc)
+            s.num = rd
+            s.use_dec = true
+        }
+        return s
+    }
+    if v.kind == 3 {
+        return fsel_plain(v.raw)
+    }
+    if v.kind == 1 {
+        if !v.sel.is_empty() {
+            return fsel_plain(v.sel)
+        }
+        return fsel_plain(v.raw)
+    }
+    push_err(mut errs, .BadSelector)
+    fsel_plain("")
+}
+
+priv fn fdec_plain_eq(d: decimal.Decimal, key: str) -> bool {
+    let buf: [u8; 64] = [0u8; 64]
+    let n = decimal.Decimal.format_into(d, mut buf) catch { _ => return false }
+    if n != key.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        if buf[i] != key.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn fkey_matches(k: Key, s: FSel) -> bool {
+    match k {
+        .Wildcard => true,
+        .Literal(l) => {
+            if s.mode == 1 {
+                if l.value == glotte.plural.category_name(s.cat) {
+                    return true
+                }
+                if s.use_dec {
+                    return fdec_plain_eq(s.num, l.value)
+                }
+                return l.value == s.text
+            }
+            if s.mode == 2 {
+                return l.value == glotte.plural.category_name(s.cat)
+            }
+            l.value == s.text
+        }
+    }
+}
+
+priv fn fvariant_matches(v: Variant, s0: FSel, s1: FSel, s2: FSel, s3: FSel, m: u64) -> bool {
+    if v.keys.len() != m {
+        return false
+    }
+    if m > 0 && !fkey_matches(v.keys[0], s0) {
+        return false
+    }
+    if m > 1 && !fkey_matches(v.keys[1], s1) {
+        return false
+    }
+    if m > 2 && !fkey_matches(v.keys[2], s2) {
+        return false
+    }
+    if m > 3 && !fkey_matches(v.keys[3], s3) {
+        return false
+    }
+    true
+}
+
+priv fn fselect_selector(
+    move env: FEnv,
+    decls: [Decl],
+    args: [Arg],
+    name: view str,
+    loc: glotte.locale.Locale,
+    mut errs: Vec<MsgError>,
+) -> FSel {
+    if fenv_lookup(move env, decls, args, name) is .Some(v) {
+        if (v.flags & F_UNRESOLVED) != 0 {
+            push_err(mut errs, .UnresolvedVariable)
+        }
+        return fselect_value(v, loc, mut errs)
+    }
+    push_err(mut errs, .UnresolvedVariable)
+    push_err(mut errs, .BadSelector)
+    fsel_unset()
+}
+
+priv fn render_plan_fast(
+    plan: Plan,
+    args: [Arg],
+    loc: glotte.locale.Locale,
+    isolate: bool,
+    mut out: std.bytes.Bytes,
+    mut errs: Vec<MsgError>,
+) {
+    let n = plan.message.decls.len()
+    let env = FEnv { s0: fval_unset(), s1: fval_unset(), s2: fval_unset(), s3: fval_unset(), n: 0, loc: loc }
+    let i: u64 = 0
+    while i < n {
+        let v = feval_decl(plan.message.decls[i], move env, plan.message.decls, args, mut errs)
+        if i == 0 {
+            env.s0 = v
+        } else if i == 1 {
+            env.s1 = v
+        } else if i == 2 {
+            env.s2 = v
+        } else {
+            env.s3 = v
+        }
+        env.n = (i + 1).to_u8()
+        i += 1
+    }
+    match plan.message.body {
+        .Pattern(items) => frender_pattern(items, move env, plan.message.decls, args, isolate, mut out, mut errs),
+        .Matcher(mt) => {
+            let m = mt.selectors.len()
+            let s0 = if m > 0 { fselect_selector(move env, plan.message.decls, args, mt.selectors[0], loc, mut errs) } else { fsel_unset() }
+            let s1 = if m > 1 { fselect_selector(move env, plan.message.decls, args, mt.selectors[1], loc, mut errs) } else { fsel_unset() }
+            let s2 = if m > 2 { fselect_selector(move env, plan.message.decls, args, mt.selectors[2], loc, mut errs) } else { fsel_unset() }
+            let s3 = if m > 3 { fselect_selector(move env, plan.message.decls, args, mt.selectors[3], loc, mut errs) } else { fsel_unset() }
+            let chosen = mt.variants.len()
+            let vi: u64 = 0
+            while vi < mt.variants.len() {
+                if fvariant_matches(mt.variants[vi], s0, s1, s2, s3, m) {
+                    chosen = vi
+                    break
+                }
+                vi += 1
+            }
+            if chosen >= mt.variants.len() && mt.variants.len() > 0 {
+                chosen = mt.variants.len() - 1
+            }
+            if chosen < mt.variants.len() {
+                frender_pattern(mt.variants[chosen].pattern, move env, plan.message.decls, args, isolate, mut out, mut errs)
+            }
+        }
+    }
+}
+
+priv fn is_ascii(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) >= 0x80 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn fopt_value_ok(v: OptValue) -> bool {
+    match v {
+        .Literal(l) => is_ascii(l.value)
+        .Variable(_) => false
+    }
+}
+
+priv fn fexpr_fast(e: Expr) -> bool {
+    if e.operand is .Some(op) {
+        match op {
+            .Literal(l) => {
+                if !is_ascii(l.value) {
+                    return false
+                }
+            }
+            .Variable(n) => {
+                if !is_ascii(n) {
+                    return false
+                }
+            }
+        }
+    }
+    if e.func is .Some(f) {
+        if f != "string" && f != "number" && f != "integer" && f != "percent" {
+            return false
+        }
+    }
+    for o in e.options {
+        if !fopt_value_ok(o.value) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fitems_fast(items: Vec<Item>) -> bool {
+    for it in items {
+        match it {
+            .Text(_) => ()
+            .Expr(e) => {
+                if !fexpr_fast(e) {
+                    return false
+                }
+            }
+            .Markup(_) => return false
+        }
+    }
+    true
+}
+
+priv fn fdecl_fast(d: Decl) -> bool {
+    if !is_ascii(d.name) {
+        return false
+    }
+    fexpr_fast(d.expr)
+}
+
+priv fn message_text_only(m: Message) -> bool {
+    if m.decls.len() > 0 {
+        return false
+    }
+    match m.body {
+        .Pattern(items) => {
+            for it in items {
+                match it {
+                    .Text(_) => ()
+                    .Expr(_) => return false
+                    .Markup(_) => return false
+                }
+            }
+            true
+        }
+        .Matcher(_) => false
+    }
+}
+
+priv fn message_fast(m: Message) -> bool {
+    if m.decls.len() > FSLOTS {
+        return false
+    }
+    for d in m.decls {
+        if !fdecl_fast(d) {
+            return false
+        }
+    }
+    match m.body {
+        .Pattern(items) => fitems_fast(items),
+        .Matcher(mt) => {
+            if mt.selectors.len() > FSLOTS {
+                return false
+            }
+            for s in mt.selectors {
+                if !is_ascii(s) {
+                    return false
+                }
+            }
+            for v in mt.variants {
+                for k in v.keys {
+                    match k {
+                        .Wildcard => ()
+                        .Literal(l) => {
+                            if !is_ascii(l.value) {
+                                return false
+                            }
+                        }
+                    }
+                }
+                if !fitems_fast(v.pattern) {
+                    return false
+                }
+            }
+            true
+        }
+    }
+}
+
+priv fn farg_value_fast(v: ArgValue) -> bool {
+    match v {
+        .Str(s) => is_ascii(s)
+        .Number(n) => is_ascii(n)
+        .Bool(_) => true
+        .DateTime(_) => false
+    }
+}
+
+priv fn fargs_fast(args: [Arg]) -> bool {
+    for a in args {
+        if !is_ascii(a.name) {
+            return false
+        }
+        if !farg_value_fast(a.value) {
+            return false
+        }
+    }
+    true
+}
+
 /// A compiled message plan: source, parsed model, and validation diagnostics.
 pub struct Plan {
     pub src: str,
     pub message: Message,
     pub errors: Vec<MsgError>,
+    pub fast: bool = false,
+    pub text_only: bool = false,
 }
 
 /// Parse and validate a message into a renderable plan.
@@ -1047,14 +1974,34 @@ pub fn compile(src: str) -> Plan {
     if syn is .Some(e) {
         let errs: Vec<MsgError> = [e]
         let msg = Message { decls: [], body: .Pattern([]) }
-        return Plan { src: src.clone(), message: msg, errors: errs }
+        return Plan { src: src.clone(), message: msg, errors: errs, fast: false, text_only: false }
     }
     let msg = mo ?? Message { decls: [], body: .Pattern([]) }
     let errs = validate(msg)
-    Plan { src: src.clone(), message: msg, errors: errs }
+    let fast = errs.len() == 0 && message_fast(msg)
+    let text_only = errs.len() == 0 && message_text_only(msg)
+    Plan { src: src.clone(), message: msg, errors: errs, fast: fast, text_only: text_only }
 }
 
 priv fn render_plan(plan: Plan, args: [Arg], loc: glotte.locale.Locale, isolate: bool, mut out: std.bytes.Bytes, mut errs: Vec<MsgError>) {
+    if plan.text_only {
+        if plan.message.body is .Pattern(items) {
+            for it in items {
+                if it is .Text(t) {
+                    out.push_str(t)
+                }
+            }
+        }
+        return
+    }
+    if plan.fast && fargs_fast(args) {
+        render_plan_fast(plan, args, loc, isolate, mut out, mut errs)
+        return
+    }
+    render_plan_slow(plan, args, loc, isolate, mut out, mut errs)
+}
+
+priv fn render_plan_slow(plan: Plan, args: [Arg], loc: glotte.locale.Locale, isolate: bool, mut out: std.bytes.Bytes, mut errs: Vec<MsgError>) {
     for e in plan.errors {
         errs.push(e)
     }

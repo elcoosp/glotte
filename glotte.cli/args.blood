@@ -11,15 +11,24 @@ pub struct CheckArgs {
     files: Vec<str>,
 }
 
-/// `glotte extract [--locale L] [--out FILE] SOURCE...`
+/// `glotte extract [--locale L] [--out FILE] [--graph] SOURCE...`
 @derive(cli.Command)
 pub struct ExtractArgs {
     @cli.Command(long: "locale", help: "Source locale written to the catalogue frontmatter")
     locale: str = "en",
     @cli.Command(long: "out", help: "Write the extracted catalogue to this file (stdout otherwise)")
     out: str = "",
+    @cli.Command(long: "graph", help: "Follow import/use statements from each entry file and scan the whole graph")
+    graph: bool = false,
     @cli.Command(positional: true, help: "Blood/bsx source files to scan")
     files: Vec<str>,
+}
+
+/// `glotte lsp [--root DIR]`
+@derive(cli.Command)
+pub struct LspArgs {
+    @cli.Command(long: "root", help: "Workspace root whose i18n/*.mf2 catalogues feed completion (default: cwd)")
+    root: str = "",
 }
 
 /// `glotte fmt [--write] CATALOGUE...`
