@@ -1,0 +1,20 @@
+namespace glotte.bench
+
+pub fn bench_locale_parse(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let l = glotte.locale.parse("sr-Latn-RS") ?? glotte.locale.root()
+        acc = acc.wrapping_add(glotte.locale.to_str(l).len())
+    }
+    acc
+}
+
+pub fn bench_locale_match_accept(mut b: std.perf.Bencher) -> u64 {
+    let supported: [glotte.locale.Locale] = [locale_of("en"), locale_of("fr"), locale_of("ar"), locale_of("ja"), locale_of("ru")]
+    let acc: u64 = 0u64
+    while b.step() {
+        let picked = glotte.locale.match_accept("en;q=0.4, fr-CA;q=0.9, ja;q=0.2", supported)
+        acc = acc.wrapping_add(glotte.locale.to_str(picked).len())
+    }
+    acc
+}

@@ -1,0 +1,11 @@
+namespace glotte.bench
+
+pub fn bench_plural_category(mut b: std.perf.Bencher) -> u64 {
+    let fr = locale_of("fr")
+    let acc: u64 = 0u64
+    while b.step() {
+        let c = glotte.plural.category_i64(fr, 1_234_567i64, .Cardinal)
+        acc = acc.wrapping_add(glotte.plural.category_name(c).len())
+    }
+    acc
+}

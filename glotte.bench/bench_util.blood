@@ -1,0 +1,5 @@
+namespace glotte.bench
+
+pub fn locale_of(tag: str) -> glotte.locale.Locale {
+    glotte.locale.parse(tag) ?? glotte.locale.root()
+}

@@ -1,0 +1,14 @@
+namespace glotte.bench
+
+pub fn bench_date_format(mut b: std.perf.Bencher) -> u64 {
+    let fr = locale_of("fr")
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    let date = std.time.date(2026, 12, 27) ?? std.time.civil_from_days(0)
+    let acc: u64 = 0u64
+    while b.step() {
+        out.clear()
+        glotte.date.format(date, fr, .Long, mut out)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}

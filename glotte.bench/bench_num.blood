@@ -1,0 +1,28 @@
+namespace glotte.bench
+
+pub fn bench_num_format_i64(mut b: std.perf.Bencher) -> u64 {
+    let fr = locale_of("fr")
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    let opts = glotte.num.NumberOptions {}
+    let acc: u64 = 0u64
+    while b.step() {
+        out.clear()
+        glotte.num.format_i64(-1_234_567i64, fr, opts, mut out)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
+
+pub fn bench_num_format_decimal(mut b: std.perf.Bencher) -> u64 {
+    let en = locale_of("en")
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    let opts = glotte.num.NumberOptions {}
+    let d = decimal.Decimal.parse("1234567.891") ?? decimal.Decimal.from_i64(0)
+    let acc: u64 = 0u64
+    while b.step() {
+        out.clear()
+        glotte.num.format(d, en, opts, mut out)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}

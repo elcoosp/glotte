@@ -1,0 +1,51 @@
+namespace glotte.bench
+
+pub fn bench_msg_render_simple(mut b: std.perf.Bencher) -> u64 {
+    let en = locale_of("en")
+    let plan = glotte.msg.compile("Hello, world!")
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    let acc: u64 = 0u64
+    while b.step() {
+        out.clear()
+        let e = glotte.msg.render(plan, [], en, mut out)
+        acc = acc.wrapping_add(out.len())
+        if e is .Some(_) {
+            acc = acc.wrapping_add(1)
+        }
+    }
+    acc
+}
+
+pub fn bench_msg_render_plural(mut b: std.perf.Bencher) -> u64 {
+    let en = locale_of("en")
+    let plan = glotte.msg.compile(r".input {$n :number} .match $n one {{one item}} * {{many items}}")
+    let args: [glotte.msg.Arg] = [glotte.msg.Arg { name: "n", value: .Number("5") }]
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    let acc: u64 = 0u64
+    while b.step() {
+        out.clear()
+        let e = glotte.msg.render(plan, args, en, mut out)
+        acc = acc.wrapping_add(out.len())
+        if e is .Some(_) {
+            acc = acc.wrapping_add(1)
+        }
+    }
+    acc
+}
+
+pub fn bench_msg_render_select(mut b: std.perf.Bencher) -> u64 {
+    let en = locale_of("en")
+    let plan = glotte.msg.compile(r".input {$g :string} .match $g male {{He replied}} female {{She replied}} * {{They replied}}")
+    let args: [glotte.msg.Arg] = [glotte.msg.Arg { name: "g", value: .Str("female") }]
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    let acc: u64 = 0u64
+    while b.step() {
+        out.clear()
+        let e = glotte.msg.render(plan, args, en, mut out)
+        acc = acc.wrapping_add(out.len())
+        if e is .Some(_) {
+            acc = acc.wrapping_add(1)
+        }
+    }
+    acc
+}

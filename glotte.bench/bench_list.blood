@@ -1,0 +1,14 @@
+namespace glotte.bench
+
+pub fn bench_list_format(mut b: std.perf.Bencher) -> u64 {
+    let en = locale_of("en")
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    let items: [str] = ["a", "b", "c", "d"]
+    let acc: u64 = 0u64
+    while b.step() {
+        out.clear()
+        glotte.list.format(items, en, .And, mut out)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
