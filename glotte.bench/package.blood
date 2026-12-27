@@ -1,0 +1,9 @@
+Package {
+    name: "glotte.bench"
+    version: "0.1.0"
+    caps: [.Clock]
+    deps: [
+        Dep { name: "glotte", caps: [] }
+        Dep { name: "decimal", source: .Blood, caps: [] }
+    ]
+}
