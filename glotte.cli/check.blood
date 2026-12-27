@@ -8,7 +8,25 @@ namespace glotte.cli.check
 //   GLT-0105 unreadable catalogue
 
 priv fn report(file: str, code: str, detail: str) needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("${file}: ${code}: ${detail}")
+    let snap = thrombin.Snapshot {
+        kind: "glotte.Diagnostic",
+        message: detail.clone(),
+        code: code.clone(),
+        severity: thrombin.Severity.Error,
+        help: "",
+        url: "",
+        retry: thrombin.RetryHint { retryable: false, backoff_ms: 0u64, max_attempts: 0u32 },
+        http_status: 0u16,
+        causes: [],
+        context: [],
+        attachments: [],
+        notes: [],
+        payload: "",
+        site: thrombin.Site { id: 0u64, file: file.clone(), line: 0u32, col: 0u32 },
+        backtrace: [],
+    }
+    let body: str = thrombin.Snapshot.render(snap, thrombin.Handler.Compact)
+    std.sys.Stdio.eprintln("${file}: ${body}")
 }
 
 priv fn has_key(cat: glotte.msg.Catalogue, key: str) -> bool {

@@ -4,7 +4,8 @@ Lock {
       name: "aorte"
       url: "https://github.com/elcoosp/aorte.git"
       version: "0.1.0"
-      commit: "a413e0ef22e17643ba9b59231cf83f0109f7363c"
+      ref: "refs/tags/v0.1.1"
+      commit: "0bf98f178ae566e211cc89e9692715d2628adf97"
       hash: "blake3:bf7bd27ee9786b260f3244fa9cc5b7ec5803a7d69045f5dc6a483c75aa663bfc"
       path: "aorte"
       deps: ["config", "verify"]
@@ -38,6 +39,14 @@ Lock {
       commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
       hash: "blake3:b8f85e4544f4b304bc8fab6beccd092848f4e9cd56fe74cb781a3cee96252550"
       path: "pkg/syntax"
+    }
+    LockedDep {
+      name: "thrombin"
+      url: "https://github.com/elcoosp/thrombin.git"
+      version: "0.1.0"
+      commit: "db1753f7125a6be57951f3114a3d177844759367"
+      hash: "blake3:463c18566c97184cdee7004a9b6bb3eda1f8f9e3273e00ca9f81319c82b5df89"
+      path: "thrombin"
     }
     LockedDep {
       name: "toml"
