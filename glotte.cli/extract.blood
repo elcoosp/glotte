@@ -185,7 +185,7 @@ pub fn run(args: glotte.cli.ExtractArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio
     for file in sources {
         let text = std.sys.Fs.read_text(file) catch {
             _ => {
-                std.sys.Stdio.eprintln("${file}: GLT-0201: cannot read source file")
+                glotte.cli.emit(file, "GLT-0201", "cannot read source file", "check that the path exists and is readable")
                 return 1
             }
         }

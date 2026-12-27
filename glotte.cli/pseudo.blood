@@ -115,7 +115,7 @@ pub fn run(args: glotte.cli.PseudoArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio 
     for file in args.files {
         let text = std.sys.Fs.read_text(file) catch {
             _ => {
-                std.sys.Stdio.eprintln("${file}: GLT-0401: cannot read catalogue")
+                glotte.cli.emit(file, "GLT-0401", "cannot read catalogue", "")
                 return 1
             }
         }

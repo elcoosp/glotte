@@ -55,7 +55,7 @@ priv fn print_chain(loc: glotte.locale.Locale) needs { std.sys.Stdio } {
 priv fn print_number_facts(loc: glotte.locale.Locale, raw: str, ordinal: bool) needs { std.sys.Stdio } {
     let d = decimal.Decimal.parse(raw) catch {
         _ => {
-            std.sys.Stdio.eprintln("glotte debug: invalid number '${raw}'")
+            glotte.cli.emit("--number", "GLT-0503", "invalid number '${raw}'", "")
             return
         }
     }
@@ -80,7 +80,7 @@ priv fn print_number_facts(loc: glotte.locale.Locale, raw: str, ordinal: bool) n
 pub fn run(args: glotte.cli.DebugArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let loc = glotte.locale.parse(args.locale) catch {
         _ => {
-            std.sys.Stdio.eprintln("glotte debug: invalid locale '${args.locale}'")
+            glotte.cli.emit("--locale", "GLT-0501", "invalid locale '${args.locale}'", "use a BCP47 tag like fr-FR")
             return 2
         }
     }
@@ -104,24 +104,24 @@ pub fn run(args: glotte.cli.DebugArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio }
     if !args.catalogue.is_empty() && !args.key.is_empty() {
         let text = std.sys.Fs.read_text(args.catalogue) catch {
             _ => {
-                std.sys.Stdio.eprintln("glotte debug: cannot read catalogue '${args.catalogue}'")
+                glotte.cli.emit(args.catalogue, "GLT-0502", "cannot read catalogue", "")
                 return 1
             }
         }
         let cat = glotte.msg.compile_catalogue(text, canonical)
         for e in cat.errors {
-            std.sys.Stdio.eprintln("${args.catalogue}: GLT-0102: ${glotte.msg.error_name(e.kind)} at ${e.start}..${e.end}")
+            glotte.cli.emit(args.catalogue, "GLT-0102", "${glotte.msg.error_name(e.kind)} at ${e.start}..${e.end}", "")
         }
         let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
         let errs: Vec<glotte.msg.MsgError> = []
         let args_m: [glotte.msg.Arg] = []
         let found = glotte.msg.render_catalogue(cat, args.key, args_m, canonical, mut out, mut errs)
         if !found {
-            std.sys.Stdio.eprintln("glotte debug: key '${args.key}' not found in ${args.catalogue}")
+            glotte.cli.emit(args.catalogue, "GLT-0504", "key '${args.key}' not found", "check the key in the catalogue")
             return 1
         }
         for e in errs {
-            std.sys.Stdio.eprintln("render diagnostic: ${glotte.msg.error_name(e.kind)} at ${e.start}..${e.end}")
+            glotte.cli.emit(args.catalogue, "GLT-0150", "${glotte.msg.error_name(e.kind)} at ${e.start}..${e.end}", "")
         }
         std.sys.Stdio.write_out("rendered: ${out.to_str() ?? ""}\n") catch {
             _ => return 1

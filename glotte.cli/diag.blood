@@ -1,0 +1,57 @@
+namespace glotte.cli
+
+// Thrombin-backed CLI diagnostics: stable GLT-* codes, JSON/Compact rendering.
+
+pub fn diag_kind(code: str) -> str {
+    if code.starts_with("GLT-01") {
+        return "glotte.Check"
+    } else if code.starts_with("GLT-02") {
+        return "glotte.Extract"
+    } else if code.starts_with("GLT-03") {
+        return "glotte.Fmt"
+    } else if code.starts_with("GLT-04") {
+        return "glotte.Pseudo"
+    } else if code.starts_with("GLT-05") {
+        return "glotte.Debug"
+    }
+    "glotte.Diagnostic"
+}
+
+pub fn diag_severity(code: str) -> thrombin.Severity {
+    if code == "GLT-0401" || code.starts_with("GLT-05") {
+        return thrombin.Severity.Warning
+    }
+    thrombin.Severity.Error
+}
+
+/// Emit one diagnostic line to stderr through thrombin's Compact handler.
+pub fn emit(file: str, code: str, detail: str, help: str) needs { std.sys.Stdio } {
+    let snap = thrombin.Snapshot {
+        kind: diag_kind(code),
+        message: detail.clone(),
+        code: code.clone(),
+        severity: diag_severity(code),
+        help: help.clone(),
+        url: "",
+        retry: thrombin.RetryHint { retryable: false, backoff_ms: 0u64, max_attempts: 0u32 },
+        http_status: 0u16,
+        causes: [],
+        context: [],
+        attachments: [],
+        notes: [],
+        payload: "",
+        site: thrombin.Site { id: 0u64, file: file.clone(), line: 0u32, col: 0u32 },
+        backtrace: [],
+    }
+    let body: str = thrombin.Snapshot.render(snap, thrombin.Handler.Compact)
+    std.sys.Stdio.eprintln("${file}: ${body}")
+}
+
+test "diagnostic kinds follow the code prefix" {
+    assert diag_kind("GLT-0101") == "glotte.Check"
+    assert diag_kind("GLT-0201") == "glotte.Extract"
+    assert diag_kind("GLT-0302") == "glotte.Fmt"
+    assert diag_kind("GLT-0401") == "glotte.Pseudo"
+    assert diag_kind("GLT-0501") == "glotte.Debug"
+    assert diag_kind("GLT-9999") == "glotte.Diagnostic"
+}

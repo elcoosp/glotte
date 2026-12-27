@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.3.1 — diagnostics alignment
+
+- All CLI diagnostics (check, extract, fmt, pseudo, debug) route through the shared
+  thrombin-backed `glotte.cli.emit` helper (kind by GLT prefix, severity per THRO-1 mapping).
+- Stable codes: GLT-0101..0105 (check), GLT-0201 (extract), GLT-0301/0302 (fmt), GLT-0401
+  (pseudo, warning), GLT-0501..0504 (debug, warning), GLT-0150 (render diagnostic).
+
 ## v0.3.0 — performance, DX, remaining M4
 
 ### Added

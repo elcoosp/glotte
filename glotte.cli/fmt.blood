@@ -36,14 +36,14 @@ pub fn run(args: glotte.cli.FmtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     for file in args.files {
         let text = std.sys.Fs.read_text(file) catch {
             _ => {
-                std.sys.Stdio.eprintln("${file}: GLT-0301: cannot read catalogue")
+                glotte.cli.emit(file, "GLT-0301", "cannot read catalogue", "")
                 bad += 1
                 continue
             }
         }
         let (rendered, errs) = canonical_catalogue(text, fallback)
         if errs > 0 {
-            std.sys.Stdio.eprintln("${file}: GLT-0302: catalogue has ${errs} message error(s); refusing to format")
+            glotte.cli.emit(file, "GLT-0302", "catalogue has ${errs} message error(s); refusing to format", "fix the MF2 errors first")
             bad += 1
             continue
         }
