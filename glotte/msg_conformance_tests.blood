@@ -1,0 +1,260 @@
+namespace glotte.msg
+
+@derive(std.Json)
+struct RawError {
+    @std.Json(rename: "type") kind: str = "",
+}
+
+@derive(std.Json)
+struct RawParam {
+    name: str = "",
+    r#type: Option<str>,
+    value: std.json.Value,
+}
+
+@derive(std.Json)
+struct RawCase {
+    src: str = "",
+    description: Option<str>,
+    exp: Option<str>,
+    params: Vec<RawParam> = [],
+    expErrors: Vec<RawError> = [],
+    locale: Option<str>,
+    bidiIsolation: Option<str>,
+    tags: Vec<str> = [],
+}
+
+@derive(std.Json)
+struct RawDefaults {
+    locale: Option<str>,
+    bidiIsolation: Option<str>,
+    expErrors: Vec<RawError> = [],
+}
+
+@derive(std.Json)
+struct RawFile {
+    defaultTestProperties: Option<RawDefaults>,
+    tests: Vec<RawCase> = [],
+}
+
+fn read_fixture(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch { _ => "" }
+}
+
+fn param_to_arg(p: RawParam) -> Arg {
+    let val = match p.value {
+        .Str { value } => ArgValue.Str(value.clone())
+        .Number { value } => ArgValue.Number(value.text.clone())
+        .Bool { value } => ArgValue.Bool(value)
+        _ => ArgValue.Str("")
+    }
+    Arg { name: p.name.clone(), value: val }
+}
+
+fn err_names(errs: Vec<MsgError>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in errs {
+        out.push(error_name(e.kind))
+    }
+    out
+}
+
+fn expected_names(v: Vec<RawError>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in v {
+        out.push(e.kind.clone())
+    }
+    out
+}
+
+fn same_multiset(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let used: Vec<bool> = []
+    let i: u64 = 0
+    while i < b.len() {
+        used.push(false)
+        i += 1
+    }
+    for x in a {
+        let found = false
+        let j: u64 = 0
+        while j < b.len() {
+            if !used[j] && b[j] == x {
+                used[j] = true
+                found = true
+                break
+            }
+            j += 1
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+/// Replay one suite file, returning (passed, failed, first_failures).
+fn replay_file(path: str) -> (u64, u64, Vec<str>) needs { std.sys.Fs } {
+    let text = read_fixture(path)
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let fails: Vec<str> = []
+    if text.is_empty() {
+        fails.push("missing file: ${path}")
+        return (0, 1, fails)
+    }
+    let file = std.json.decode<RawFile>(text) catch {
+        _ => {
+            fails.push("bad json: ${path}")
+            return (0, 1, fails)
+        }
+    }
+    let defs = file.defaultTestProperties ?? RawDefaults { locale: .None, bidiIsolation: .None, expErrors: [] }
+    for tc in file.tests {
+        let locstr = tc.locale ?? defs.locale ?? "en-US"
+        let loc = glotte.locale.parse(locstr) ?? glotte.locale.root()
+        let args: Vec<Arg> = []
+        for p in tc.params {
+            args.push(param_to_arg(p))
+        }
+        let plan = compile(tc.src)
+        let out = std.bytes.Bytes.with_capacity(128)
+        let errs: Vec<MsgError> = []
+        let bidi_mode = (tc.bidiIsolation ?? defs.bidiIsolation ?? "none") == "default"
+        render_diag_bidi(plan, args, loc, bidi_mode, mut out, mut errs)
+        let got_err = err_names(errs)
+        let exp_err = if tc.expErrors.len() > 0 { expected_names(tc.expErrors) } else { expected_names(defs.expErrors) }
+        let ok = same_multiset(got_err, exp_err)
+        if tc.exp is .Some(want) {
+            let got = out.to_str() ?? ""
+            if got != want {
+                ok = false
+            }
+        }
+        if ok {
+            passed += 1
+        } else {
+            failed += 1
+            if fails.len() < 100 {
+                let got = out.to_str() ?? ""
+                let want = tc.exp ?? ""
+                fails.push("FAIL ${path} | ${tc.src} | got=[${got}] want=[${want}] gotErr=[${show_list(got_err)}] wantErr=[${show_list(exp_err)}]")
+            }
+        }
+    }
+    (passed, failed, fails)
+}
+
+fn show_list(xs: Vec<str>) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < xs.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(xs[i])
+        i += 1
+    }
+    out
+}
+
+fn suite_files() -> Vec<str> {
+    [
+        "fixtures/mf2/syntax.json",
+        "fixtures/mf2/syntax-errors.json",
+        "fixtures/mf2/data-model-errors.json",
+        "fixtures/mf2/pattern-selection.json",
+        "fixtures/mf2/fallback.json",
+        "fixtures/mf2/bidi.json",
+        "fixtures/mf2/u-options.json",
+        "fixtures/mf2/functions/string.json",
+        "fixtures/mf2/functions/number.json",
+        "fixtures/mf2/functions/integer.json",
+        "fixtures/mf2/functions/percent.json",
+        "fixtures/mf2/functions/offset.json",
+        "fixtures/mf2/functions/currency.json",
+        "fixtures/mf2/functions/date.json",
+        "fixtures/mf2/functions/time.json",
+        "fixtures/mf2/functions/datetime.json",
+    ]
+}
+
+test "mf2 official suite replay" {
+    provide { std.sys.Host } {
+        let total_pass: u64 = 0
+        let total_fail: u64 = 0
+        let all_fails: Vec<str> = []
+        for path in suite_files() {
+            let (p, f, fs) = replay_file(path)
+            total_pass += p
+            total_fail += f
+            for line in fs {
+                all_fails.push(line.clone())
+            }
+        }
+        for line in all_fails {
+            let shown = line.clone()
+            dbg(shown)
+        }
+        dbg("MF2 conformance: passed=${total_pass} failed=${total_fail}")
+        assert total_fail == 0
+    }
+}
+
+fn roundtrip_file(path: str) -> (u64, u64, Vec<str>) needs { std.sys.Fs } {
+    let text = read_fixture(path)
+    let ok_count: u64 = 0
+    let bad_count: u64 = 0
+    let fails: Vec<str> = []
+    if text.is_empty() {
+        return (0, 0, fails)
+    }
+    let file = std.json.decode<RawFile>(text) catch { _ => return (0, 0, fails) }
+    for tc in file.tests {
+        let (m, e) = parse(tc.src)
+        if e.is_none() {
+            if m is .Some(msg) {
+                let once = serialize_message(msg)
+                let (m2, e2) = parse(once)
+                let ok = false
+                if e2.is_none() && m2 is .Some(msg2) {
+                    ok = serialize_message(msg2) == once
+                }
+                if ok {
+                    ok_count += 1
+                } else {
+                    bad_count += 1
+                    if fails.len() < 50 {
+                        fails.push("ROUNDTRIP ${path} | ${once}")
+                    }
+                }
+            }
+        }
+    }
+    (ok_count, bad_count, fails)
+}
+
+test "mf2 parser round-trip over official suite" {
+    provide { std.sys.Host } {
+        let total_ok: u64 = 0
+        let total_bad: u64 = 0
+        let all_fails: Vec<str> = []
+        for path in suite_files() {
+            let (ok, bad, fs) = roundtrip_file(path)
+            total_ok += ok
+            total_bad += bad
+            for line in fs {
+                all_fails.push(line.clone())
+            }
+        }
+        for line in all_fails {
+            let shown = line.clone()
+            dbg(shown)
+        }
+        dbg("MF2 round-trip: ok=${total_ok} bad=${total_bad}")
+        assert total_bad == 0
+        assert total_ok > 250
+    }
+}

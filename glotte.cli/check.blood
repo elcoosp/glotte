@@ -1,7 +1,174 @@
 namespace glotte.cli.check
 
+// Stable diagnostic codes:
+//   GLT-0101 empty message
+//   GLT-0102 malformed message (MF2 syntax/data-model error)
+//   GLT-0103 key missing from target catalogue
+//   GLT-0104 plural category missing for the target locale
+//   GLT-0105 unreadable catalogue
+
+priv fn report(file: str, code: str, detail: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${file}: ${code}: ${detail}")
+}
+
+priv fn has_key(cat: glotte.msg.Catalogue, key: str) -> bool {
+    for e in cat.entries {
+        if e.key == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn selector_is_plural(m: glotte.msg.Message, name: str) -> bool {
+    for d in m.decls {
+        if d.name == name {
+            if d.expr.func is .Some(f) {
+                return f == "number" || f == "integer" || f == "percent" || f == "currency"
+            }
+            return false
+        }
+    }
+    false
+}
+
+priv fn variants_have_key(variants: [glotte.msg.Variant], name: str) -> bool {
+    for v in variants {
+        for k in v.keys {
+            if k is .Literal(lit) {
+                if lit.value == name {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn variants_have_wildcard(variants: [glotte.msg.Variant]) -> bool {
+    for v in variants {
+        for k in v.keys {
+            if k is .Wildcard {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn category_for_bit(bit: u64) -> str {
+    if bit == 0 { return "zero" }
+    if bit == 1 { return "one" }
+    if bit == 2 { return "two" }
+    if bit == 3 { return "few" }
+    if bit == 4 { return "many" }
+    "other"
+}
+
+priv fn check_entry_plurals(file: str, key: str, cat: glotte.msg.Catalogue, entry: glotte.msg.CatalogueEntry, mut failures: u64) needs { std.sys.Stdio } {
+    if entry.plan.message.body is .Matcher(m) {
+        for sel in m.selectors {
+            if selector_is_plural(entry.plan.message, sel) {
+                if !variants_have_wildcard(m.variants.view_of()) {
+                    let mask = glotte.plural.categories(cat.locale, .Cardinal).to_u64()
+                    let bit: u64 = 0
+                    while bit < 6 {
+                        let flag: u64 = 1u64 << bit
+                        if (mask & flag) != 0 {
+                            let name = category_for_bit(bit)
+                            if !variants_have_key(m.variants.view_of(), name) {
+                                report(file, "GLT-0104", "key '${key}' is missing plural category '${name}' for locale ${cat.locale_tag}")
+                                failures += 1
+                            }
+                        }
+                        bit += 1
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn run(args: glotte.cli.CheckArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let _ = args
-    std.sys.Stdio.eprintln("glotte check: not wired yet")
-    1
+    if args.files.len() == 0 {
+        std.sys.Stdio.eprintln("glotte check: no catalogue files given")
+        return 2
+    }
+    let failures: u64 = 0
+    let want_locale = glotte.locale.parse(args.locale) ?? glotte.locale.root()
+    let source_keys: Vec<str> = []
+    let have_source = !args.source.is_empty()
+    if have_source {
+        let text = std.sys.Fs.read_text(args.source) catch {
+            _ => {
+                report(args.source, "GLT-0105", "cannot read source catalogue")
+                return 1
+            }
+        }
+        let src_cat = glotte.msg.compile_catalogue(text, want_locale)
+        for e in src_cat.entries {
+            source_keys.push(e.key.clone())
+        }
+    }
+    for file in args.files {
+        let text = std.sys.Fs.read_text(file) catch {
+            _ => {
+                report(file, "GLT-0105", "cannot read catalogue")
+                failures += 1
+                continue
+            }
+        }
+        let cat = glotte.msg.compile_catalogue(text, want_locale)
+        for e in cat.errors {
+            report(file, "GLT-0102", "${glotte.msg.error_name(e.kind)} at ${e.start}..${e.end}")
+            failures += 1
+        }
+        for entry in cat.entries {
+            if entry.plan.src.trim().is_empty() {
+                report(file, "GLT-0101", "key '${entry.key}' is empty")
+                failures += 1
+            }
+            if have_source {
+                for k in source_keys {
+                    if !has_key(cat, k) {
+                        report(file, "GLT-0103", "key '${k}' is missing (present in source catalogue)")
+                        failures += 1
+                    }
+                }
+            }
+            check_entry_plurals(file, entry.key, cat, entry, mut failures)
+        }
+    }
+    if failures > 0 {
+        return 1
+    }
+    0
+}
+
+test "check accepts a valid catalogue" {
+    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs } {
+        let path = "en.mf2"
+        std.sys.write_text(path, "---\nlocale: en\n---\ngreet = Hello, {$$name}!\n") catch {
+            _ => ()
+        }
+        let args = glotte.cli.CheckArgs { locale: "", source: "", files: [path] }
+        let code = run(args)
+        assert code == 0
+    }
+    }
+}
+
+test "check reports a missing plural category" {
+    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs } {
+        let path = "ru.mf2"
+        std.sys.write_text(path, "---\nlocale: ru\n---\nitems = .local $$count = {1 :number} .match $$count one {{one}} other {{other}}\n") catch {
+            _ => ()
+        }
+        let args = glotte.cli.CheckArgs { locale: "", source: "", files: [path] }
+        let code = run(args)
+        assert code == 1
+    }
+    }
 }

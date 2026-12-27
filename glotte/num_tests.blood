@@ -1,0 +1,105 @@
+namespace glotte.num
+
+priv fn loc(tag: str) -> glotte.locale.Locale {
+    glotte.locale.parse(tag) ?? glotte.locale.root()
+}
+
+priv fn dec(s: str) -> decimal.Decimal {
+    decimal.Decimal.parse(s) ?? decimal.Decimal.ONE
+}
+
+test "formats an integer in English" {
+    let o = NumberOptions {}
+    assert format_i64_str(1234567, loc("en"), o) == "1,234,567"
+}
+
+test "formats a negative decimal in English" {
+    let o = NumberOptions {}
+    assert format_str(dec("-1234567.891"), loc("en"), o) == "-1,234,567.891"
+}
+
+test "zero formats without a sign or fraction" {
+    let o = NumberOptions {}
+    assert format_str(dec("0.0"), loc("en"), o) == "0"
+    assert format_str(dec("-0.0"), loc("en"), o) == "0"
+}
+
+test "fraction digits round and trim" {
+    let o = NumberOptions {}
+    assert format_str(dec("1.5"), loc("en"), o) == "1.5"
+    assert format_str(dec("1.23456"), loc("en"), o) == "1.235"
+    assert format_str(dec("1.005"), loc("en"), o) == "1.005"
+}
+
+test "min and max fraction control padding and rounding" {
+    let o1 = NumberOptions { min_fraction: 2, max_fraction: 2 }
+    assert format_str(dec("1.5"), loc("en"), o1) == "1.50"
+    let o2 = NumberOptions { max_fraction: 0 }
+    assert format_str(dec("2.5"), loc("en"), o2) == "2"
+    assert format_str(dec("3.5"), loc("en"), o2) == "4"
+    let o3 = NumberOptions { max_fraction: 0, rounding: .HalfAwayFromZero }
+    assert format_str(dec("2.5"), loc("en"), o3) == "3"
+}
+
+test "grouping modes" {
+    let o = NumberOptions { grouping: .None }
+    assert format_i64_str(1234567, loc("en"), o) == "1234567"
+    let o2 = NumberOptions { grouping: .Always }
+    assert format_i64_str(1234, loc("en"), o2) == "1,234"
+}
+
+test "percent multiplies by one hundred" {
+    let o = NumberOptions { style: .Percent }
+    assert format_str(dec("0.5"), loc("en"), o) == "50%"
+    assert format_str(dec("0.1234"), loc("fr"), o) == "12,34\u{a0}%"
+}
+
+test "currency uses the locale currency pattern" {
+    let o_en = with_currency(NumberOptions { style: .Currency }, "USD")
+    assert format_str(dec("1234.5"), loc("en"), o_en) == "USD1,234.50"
+    let o_fr = with_currency(NumberOptions { style: .Currency }, "EUR")
+    assert format_str(dec("1234.5"), loc("fr"), o_fr) == "1\u{202f}234,50\u{a0}EUR"
+}
+
+test "scientific normalization and rounding" {
+    let o = NumberOptions { style: .Scientific }
+    assert format_str(dec("1234.56"), loc("en"), o) == "1.235E3"
+    assert format_str(dec("0.0015"), loc("en"), o) == "1.5E-3"
+    assert format_str(dec("0"), loc("en"), o) == "0E0"
+}
+
+test "numbering latn forces latin digits in Arabic" {
+    let o = NumberOptions { numbering: .Latn }
+    assert format_str(dec("1234.5"), loc("ar"), o) == "1,234.5"
+}
+
+test "native numbering uses Arabic digits by default" {
+    let o = NumberOptions {}
+    assert format_str(dec("1234.5"), loc("ar"), o) == "١٬٢٣٤٫٥"
+}
+
+test "u64 fast path" {
+    let o = NumberOptions {}
+    assert format_u64_str(18446744073709551615, loc("en"), o) == "18,446,744,073,709,551,615"
+}
+
+test "i64 minimum" {
+    let o = NumberOptions {}
+    assert format_i64_str(-9223372036854775807, loc("en"), o) == "-9,223,372,036,854,775,807"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_hot(mut out: std.bytes.Bytes, l: glotte.locale.Locale, d: decimal.Decimal) {
+    format(d, l, NumberOptions {}, mut out)
+    format(d, l, NumberOptions { style: .Percent }, mut out)
+    format(d, l, NumberOptions { style: .Scientific }, mut out)
+    format(d, l, NumberOptions { style: .Currency }, mut out)
+}
+
+test "formatting does not allocate on the heap" {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let l = loc("fr")
+    let d = dec("-1234567.891")
+    budget_hot(mut out, l, d)
+    assert out.len() > 0
+}

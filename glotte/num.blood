@@ -1,0 +1,449 @@
+namespace glotte.num
+
+/// Rendering style for a formatted number.
+@derive(Copy, std.Eq) pub enum Style {
+    Decimal,
+    Percent,
+    Scientific,
+    Compact,
+    Currency,
+    Unit,
+}
+
+/// When to insert group separators in the integer part.
+@derive(Copy, std.Eq) pub enum Grouping {
+    Auto,
+    None,
+    Always,
+}
+
+/// Which decimal digits to use.
+@derive(Copy, std.Eq) pub enum Numbering {
+    Auto,
+    Latn,
+    Native,
+}
+
+/// Options for number formatting. Copyable so callers can reuse them.
+@derive(Copy) pub struct NumberOptions {
+    pub style: Style = .Decimal,
+    pub min_fraction: u8 = 0,
+    pub max_fraction: u8 = 3,
+    pub rounding: decimal.Rounding = .HalfEven,
+    pub grouping: Grouping = .Auto,
+    pub numbering: Numbering = .Auto,
+    pub currency: [u8; 3] = [0, 0, 0],
+    pub currency_len: u8 = 0,
+}
+
+/// Return options with the currency code set (up to three ASCII bytes).
+pub fn with_currency(o: NumberOptions, code: str) -> NumberOptions {
+    let r = o
+    let n = code.len()
+    let lim = if n > 3 { 3 } else { n }
+    let i: u64 = 0
+    while i < lim {
+        r.currency[i] = code.byte(i)
+        i += 1
+    }
+    r.currency_len = lim.to_u8()
+    r
+}
+
+/// Format a signed 64-bit integer.
+pub fn format_i64(n: i64, loc: glotte.locale.Locale, o: NumberOptions, mut out: std.bytes.Bytes) {
+    format(decimal.Decimal.from_i64(n), loc, o, mut out)
+}
+
+/// Format an unsigned 64-bit integer.
+pub fn format_u64(n: u64, loc: glotte.locale.Locale, o: NumberOptions, mut out: std.bytes.Bytes) {
+    format(decimal.Decimal.from_u64(n), loc, o, mut out)
+}
+
+/// Format a decimal value into the caller's byte buffer, zero-alloc.
+pub fn format(d: decimal.Decimal, loc: glotte.locale.Locale, o: NumberOptions, mut out: std.bytes.Bytes) {
+    let li = locale_of(loc)
+    let native = is_native(o)
+    let row = glotte.data.num.system_row(li, native)
+    let min0 = o.min_fraction
+    let max0 = o.max_fraction
+    let max_f: u64 = if max0 > 28 { 28 } else { max0.to_u64() }
+    let cur_max = glotte.data.num.currency_max_fraction(li)
+    let cur_min = glotte.data.num.currency_min_fraction(li)
+    let mn0 = min0.to_u64()
+    let mx0 = max_f
+    let mn = mn0
+    let mx = mx0
+    if o.style == .Currency {
+        if max0 == 3 {
+            mx = if cur_max > 28 { 28 } else { cur_max }
+        }
+        if min0 == 0 {
+            mn = cur_min
+        }
+    }
+    if mn > mx {
+        mn = mx
+    }
+    let min_f = mn.to_u8()
+    let max_final = mx.to_u8()
+    if o.style == .Scientific {
+        emit_scientific(d, li, row, o, min_f, max_final, mut out)
+        return
+    }
+    let v = d
+    if o.style == .Percent {
+        v = d.checked_mul(decimal.Decimal.ONE_HUNDRED) catch {
+            _ => d
+        }
+    }
+    emit_fixed(v, li, row, o, min_f, max_final, mut out)
+}
+
+/// Convenience wrapper: format an integer to a fresh string.
+pub fn format_i64_str(n: i64, loc: glotte.locale.Locale, o: NumberOptions) -> str {
+    let out = std.bytes.Bytes.with_capacity(32)
+    format_i64(n, loc, o, mut out)
+    out.to_str() ?? ""
+}
+
+/// Convenience wrapper: format an unsigned integer to a fresh string.
+pub fn format_u64_str(n: u64, loc: glotte.locale.Locale, o: NumberOptions) -> str {
+    let out = std.bytes.Bytes.with_capacity(32)
+    format_u64(n, loc, o, mut out)
+    out.to_str() ?? ""
+}
+
+/// Convenience wrapper: format a decimal to a fresh string.
+pub fn format_str(d: decimal.Decimal, loc: glotte.locale.Locale, o: NumberOptions) -> str {
+    let out = std.bytes.Bytes.with_capacity(32)
+    format(d, loc, o, mut out)
+    out.to_str() ?? ""
+}
+
+priv fn locale_of(loc: glotte.locale.Locale) -> u64 {
+    if loc.len >= 2 {
+        glotte.data.num.locale_index(loc.buf[0], loc.buf[1])
+    } else {
+        0
+    }
+}
+
+priv fn is_native(o: NumberOptions) -> bool {
+    if o.numbering == .Latn {
+        false
+    } else {
+        true
+    }
+}
+
+priv fn write_currency_code(mut out: std.bytes.Bytes, o: NumberOptions) {
+    let i: u64 = 0
+    let n = o.currency_len.to_u64()
+    while i < n && i < 3 {
+        out.push_byte(o.currency[i])
+        i += 1
+    }
+}
+
+priv fn grouping_enabled(o: NumberOptions, int_len: u64, p: u64, mgd: u64) -> bool {
+    if o.grouping == .None {
+        false
+    } else if o.grouping == .Always {
+        int_len > p
+    } else {
+        int_len >= p + mgd
+    }
+}
+
+priv fn group_boundary(remaining: u64, p: u64, s: u64) -> bool {
+    if remaining == p {
+        true
+    } else if remaining > p {
+        (remaining - p) % s == 0
+    } else {
+        false
+    }
+}
+
+priv fn emit_sign_and_prefix(li: u64, row: u64, o: NumberOptions, negative: bool, mut out: std.bytes.Bytes) {
+    if negative {
+        out.push_str(glotte.data.num.minus_sign(row))
+    }
+    if o.style == .Percent {
+        out.push_str(glotte.data.num.percent_prefix(row))
+    } else if o.style == .Currency {
+        out.push_str(glotte.data.num.currency_prefix(li))
+        if glotte.data.num.currency_code_before(li) {
+            write_currency_code(mut out, o)
+        }
+    }
+}
+
+priv fn emit_suffix(li: u64, row: u64, o: NumberOptions, mut out: std.bytes.Bytes) {
+    if o.style == .Percent {
+        out.push_str(glotte.data.num.percent_suffix(row))
+    } else if o.style == .Currency {
+        out.push_str(glotte.data.num.currency_suffix(li))
+        if !glotte.data.num.currency_code_before(li) {
+            write_currency_code(mut out, o)
+        }
+    }
+}
+
+priv fn emit_fixed(
+    v: decimal.Decimal,
+    li: u64,
+    row: u64,
+    o: NumberOptions,
+    min_f: u8,
+    max_f: u8,
+    mut out: std.bytes.Bytes,
+) {
+    let zero = v.is_zero()
+    let negative = v.is_negative() && !zero
+    let buf: [u8; 64] = [0u8; 64]
+    let n = decimal.Decimal.format_fixed_into(v, max_f, o.rounding, mut buf) catch {
+        _ => {
+            emit_sign_and_prefix(li, row, o, negative, mut out)
+            out.push_str(glotte.data.num.digit(row, 0))
+            emit_suffix(li, row, o, mut out)
+            return
+        }
+    }
+    let start: u64 = if n > 0 && buf[0] == '-' { 1 } else { 0 }
+    let dot_pos: u64 = 0
+    let has_dot: bool = false
+    let i0: u64 = start
+    while i0 < n {
+        if buf[i0] == '.' {
+            dot_pos = i0
+            has_dot = true
+            break
+        }
+        i0 += 1
+    }
+    let int_len = if has_dot {
+        dot_pos - start
+    } else {
+        n - start
+    }
+    let frac_len = if has_dot { n - dot_pos - 1 } else { 0 }
+    let frac_start = if has_dot { dot_pos + 1 } else { n }
+    while frac_len > min_f.to_u64() && frac_len > 0 && buf[frac_start + frac_len - 1] == '0' {
+        frac_len -= 1
+    }
+    if int_len == 0 {
+        int_len = 1
+    }
+    emit_sign_and_prefix(li, row, o, negative, mut out)
+    let p = glotte.data.num.group_primary(li)
+    let s = glotte.data.num.group_secondary(li)
+    let mgd = glotte.data.num.min_grouping_digits(li)
+    let grouped = grouping_enabled(o, int_len, p, mgd)
+    let gi: u64 = 0
+    while gi < int_len {
+        if grouped && gi > 0 && group_boundary(int_len - gi, p, s) {
+            out.push_str(glotte.data.num.group_sep(row))
+        }
+        let b = if has_dot && gi >= dot_pos - start {
+            '0'
+        } else {
+            buf[start + gi]
+        }
+        out.push_str(glotte.data.num.digit(row, b - '0'))
+        gi += 1
+    }
+    if frac_len > 0 {
+        out.push_str(glotte.data.num.decimal_sep(row))
+        let fi: u64 = 0
+        while fi < frac_len {
+            out.push_str(glotte.data.num.digit(row, buf[frac_start + fi] - '0'))
+            fi += 1
+        }
+    }
+    emit_suffix(li, row, o, mut out)
+}
+
+priv fn should_round_up(
+    first: u8,
+    rest_nonzero: bool,
+    last_kept: u8,
+    negative: bool,
+    rounding: decimal.Rounding,
+) -> bool {
+    match rounding {
+        .HalfEven => {
+            return first > 5 || (first == 5 && (rest_nonzero || (last_kept % 2) == 1))
+        }
+        .HalfAwayFromZero => {
+            return first >= 5
+        }
+        .HalfTowardZero => {
+            return first > 5 || (first == 5 && rest_nonzero)
+        }
+        .TowardZero => {
+            return false
+        }
+        .AwayFromZero => {
+            return first > 0 || rest_nonzero
+        }
+        .Ceiling => {
+            if negative {
+                return false
+            }
+            return first > 0 || rest_nonzero
+        }
+        .Floor => {
+            if negative {
+                return first > 0 || rest_nonzero
+            }
+            return false
+        }
+    }
+    false
+}
+
+priv fn emit_scientific(
+    v: decimal.Decimal,
+    li: u64,
+    row: u64,
+    o: NumberOptions,
+    min_f: u8,
+    max_f: u8,
+    mut out: std.bytes.Bytes,
+) {
+    let _ = li
+    let zero = v.is_zero()
+    let negative = v.is_negative() && !zero
+    if negative {
+        out.push_str(glotte.data.num.minus_sign(row))
+    }
+    if zero {
+        out.push_str(glotte.data.num.digit(row, 0))
+        out.push_byte('E')
+        out.push_str(glotte.data.num.digit(row, 0))
+        return
+    }
+    let mag = v.abs()
+    let buf: [u8; 64] = [0u8; 64]
+    let n = decimal.Decimal.format_into(mag, mut buf) catch {
+        _ => {
+            out.push_str(glotte.data.num.digit(row, 0))
+            out.push_byte('E')
+            out.push_str(glotte.data.num.digit(row, 0))
+            return
+        }
+    }
+    let digs: [u8; 64] = [0u8; 64]
+    let count: u64 = 0
+    let int_digits: u64 = 0
+    let seen_dot: bool = false
+    let i: u64 = 0
+    while i < n {
+        let b = buf[i]
+        if b == '.' {
+            seen_dot = true
+        } else if b >= '0' && b <= '9' {
+            digs[count] = b - '0'
+            count += 1
+            if !seen_dot {
+                int_digits += 1
+            }
+        }
+        i += 1
+    }
+    let lead: u64 = 0
+    while lead < count && digs[lead] == 0 {
+        lead += 1
+    }
+    if lead >= count {
+        out.push_str(glotte.data.num.digit(row, 0))
+        out.push_byte('E')
+        out.push_str(glotte.data.num.digit(row, 0))
+        return
+    }
+    let point = int_digits.to_i64() - lead.to_i64()
+    let exp = point - 1
+    let sig = count - lead
+    let keep = 1 + max_f.to_u64()
+    let md: [u8; 32] = [0u8; 32]
+    let mlen = if sig > keep { keep } else { sig }
+    let ci: u64 = 0
+    while ci < mlen {
+        md[ci] = digs[lead + ci]
+        ci += 1
+    }
+    if sig > keep {
+        let first = digs[lead + keep]
+        let rest: bool = false
+        let ri: u64 = lead + keep + 1
+        while ri < count {
+            if digs[ri] != 0 {
+                rest = true
+            }
+            ri += 1
+        }
+        let last_kept = md[mlen - 1]
+        if should_round_up(first, rest, last_kept, negative, o.rounding) {
+            let carry = true
+            let k: u64 = mlen
+            while k > 0 && carry {
+                if md[k - 1] == 9 {
+                    md[k - 1] = 0
+                } else {
+                    md[k - 1] += 1
+                    carry = false
+                }
+                k -= 1
+            }
+            if carry {
+                exp += 1
+                md[0] = 1
+                mlen = 1
+            }
+        }
+    }
+    out.push_str(glotte.data.num.digit(row, md[0]))
+    let frac_len = if mlen > 1 { mlen - 1 } else { 0 }
+    let min_u = min_f.to_u64()
+    if frac_len < min_u {
+        frac_len = min_u
+    } else {
+        while frac_len > min_u && md[frac_len] == 0 {
+            frac_len -= 1
+        }
+    }
+    if frac_len > 0 {
+        out.push_str(glotte.data.num.decimal_sep(row))
+        let fi: u64 = 1
+        while fi <= frac_len {
+            let d = if fi < mlen { md[fi] } else { 0 }
+            out.push_str(glotte.data.num.digit(row, d))
+            fi += 1
+        }
+    }
+    out.push_byte('E')
+    if exp < 0 {
+        out.push_str(glotte.data.num.minus_sign(row))
+        exp = -exp
+    }
+    let exp_digits: [u8; 8] = [0u8; 8]
+    let en: u64 = 0
+    let ev = exp.to_u64()
+    if ev == 0 {
+        exp_digits[en] = 0
+        en += 1
+    } else {
+        while ev > 0 {
+            exp_digits[en] = (ev % 10).to_u8()
+            en += 1
+            ev = ev / 10
+        }
+    }
+    let ei = en
+    while ei > 0 {
+        out.push_str(glotte.data.num.digit(row, exp_digits[ei - 1]))
+        ei -= 1
+    }
+}

@@ -1,0 +1,1088 @@
+namespace glotte.collate
+
+/// Comparison strength levels, from coarsest to finest.
+@derive(Copy) pub enum Strength {
+    Primary,
+    Secondary,
+    Tertiary,
+    Quaternary,
+    Identical,
+}
+
+/// How variable collation elements are weighted.
+@derive(Copy) pub enum Alternate {
+    NonIgnorable,
+    Shifted,
+}
+
+/// Ordering of upper versus lower case at the tertiary level.
+@derive(Copy) pub enum CaseFirst {
+    Off,
+    Upper,
+    Lower,
+}
+
+/// Options controlling `compare_with` and `sort_key_with`.
+@derive(Copy) pub struct CollateOptions {
+    pub strength: Strength = .Tertiary,
+    pub alternate: Alternate = .NonIgnorable,
+    pub case_first: CaseFirst = .Off,
+    pub numeric: bool = false,
+}
+
+/// A collator bound to a baked collation table.
+@derive(Copy) pub struct Collator {
+    pub table: u32,
+    pub numeric: bool = false,
+}
+
+/// The root (und-u-co-standard) collator.
+pub fn root() -> Collator {
+    Collator { table: 0, numeric: false }
+}
+
+priv fn kn_enabled(l: glotte.locale.Locale) -> bool {
+    if !glotte.locale.has_extension(l, "kn") {
+        return false
+    }
+    let v = glotte.locale.extension(l, "kn")
+    v.is_empty() || v == "true"
+}
+
+/// Pick the baked collation for a locale, falling back to root.
+///
+/// Unicode extension behavior:
+/// - `-u-kn` / `-u-kn-true` enables numeric ordering on the returned collator.
+/// - `-u-co-standard` (or absent) uses the locale's baked standard tailoring.
+/// - `-u-co-phonebook` and `-u-co-traditional` are recognized but not baked, so
+///   they fall back to root; any other `-u-co-` value also falls back to root.
+pub fn for_locale(l: glotte.locale.Locale) -> Collator {
+    let numeric = kn_enabled(l)
+    let co = glotte.locale.extension(l, "co")
+    if !co.is_empty() && co != "standard" {
+        return Collator { table: 0, numeric: numeric }
+    }
+    let n = l.len.to_u64()
+    if n >= 2 {
+        let a = l.buf[0]
+        let b = l.buf[1]
+        let t = glotte.data.collate.locale_table(a, b)
+        if t != 0 {
+            return Collator { table: t, numeric: numeric }
+        }
+    }
+    Collator { table: 0, numeric: numeric }
+}
+
+const NORM_CAP: u64 = 64
+const CEQ_CAP: u64 = 96
+const SKIP_CAP: u64 = 8
+
+@derive(Copy) struct Unpacked {
+    p: u32,
+    s: u32,
+    t: u32,
+    var: bool,
+}
+
+priv fn unpack_ce(w: u32) -> Unpacked {
+    Unpacked {
+        p: w & 0xFFFF,
+        s: (w >> 16) & 0x1FF,
+        t: (w >> 25) & 0x1F,
+        var: (w >> 30) != 0,
+    }
+}
+
+priv fn pack_ce(p: u32, s: u32, t: u32, var: bool) -> u32 {
+    p | (s << 16) | (t << 25) | (if var { 1 << 30 } else { 0 })
+}
+
+priv fn cp_byte_len(b: u32) -> u64 {
+    if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+}
+
+priv fn read_cp(s: str, pos: u64) -> u32 {
+    let b0 = s.byte(pos).to_u32()
+    if b0 < 0x80 {
+        b0
+    } else if b0 < 0xE0 {
+        ((b0 & 0x1F) << 6) | (s.byte(pos + 1).to_u32() & 0x3F)
+    } else if b0 < 0xF0 {
+        ((b0 & 0x0F) << 12) | ((s.byte(pos + 1).to_u32() & 0x3F) << 6) | (s.byte(pos + 2).to_u32() & 0x3F)
+    } else {
+        ((b0 & 0x07) << 18) | ((s.byte(pos + 1).to_u32() & 0x3F) << 12) | ((s.byte(pos + 2).to_u32() & 0x3F) << 6) | (s.byte(pos + 3).to_u32() & 0x3F)
+    }
+}
+
+priv fn ccc_of(cp: u32) -> u8 {
+    if cp < 0x300 {
+        return 0
+    }
+    let lo: u64 = 0
+    let hi = glotte.data.collate.ccc_count()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if glotte.data.collate.ccc_start(mid) <= cp {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 {
+        return 0
+    }
+    let idx = lo - 1
+    if cp <= glotte.data.collate.ccc_end(idx) {
+        glotte.data.collate.ccc_val(idx)
+    } else {
+        0
+    }
+}
+
+priv fn decomp_find(cp: u32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = glotte.data.collate.decomp_count()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let k = glotte.data.collate.decomp_cp(mid)
+        if k < cp {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < glotte.data.collate.decomp_count() && glotte.data.collate.decomp_cp(lo) == cp {
+        .Some(lo)
+    } else {
+        .None
+    }
+}
+
+priv fn is_unified(cp: u32) -> bool {
+    let lo: u64 = 0
+    let hi = glotte.data.collate.unified_count()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if glotte.data.collate.unified_start(mid) <= cp {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 {
+        return false
+    }
+    cp <= glotte.data.collate.unified_end(lo - 1)
+}
+
+@derive(Copy) struct ImpPair {
+    aaaa: u32,
+    bbbb: u32,
+}
+
+priv fn implicit_pair(cp: u32) -> ImpPair {
+    let n = glotte.data.collate.implicit_count()
+    let i: u64 = 0
+    while i < n {
+        if cp >= glotte.data.collate.implicit_start(i) && cp <= glotte.data.collate.implicit_end(i) {
+            let base = glotte.data.collate.implicit_base(i)
+            let low = glotte.data.collate.implicit_low(i)
+            return ImpPair { aaaa: base, bbbb: (cp - low) | 0x8000 }
+        }
+        i += 1
+    }
+    if is_unified(cp) {
+        let core = (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0xF900 && cp <= 0xFAFF)
+        let aaaa = if core { 0xFB40 + (cp >> 15) } else { 0xFB80 + (cp >> 15) }
+        return ImpPair { aaaa: aaaa, bbbb: (cp & 0x7FFF) | 0x8000 }
+    }
+    ImpPair { aaaa: 0xFBC0 + (cp >> 15), bbbb: (cp & 0x7FFF) | 0x8000 }
+}
+
+// --- NFD normalization stream ---
+
+struct Norm {
+    pos: u64,
+    buf: [u32; 64],
+    head: u64,
+    tail: u64,
+    ended: bool,
+}
+
+priv fn norm_new() -> Norm {
+    Norm { pos: 0, buf: [0u32; 64], head: 0, tail: 0, ended: false }
+}
+
+priv fn norm_push_cp(mut n: Norm, cp: u32) {
+    if n.tail < NORM_CAP {
+        n.buf[n.tail] = cp
+        n.tail += 1
+    }
+}
+
+priv fn norm_append_decomp(mut n: Norm, cp: u32) {
+    if cp < 0xC0 {
+        norm_push_cp(mut n, cp)
+        return
+    }
+    if cp >= 0xAC00 && cp <= 0xD7A3 {
+        let si = cp - 0xAC00
+        norm_push_cp(mut n, 0x1100 + si / 588)
+        norm_push_cp(mut n, 0x1161 + (si % 588) / 28)
+        let t = 0x11A7 + si % 28
+        if t != 0x11A7 {
+            norm_push_cp(mut n, t)
+        }
+        return
+    }
+    let d = decomp_find(cp)
+    if d is .Some(idx) {
+        let off = glotte.data.collate.decomp_off(idx).to_u64()
+        let ln = glotte.data.collate.decomp_len(idx)
+        let k: u64 = 0
+        while k < ln {
+            norm_push_cp(mut n, glotte.data.collate.decomp_pool(off + k))
+            k += 1
+        }
+    } else {
+        norm_push_cp(mut n, cp)
+    }
+}
+
+priv fn norm_first_decomp(cp: u32) -> u32 {
+    if cp < 0xC0 {
+        return cp
+    }
+    if cp >= 0xAC00 && cp <= 0xD7A3 {
+        return 0x1100
+    }
+    let d = decomp_find(cp)
+    if d is .Some(idx) {
+        glotte.data.collate.decomp_pool(glotte.data.collate.decomp_off(idx).to_u64())
+    } else {
+        cp
+    }
+}
+
+priv fn norm_pull(mut n: Norm, s: str) {
+    if n.ended {
+        return
+    }
+    if n.pos >= s.len() {
+        n.ended = true
+        return
+    }
+    if n.tail >= NORM_CAP {
+        return
+    }
+    let seg0 = n.tail
+    let cp = read_cp(s, n.pos)
+    let blen0 = cp_byte_len(s.byte(n.pos).to_u32())
+    n.pos += blen0
+    norm_append_decomp(mut n, cp)
+    while n.pos < s.len() && n.tail < NORM_CAP {
+        if s.byte(n.pos) < 0x80 {
+            break
+        }
+        let rc = read_cp(s, n.pos)
+        let first = norm_first_decomp(rc)
+        if ccc_of(first) == 0 {
+            break
+        }
+        let blen = cp_byte_len(s.byte(n.pos).to_u32())
+        n.pos += blen
+        norm_append_decomp(mut n, rc)
+    }
+    // canonical ordering of the combining marks of this segment
+    let i = seg0 + 1
+    while i < n.tail {
+        let c = ccc_of(n.buf[i]).to_u64()
+        if c != 0 {
+            let j = i
+            while j > seg0 {
+                let cj = ccc_of(n.buf[j - 1]).to_u64()
+                if cj > c {
+                    let tmp = n.buf[j - 1]
+                    n.buf[j - 1] = n.buf[j]
+                    n.buf[j] = tmp
+                    j -= 1
+                } else {
+                    break
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn norm_need(mut n: Norm, s: str, want: u64) -> bool {
+    while (n.tail - n.head) < want && !n.ended {
+        let before = n.tail
+        norm_pull(mut n, s)
+        if n.tail == before {
+            break
+        }
+    }
+    (n.tail - n.head) >= want
+}
+
+priv fn norm_peek(n: Norm, k: u64) -> u32 {
+    n.buf[n.head + k]
+}
+
+priv fn norm_advance(mut n: Norm, k: u64) {
+    n.head += k
+    if n.head >= n.tail {
+        n.head = 0
+        n.tail = 0
+    } else if n.head > 96 {
+        let cnt = n.tail - n.head
+        let i: u64 = 0
+        while i < cnt {
+            n.buf[i] = n.buf[n.head + i]
+            i += 1
+        }
+        n.head = 0
+        n.tail = cnt
+    }
+}
+
+// --- single-codepoint and contraction lookups ---
+
+@derive(Copy) struct EntryInfo {
+    off: u32,
+    count: u32,
+    has_contr: bool,
+    found: bool,
+}
+
+priv fn lookup_single(cp: u32) -> EntryInfo {
+    let rec = if cp < 0x10000 {
+        glotte.data.collate.bmp_rec(cp)
+    } else {
+        glotte.data.collate.astral_rec(cp)
+    }
+    let count = (rec >> 16) & 0x7F
+    if count == 0 {
+        return EntryInfo { off: 0, count: 0, has_contr: false, found: false }
+    }
+    EntryInfo {
+        off: rec & 0xFFFF,
+        count: count,
+        has_contr: (rec >> 23) != 0,
+        found: true,
+    }
+}
+
+@derive(Copy) struct ContInfo {
+    off: u32,
+    count: u32,
+    found: bool,
+}
+
+priv fn key_less(k1: u32, k2: u32, k3: u32, a: u32, b: u32, c: u32) -> bool {
+    if k1 != a { return k1 < a }
+    if k2 != b { return k2 < b }
+    k3 < c
+}
+
+priv fn find_contraction(a: u32, b: u32, c: u32) -> ContInfo {
+    let lo: u64 = 0
+    let hi = glotte.data.collate.contraction_count()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let k1 = glotte.data.collate.contraction_cp(mid, 0)
+        let k2 = glotte.data.collate.contraction_cp(mid, 1)
+        let k3 = glotte.data.collate.contraction_cp(mid, 2)
+        if key_less(k1, k2, k3, a, b, c) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < glotte.data.collate.contraction_count() {
+        let k1 = glotte.data.collate.contraction_cp(lo, 0)
+        let k2 = glotte.data.collate.contraction_cp(lo, 1)
+        let k3 = glotte.data.collate.contraction_cp(lo, 2)
+        if k1 == a && k2 == b && k3 == c {
+            return ContInfo {
+                off: glotte.data.collate.contraction_off(lo),
+                count: glotte.data.collate.contraction_len(lo),
+                found: true,
+            }
+        }
+    }
+    ContInfo { off: 0, count: 0, found: false }
+}
+
+priv fn tailor_find(t: u32, k1: u32, k2: u32) -> ContInfo {
+    if t == 0 {
+        return ContInfo { off: 0, count: 0, found: false }
+    }
+    let base = glotte.data.collate.tailor_base(t)
+    let n = glotte.data.collate.tailor_count(t)
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let gi = base + mid
+        let a = glotte.data.collate.tailor_key1(gi)
+        let b = glotte.data.collate.tailor_key2(gi)
+        if key_less(a, b, 0, k1, k2, 0) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < n {
+        let gi = base + lo
+        if glotte.data.collate.tailor_key1(gi) == k1 && glotte.data.collate.tailor_key2(gi) == k2 {
+            return ContInfo {
+                off: glotte.data.collate.tailor_off(gi),
+                count: glotte.data.collate.tailor_len(gi),
+                found: true,
+            }
+        }
+    }
+    ContInfo { off: 0, count: 0, found: false }
+}
+
+priv fn lookup_single_t(t: u32, cp: u32) -> EntryInfo {
+    if t != 0 {
+        let o = tailor_find(t, cp, 0)
+        if o.found {
+            let root = lookup_single(cp)
+            return EntryInfo {
+                off: o.off,
+                count: o.count,
+                has_contr: root.found && root.has_contr,
+                found: true,
+            }
+        }
+    }
+    lookup_single(cp)
+}
+
+@derive(Copy) struct ImpCE {
+    w0: u32,
+    w1: u32,
+}
+
+priv fn implicit_words(cp: u32) -> ImpCE {
+    let pr = implicit_pair(cp)
+    ImpCE {
+        w0: pack_ce(pr.aaaa, 0x20, 2, false),
+        w1: pack_ce(pr.bbbb, 0, 0, false),
+    }
+}
+
+// --- collation element iterator ---
+
+struct CeIter {
+    norm: Norm,
+    queue: [u32; 96],
+    qhead: u64,
+    qtail: u64,
+    ended: bool,
+    table: u32,
+}
+
+priv fn ce_iter_new(table: u32) -> CeIter {
+    CeIter {
+        norm: norm_new(),
+        queue: [0u32; 96],
+        qhead: 0,
+        qtail: 0,
+        ended: false,
+        table: table,
+    }
+}
+
+priv fn queue_push(mut it: CeIter, w: u32) {
+    if it.qtail < CEQ_CAP {
+        it.queue[it.qtail] = w
+        it.qtail += 1
+    }
+}
+
+priv fn emit_range(mut it: CeIter, off: u32, count: u32) {
+    let k: u64 = 0
+    while k < count.to_u64() {
+        queue_push(mut it, glotte.data.collate.ce_at(off.to_u64() + k))
+        k += 1
+    }
+}
+
+priv fn emit_single(mut it: CeIter, cp: u32) {
+    let e = lookup_single_t(it.table, cp)
+    if e.found {
+        emit_range(mut it, e.off, e.count)
+    } else {
+        let iw = implicit_words(cp)
+        queue_push(mut it, iw.w0)
+        queue_push(mut it, iw.w1)
+    }
+}
+
+priv fn ce_fill(mut it: CeIter, s: str) {
+    if it.ended {
+        return
+    }
+    it.qhead = 0
+    it.qtail = 0
+    if !norm_need(mut it.norm, s, 1) {
+        it.ended = true
+        return
+    }
+    let t = it.table
+    let cp1 = norm_peek(it.norm, 0)
+    let e1 = lookup_single_t(t, cp1)
+    let best_len: u64 = 1
+    let bcp: [u32; 3] = [cp1, 0u32, 0u32]
+    let ce_off: u32 = e1.off
+    let ce_cnt: u32 = e1.count
+    let matched_tailor = false
+    if t != 0 && norm_need(mut it.norm, s, 2) {
+        let c2 = norm_peek(it.norm, 1)
+        let kt = tailor_find(t, cp1, c2)
+        if kt.found {
+            best_len = 2
+            bcp[1] = c2
+            ce_off = kt.off
+            ce_cnt = kt.count
+            matched_tailor = true
+        }
+    }
+    if !matched_tailor && e1.found && e1.has_contr {
+        if norm_need(mut it.norm, s, 3) {
+            let c2 = norm_peek(it.norm, 1)
+            let c3 = norm_peek(it.norm, 2)
+            let k3 = find_contraction(cp1, c2, c3)
+            if k3.found {
+                best_len = 3
+                bcp[1] = c2
+                bcp[2] = c3
+                ce_off = k3.off
+                ce_cnt = k3.count
+            } else {
+                let k2 = find_contraction(cp1, c2, 0)
+                if k2.found {
+                    best_len = 2
+                    bcp[1] = c2
+                    ce_off = k2.off
+                    ce_cnt = k2.count
+                }
+            }
+        } else if norm_need(mut it.norm, s, 2) {
+            let c2 = norm_peek(it.norm, 1)
+            let k2 = find_contraction(cp1, c2, 0)
+            if k2.found {
+                best_len = 2
+                bcp[1] = c2
+                ce_off = k2.off
+                ce_cnt = k2.count
+            }
+        }
+    }
+    let skipped: [u32; 8] = [0u32; 8]
+    let nskip: u64 = 0
+    let consumed: u64 = best_len
+    if best_len < 3 && (e1.has_contr || best_len > 1 || t != 0) {
+        let max_ccc: u64 = 0
+        let scan: u64 = best_len
+        while best_len < 3 {
+            if !norm_need(mut it.norm, s, scan + 1) {
+                break
+            }
+            let c = norm_peek(it.norm, scan)
+            let cc = ccc_of(c).to_u64()
+            if cc == 0 || cc <= max_ccc {
+                break
+            }
+            if best_len == 1 {
+                let done = false
+                if t != 0 {
+                    let kt = tailor_find(t, bcp[0], c)
+                    if kt.found {
+                        bcp[1] = c
+                        best_len = 2
+                        ce_off = kt.off
+                        ce_cnt = kt.count
+                        scan += 1
+                        consumed = scan
+                        done = true
+                    }
+                }
+                if !done {
+                    let k = find_contraction(bcp[0], c, 0)
+                    if k.found {
+                        bcp[1] = c
+                        best_len = 2
+                        ce_off = k.off
+                        ce_cnt = k.count
+                        scan += 1
+                        consumed = scan
+                        done = true
+                    }
+                }
+                if done {
+                    continue
+                }
+            } else {
+                let k = find_contraction(bcp[0], bcp[1], c)
+                if k.found {
+                    bcp[2] = c
+                    best_len = 3
+                    ce_off = k.off
+                    ce_cnt = k.count
+                    scan += 1
+                    consumed = scan
+                    continue
+                }
+            }
+            if nskip < SKIP_CAP {
+                skipped[nskip] = c
+                nskip += 1
+            }
+            max_ccc = cc
+            scan += 1
+            consumed = scan
+        }
+    }
+    if e1.found {
+        emit_range(mut it, ce_off, ce_cnt)
+    } else {
+        let iw = implicit_words(cp1)
+        queue_push(mut it, iw.w0)
+        queue_push(mut it, iw.w1)
+    }
+    let k: u64 = 0
+    while k < nskip {
+        emit_single(mut it, skipped[k])
+        k += 1
+    }
+    norm_advance(mut it.norm, consumed)
+}
+
+priv fn ce_reset(mut it: CeIter) {
+    it.norm.pos = 0
+    it.norm.head = 0
+    it.norm.tail = 0
+    it.norm.ended = false
+    it.qhead = 0
+    it.qtail = 0
+    it.ended = false
+}
+
+priv fn ce_next(mut it: CeIter, s: str) -> Option<u32> {
+    if it.qhead >= it.qtail {
+        if it.ended {
+            return .None
+        }
+        ce_fill(mut it, s)
+        if it.qhead >= it.qtail {
+            return .None
+        }
+    }
+    let w = it.queue[it.qhead]
+    it.qhead += 1
+    .Some(w)
+}
+
+// --- weight extraction and comparison ---
+
+@derive(Copy) struct Step {
+    w: u32,
+    after: bool,
+}
+
+priv fn case_weight(t: u32, cf: CaseFirst) -> u32 {
+    match cf {
+        .Upper => {
+            if t == 2 {
+                8
+            } else if t == 8 {
+                2
+            } else {
+                t
+            }
+        }
+        _ => t,
+    }
+}
+
+priv fn step_weight(w: u32, level: u64, o: CollateOptions, after: bool) -> Step {
+    let ce = unpack_ce(w)
+    match o.alternate {
+        .NonIgnorable => {
+            let out: u32 = if level == 1 {
+                ce.p
+            } else if level == 2 {
+                ce.s
+            } else if level == 3 {
+                case_weight(ce.t, o.case_first)
+            } else {
+                0
+            }
+            Step { w: out, after: after }
+        }
+        .Shifted => {
+            let after2 = after
+            let out: u32 = if ce.p == 0 {
+                if after || (ce.s == 0 && ce.t == 0) {
+                    0
+                } else if level == 2 {
+                    ce.s
+                } else if level == 3 {
+                    case_weight(ce.t, o.case_first)
+                } else if level == 4 {
+                    0xFFFF
+                } else {
+                    0
+                }
+            } else if ce.var {
+                after2 = true
+                if level == 4 { ce.p } else { 0 }
+            } else {
+                after2 = false
+                if level == 1 {
+                    ce.p
+                } else if level == 2 {
+                    ce.s
+                } else if level == 3 {
+                    case_weight(ce.t, o.case_first)
+                } else {
+                    0xFFFF
+                }
+            }
+            Step { w: out, after: after2 }
+        }
+    }
+}
+
+priv fn compare_level(mut ia: CeIter, mut ib: CeIter, a: str, b: str, level: u64, o: CollateOptions) -> Ordering {
+    ce_reset(mut ia)
+    ce_reset(mut ib)
+    let after_a = false
+    let after_b = false
+    loop {
+        let wa: u32 = 0
+        let ea = false
+        loop {
+            let oc = ce_next(mut ia, a)
+            if oc is .Some(w) {
+                let st = step_weight(w, level, o, after_a)
+                after_a = st.after
+                if st.w != 0 {
+                    wa = st.w
+                    break
+                }
+            } else {
+                ea = true
+                break
+            }
+        }
+        let wb: u32 = 0
+        let eb = false
+        loop {
+            let oc = ce_next(mut ib, b)
+            if oc is .Some(w) {
+                let st = step_weight(w, level, o, after_b)
+                after_b = st.after
+                if st.w != 0 {
+                    wb = st.w
+                    break
+                }
+            } else {
+                eb = true
+                break
+            }
+        }
+        if ea && eb {
+            return .Equal
+        }
+        if ea {
+            return .Less
+        }
+        if eb {
+            return .Greater
+        }
+        if wa < wb {
+            return .Less
+        }
+        if wa > wb {
+            return .Greater
+        }
+    }
+}
+
+priv fn compare_identical(a: str, b: str) -> Ordering {
+    let na = norm_new()
+    let nb = norm_new()
+    loop {
+        let ha = norm_need(mut na, a, 1)
+        let hb = norm_need(mut nb, b, 1)
+        if !ha && !hb {
+            return .Equal
+        }
+        if !ha {
+            return .Less
+        }
+        if !hb {
+            return .Greater
+        }
+        let ca = norm_peek(na, 0)
+        let cb = norm_peek(nb, 0)
+        if ca < cb {
+            return .Less
+        }
+        if ca > cb {
+            return .Greater
+        }
+        norm_advance(mut na, 1)
+        norm_advance(mut nb, 1)
+    }
+}
+
+/// Compare two strings using the collator's default options (tertiary, non-ignorable).
+pub fn compare(c: Collator, a: str, b: str) -> Ordering {
+    compare_with(c, a, b, CollateOptions {})
+}
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn run_end(s: str, start: u64) -> u64 {
+    let n = s.len()
+    if start >= n {
+        return start
+    }
+    let d = is_digit_byte(s.byte(start))
+    let i = start
+    while i < n && is_digit_byte(s.byte(i)) == d {
+        i += 1
+    }
+    i
+}
+
+priv fn compare_digit_runs(a: str, a_start: u64, a_end: u64, b: str, b_start: u64, b_end: u64) -> Ordering {
+    let pa = a_start
+    while pa < a_end && a.byte(pa) == '0' {
+        pa += 1
+    }
+    let pb = b_start
+    while pb < b_end && b.byte(pb) == '0' {
+        pb += 1
+    }
+    let la = a_end - pa
+    let lb = b_end - pb
+    if la != lb {
+        return if la < lb { .Less } else { .Greater }
+    }
+    let i: u64 = 0
+    while i < la {
+        let ca = a.byte(pa + i)
+        let cb = b.byte(pb + i)
+        if ca != cb {
+            return if ca < cb { .Less } else { .Greater }
+        }
+        i += 1
+    }
+    let ra = a_end - a_start
+    let rb = b_end - b_start
+    if ra != rb {
+        return if ra < rb { .Less } else { .Greater }
+    }
+    .Equal
+}
+
+priv fn compare_text(c: Collator, a: str, b: str, o: CollateOptions) -> Ordering {
+    let max_level: u64 = match o.strength {
+        .Primary => 1,
+        .Secondary => 2,
+        .Tertiary => 3,
+        .Quaternary => 4,
+        .Identical => 4,
+    }
+    let cap: u64 = if o.alternate is .NonIgnorable && max_level == 4 { 3 } else { max_level }
+    let ia = ce_iter_new(c.table)
+    let ib = ce_iter_new(c.table)
+    let lvl: u64 = 1
+    while lvl <= cap {
+        let r = compare_level(mut ia, mut ib, a, b, lvl, o)
+        if r != .Equal {
+            return r
+        }
+        lvl += 1
+    }
+    if o.strength is .Identical {
+        return compare_identical(a, b)
+    }
+    .Equal
+}
+
+priv fn compare_numeric(c: Collator, a: str, b: str, o: CollateOptions) -> Ordering {
+    let ia: u64 = 0
+    let ib: u64 = 0
+    let na = a.len()
+    let nb = b.len()
+    loop {
+        if ia >= na && ib >= nb {
+            return .Equal
+        }
+        let ea = if ia >= na { ia } else { run_end(a, ia) }
+        let eb = if ib >= nb { ib } else { run_end(b, ib) }
+        let da = ia < na && is_digit_byte(a.byte(ia))
+        let db = ib < nb && is_digit_byte(b.byte(ib))
+        let r = if da && db {
+            compare_digit_runs(a, ia, ea, b, ib, eb)
+        } else {
+            compare_text(c, a[ia..ea], b[ib..eb], o)
+        }
+        if r != .Equal {
+            return r
+        }
+        ia = ea
+        ib = eb
+    }
+}
+
+/// Compare two strings with explicit options.
+pub fn compare_with(c: Collator, a: str, b: str, o: CollateOptions) -> Ordering {
+    if o.numeric || c.numeric {
+        return compare_numeric(c, a, b, o)
+    }
+    compare_text(c, a, b, o)
+}
+
+priv fn push_u16_be(mut key: std.bytes.Bytes, w: u32) {
+    key.push_byte(((w >> 8) & 255).to_u8())
+    key.push_byte((w & 255).to_u8())
+}
+
+/// Write a binary sort key for `s` into `key` (which is cleared first).
+pub fn sort_key(c: Collator, s: str, mut key: std.bytes.Bytes) {
+    sort_key_with(c, s, CollateOptions {}, mut key)
+}
+
+priv fn digit_marker() -> u32 {
+    let e = lookup_single(48)
+    if e.found {
+        unpack_ce(glotte.data.collate.ce_at(e.off.to_u64())).p
+    } else {
+        0x1C2E
+    }
+}
+
+priv fn numeric_run_key(s: str, start: u64, end: u64, mut key: std.bytes.Bytes) {
+    let p = start
+    while p < end && s.byte(p) == '0' {
+        p += 1
+    }
+    let digits = end - p
+    push_u16_be(mut key, digit_marker())
+    let cw = if digits > 0xFFFE { 0xFFFF } else { digits.to_u32() + 1 }
+    push_u16_be(mut key, cw)
+    let i: u64 = 0
+    while i < digits {
+        let d = (s.byte(p + i) - 48).to_u32()
+        push_u16_be(mut key, d + 1)
+        i += 1
+    }
+    let orig = end - start
+    let tw = if orig > 0xFFFE { 0xFFFF } else { orig.to_u32() + 1 }
+    push_u16_be(mut key, tw)
+}
+
+priv fn numeric_primary_key(c: Collator, s: str, o: CollateOptions, mut key: std.bytes.Bytes) {
+    let it = ce_iter_new(c.table)
+    let n = s.len()
+    let pos: u64 = 0
+    while pos < n {
+        let end = run_end(s, pos)
+        if is_digit_byte(s.byte(pos)) {
+            numeric_run_key(s, pos, end, mut key)
+        } else {
+            ce_reset(mut it)
+            let after = false
+            loop {
+                let oc = ce_next(mut it, s[pos..end])
+                if oc is .Some(w) {
+                    let st = step_weight(w, 1, o, after)
+                    after = st.after
+                    if st.w != 0 {
+                        push_u16_be(mut key, st.w)
+                    }
+                } else {
+                    break
+                }
+            }
+        }
+        pos = end
+    }
+}
+
+/// Write a binary sort key for `s` with explicit options into `key` (cleared first).
+///
+/// With numeric ordering enabled (via `o.numeric` or the collator's `-u-kn`), digit
+/// runs are encoded so the key order matches `compare_with`.
+pub fn sort_key_with(c: Collator, s: str, o: CollateOptions, mut key: std.bytes.Bytes) {
+    key.clear()
+    let max_level: u64 = match o.strength {
+        .Primary => 1,
+        .Secondary => 2,
+        .Tertiary => 3,
+        .Quaternary => 4,
+        .Identical => 4,
+    }
+    let cap: u64 = if o.alternate is .NonIgnorable && max_level == 4 { 3 } else { max_level }
+    let numeric = o.numeric || c.numeric
+    let it = ce_iter_new(c.table)
+    let lvl: u64 = 1
+    while lvl <= cap {
+        if lvl == 1 && numeric {
+            numeric_primary_key(c, s, o, mut key)
+        } else {
+            ce_reset(mut it)
+            let after = false
+            loop {
+                let oc = ce_next(mut it, s)
+                if oc is .Some(w) {
+                    let st = step_weight(w, lvl, o, after)
+                    after = st.after
+                    if st.w != 0 {
+                        push_u16_be(mut key, st.w)
+                    }
+                } else {
+                    break
+                }
+            }
+        }
+        key.push_byte(0)
+        key.push_byte(0)
+        lvl += 1
+    }
+    if o.strength is .Identical {
+        let n = norm_new()
+        loop {
+            if !norm_need(mut n, s, 1) {
+                break
+            }
+            let cp = norm_peek(n, 0)
+            key.push_byte(((cp >> 16) & 255).to_u8())
+            key.push_byte(((cp >> 8) & 255).to_u8())
+            key.push_byte((cp & 255).to_u8())
+            norm_advance(mut n, 1)
+        }
+        key.push_byte(0)
+        key.push_byte(0)
+        key.push_byte(0)
+    }
+}
+
+/// Sort a list of strings in place using the collator.
+pub fn sort(c: Collator, mut xs: Vec<str>) {
+    xs.sort_by { a, b => compare(c, a, b) }
+}

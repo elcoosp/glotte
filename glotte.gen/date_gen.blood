@@ -1,7 +1,468 @@
 namespace glotte.gen.date
 
-/// Generate the date tables into the data package. Returns a report line.
-pub fn generate(ctx: glotte.gen.Context) -> str fails { glotte.gen.Error } {
-    let _ = ctx
-    "date: stub"
+priv fn need(c: std.json.Cursor, key: str) -> std.json.Cursor fails { glotte.gen.Error } {
+    c.field(key) catch {
+        _ => fail .Bad
+    }
 }
+
+priv fn opt_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    c.get_field(key) catch {
+        _ => .None
+    }
+}
+
+priv fn get_text_or(c: std.json.Cursor, key: str, fallback: str) -> str {
+    let o = opt_field(c, key)
+    if o is .Some(v) {
+        v.as_str() catch {
+            _ => fallback.clone()
+        }
+    } else {
+        fallback.clone()
+    }
+}
+
+priv fn quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte('"')
+    out.to_str() ?? "\"\""
+}
+
+priv fn emit_array(mut lines: Vec<str>, name: str, items: [str]) {
+    lines.push("priv const ${name}: [str; ${items.len()}] = [".clone())
+    let i: u64 = 0
+    while i < items.len() {
+        let comma = if i + 1 < items.len() { "," } else { "" }
+        let q = quote(items[i])
+        lines.push("    ${q}${comma}".clone())
+        i += 1
+    }
+    lines.push("]")
+    lines.push("")
+}
+
+priv fn emit_u64_array(mut lines: Vec<str>, name: str, items: Vec<u64>) {
+    lines.push("priv const ${name}: [u64; ${items.len()}] = [".clone())
+    let i: u64 = 0
+    while i < items.len() {
+        let comma = if i + 1 < items.len() { "," } else { "" }
+        let v = items[i]
+        lines.push("    ${v}${comma}".clone())
+        i += 1
+    }
+    lines.push("]")
+    lines.push("")
+}
+
+/// Generate the date tables into the data package. Returns a report line.
+pub fn generate(ctx: glotte.gen.Context) -> str needs { std.sys.Fs } fails { glotte.gen.Error } {
+    let locales: Vec<str> = []
+    let date_patterns: Vec<str> = []
+    let months: Vec<str> = []
+    let days: Vec<str> = []
+    let eras: Vec<str> = []
+    let quarters: Vec<str> = []
+    let periods: Vec<str> = []
+    let skel_names: Vec<str> = []
+    let skel_pats: Vec<str> = []
+    let skel_offsets: Vec<u64> = []
+    let rel_zero: Vec<str> = []
+    let rel_pats: Vec<str> = []
+    let time_patterns: Vec<str> = []
+    let interval_fallback: Vec<str> = []
+    let interval_skels: Vec<str> = []
+    let interval_fields: Vec<str> = []
+    let interval_pats: Vec<str> = []
+    let interval_offsets: Vec<u64> = []
+
+    let contexts: [str] = ["format", "stand-alone"]
+    let month_widths: [str] = ["wide", "abbreviated", "narrow"]
+    let quarter_widths: [str] = ["abbreviated", "wide", "narrow"]
+    let era_widths: [str] = ["eraAbbr", "eraNames", "eraNarrow"]
+    let period_widths: [str] = ["abbreviated", "wide", "narrow"]
+    let day_keys: [str] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+    let period_keys: [str] = [
+        "am",
+        "pm",
+        "noon",
+        "midnight",
+        "morning1",
+        "morning2",
+        "afternoon1",
+        "afternoon2",
+        "evening1",
+        "night1",
+        "night2",
+    ]
+    let units: [str] = ["second", "minute", "hour", "day", "week", "month", "year"]
+    let dirs: [str] = ["relativeTime-type-past", "relativeTime-type-future"]
+    let cats: [str] = ["zero", "one", "two", "few", "many", "other"]
+
+    for loc in ctx.locales {
+        let path = "${ctx.cldr_root}/cldr-dates-full/main/${loc}/ca-gregorian.json"
+        let text = glotte.gen.read_text(path)?
+        let text_bytes = std.bytes.of_str(text)
+        let root = std.json.Cursor.new(text_bytes)
+        let mainc = need(root, "main")?
+        let locc = need(mainc, loc)?
+        let dates = need(locc, "dates")?
+        let cals = need(dates, "calendars")?
+        let greg = need(cals, "gregorian")?
+
+        let df = need(greg, "dateFormats")?
+        date_patterns.push(get_text_or(df, "full", ""))
+        date_patterns.push(get_text_or(df, "long", ""))
+        date_patterns.push(get_text_or(df, "medium", ""))
+        date_patterns.push(get_text_or(df, "short", ""))
+
+        let tf = need(greg, "timeFormats")?
+        time_patterns.push(get_text_or(tf, "full", ""))
+        time_patterns.push(get_text_or(tf, "long", ""))
+        time_patterns.push(get_text_or(tf, "medium", ""))
+        time_patterns.push(get_text_or(tf, "short", ""))
+
+        let months_node = need(greg, "months")?
+        for cname in contexts {
+            let mc = need(months_node, cname)?
+            for wname in month_widths {
+                let wn = need(mc, wname)?
+                let m: u64 = 1
+                while m <= 12 {
+                    months.push(get_text_or(wn, "${m}", ""))
+                    m += 1
+                }
+            }
+        }
+
+        let days_node = need(greg, "days")?
+        for cname in contexts {
+            let dc = need(days_node, cname)?
+            for wname in month_widths {
+                let wn = need(dc, wname)?
+                for dk in day_keys {
+                    days.push(get_text_or(wn, dk, ""))
+                }
+            }
+        }
+
+        let eras_node = need(greg, "eras")?
+        for wname in era_widths {
+            let wn = need(eras_node, wname)?
+            eras.push(get_text_or(wn, "0", ""))
+            eras.push(get_text_or(wn, "1", ""))
+        }
+
+        let quarters_node = need(greg, "quarters")?
+        for cname in contexts {
+            let qc = need(quarters_node, cname)?
+            for wname in quarter_widths {
+                let wn = need(qc, wname)?
+                let q: u64 = 1
+                while q <= 4 {
+                    quarters.push(get_text_or(wn, "${q}", ""))
+                    q += 1
+                }
+            }
+        }
+
+        let periods_node = need(greg, "dayPeriods")?
+        for cname in contexts {
+            let pc = need(periods_node, cname)?
+            for wname in period_widths {
+                let wn = need(pc, wname)?
+                for pk in period_keys {
+                    periods.push(get_text_or(wn, pk, ""))
+                }
+            }
+        }
+
+        skel_offsets.push(skel_names.len())
+        let dtf = need(greg, "dateTimeFormats")?
+        let af = need(dtf, "availableFormats")?
+        let it = af
+        let more = true
+        while more {
+            let maybe = it.next_field() catch {
+                _ => .None
+            }
+            if maybe is .Some(f) {
+                let key = std.text.from_utf8_slice(f.key_raw) catch {
+                    _ => fail .Bad
+                }
+                if !key.contains("-count-") {
+                    let pat = f.value.as_str() catch {
+                        _ => fail .Bad
+                    }
+                    skel_names.push(key.clone())
+                    skel_pats.push(pat)
+                }
+            } else {
+                more = false
+            }
+        }
+
+        let iv = need(dtf, "intervalFormats")?
+        interval_fallback.push(get_text_or(iv, "intervalFormatFallback", ""))
+        interval_offsets.push(interval_skels.len())
+        let ivit = iv
+        let ivmore = true
+        while ivmore {
+            let maybe = ivit.next_field() catch {
+                _ => .None
+            }
+            if maybe is .Some(f) {
+                let key = std.text.from_utf8_slice(f.key_raw) catch {
+                    _ => fail .Bad
+                }
+                if !key.contains("-count-") && key != "intervalFormatFallback" && key != "intervalFormatRanges" {
+                    let sub = f.value
+                    let smore = true
+                    while smore {
+                        let smaybe = sub.next_field() catch {
+                            _ => .None
+                        }
+                        if smaybe is .Some(sf) {
+                            let fkey = std.text.from_utf8_slice(sf.key_raw) catch {
+                                _ => fail .Bad
+                            }
+                            let pat = sf.value.as_str() catch {
+                                _ => fail .Bad
+                            }
+                            interval_skels.push(key.clone())
+                            interval_fields.push(fkey)
+                            interval_pats.push(pat)
+                        } else {
+                            smore = false
+                        }
+                    }
+                }
+            } else {
+                ivmore = false
+            }
+        }
+
+        let fields_path = "${ctx.cldr_root}/cldr-dates-full/main/${loc}/dateFields.json"
+        let fields_text = glotte.gen.read_text(fields_path)?
+        let fields_bytes = std.bytes.of_str(fields_text)
+        let fields_root = std.json.Cursor.new(fields_bytes)
+        let fields_main = need(fields_root, "main")?
+        let fields_loc = need(fields_main, loc)?
+        let fields_dates = need(fields_loc, "dates")?
+        let fields = need(fields_dates, "fields")?
+        for unit in units {
+            let un = opt_field(fields, unit)
+            if un is .Some(uc) {
+                rel_zero.push(get_text_or(uc, "relative-type-0", ""))
+                for dir in dirs {
+                    let dn = opt_field(uc, dir)
+                    if dn is .Some(dc) {
+                        for cat in cats {
+                            let k = "relativeTimePattern-count-${cat}"
+                            rel_pats.push(get_text_or(dc, k, ""))
+                        }
+                    } else {
+                        let c: u64 = 0
+                        while c < 6 {
+                            rel_pats.push("")
+                            c += 1
+                        }
+                    }
+                }
+            } else {
+                rel_zero.push("")
+                let c: u64 = 0
+                while c < 12 {
+                    rel_pats.push("")
+                    c += 1
+                }
+            }
+        }
+
+        locales.push(loc.clone())
+    }
+    skel_offsets.push(skel_names.len())
+    interval_offsets.push(interval_skels.len())
+
+    let lines: Vec<str> = []
+    lines.push("namespace glotte.data.date")
+    lines.push("")
+    lines.push("/// CLDR date and relative-time tables, generated by glotte.gen.date. Do not edit.")
+    emit_array(mut lines, "LOCALES", locales)
+    emit_array(mut lines, "DATE_PATTERNS", date_patterns)
+    emit_array(mut lines, "MONTHS", months)
+    emit_array(mut lines, "DAYS", days)
+    emit_array(mut lines, "ERAS", eras)
+    emit_array(mut lines, "QUARTERS", quarters)
+    emit_array(mut lines, "DAY_PERIODS", periods)
+    emit_array(mut lines, "SKELETONS", skel_names)
+    emit_array(mut lines, "SKELETON_PATTERNS", skel_pats)
+    emit_u64_array(mut lines, "SKELETON_OFFSETS", skel_offsets)
+    emit_array(mut lines, "REL_ZERO", rel_zero)
+    emit_array(mut lines, "REL_PATTERNS", rel_pats)
+    emit_array(mut lines, "TIME_PATTERNS", time_patterns)
+    emit_array(mut lines, "INTERVAL_FALLBACK", interval_fallback)
+    emit_array(mut lines, "INTERVAL_SKELETONS", interval_skels)
+    emit_array(mut lines, "INTERVAL_FIELDS", interval_fields)
+    emit_array(mut lines, "INTERVAL_PATTERNS", interval_pats)
+    emit_u64_array(mut lines, "INTERVAL_OFFSETS", interval_offsets)
+
+    lines.push("/// Schema version of these tables.")
+    lines.push("pub fn schema_version() -> u64 {")
+    lines.push("    2")
+    lines.push("}")
+    lines.push("")
+    lines.push("/// Number of baked locales.")
+    lines.push("pub fn locale_count() -> u64 {")
+    lines.push("    LOCALES.len()")
+    lines.push("}")
+    lines.push("")
+    lines.push("/// Baked locale tag at index `i` (falls back to the first locale).")
+    lines.push("pub fn locale_tag(i: u64) -> str {")
+    lines.push("    if LOCALES.len() == 0 {")
+    lines.push("        return \"\"")
+    lines.push("    }")
+    lines.push("    if i < LOCALES.len() { LOCALES[i] } else { LOCALES[0] }")
+    lines.push("}")
+    lines.push("")
+    lines.push("priv fn pick_locale(locale_i: u64) -> u64 {")
+    lines.push("    if locale_i < LOCALES.len() { locale_i } else { 0 }")
+    lines.push("}")
+    lines.push("")
+    lines.push("/// Date pattern for style: 0 full, 1 long, 2 medium, 3 short.")
+    lines.push("pub fn date_pattern(locale_i: u64, style: u64) -> str {")
+    lines.push("    let l = pick_locale(locale_i)")
+    lines.push("    let s = if style < 4 { style } else { 3 }")
+    lines.push("    DATE_PATTERNS[l * 4 + s]")
+    lines.push("}")
+    lines.push("")
+    lines.push("/// Month name; width: 0 wide, 1 abbreviated, 2 narrow.")
+    lines.push("pub fn month(locale_i: u64, month_1_12: u64, width: u64, standalone: bool) -> str {")
+    lines.push("    let l = pick_locale(locale_i)")
+    lines.push("    let m = if month_1_12 >= 1 && month_1_12 <= 12 { month_1_12 - 1 } else { 0 }")
+    lines.push("    let w = if width < 3 { width } else { 0 }")
+    lines.push("    let c: u64 = if standalone { 1 } else { 0 }")
+    lines.push("    MONTHS[((l * 2 + c) * 3 + w) * 12 + m]")
+    lines.push("}")
+    lines.push("")
+    lines.push("/// Weekday name; weekday: 0 Monday .. 6 Sunday; width: 0 wide, 1 abbreviated, 2 narrow.")
+    lines.push("pub fn weekday(locale_i: u64, weekday: u64, width: u64, standalone: bool) -> str {")
+    lines.push("    let l = pick_locale(locale_i)")
+    lines.push("    let d = if weekday < 7 { weekday } else { 0 }")
+    lines.push("    let w = if width < 3 { width } else { 0 }")
+    lines.push("    let c: u64 = if standalone { 1 } else { 0 }")
+    lines.push("    DAYS[((l * 2 + c) * 3 + w) * 7 + d]")
+    lines.push("}")
+    lines.push("")
+    lines.push("/// Era name; era: 0 BC, 1 AD; width: 0 abbreviated, 1 wide, 2 narrow.")
+    lines.push("pub fn era(locale_i: u64, era: u64, width: u64) -> str {")
+    lines.push("    let l = pick_locale(locale_i)")
+    lines.push("    let e = if era < 2 { era } else { 1 }")
+    lines.push("    let w = if width < 3 { width } else { 0 }")
+    lines.push("    ERAS[(l * 3 + w) * 2 + e]")
+    lines.push("}")
+    lines.push("")
+    lines.push("/// Quarter name; quarter: 1..4; width: 0 abbreviated, 1 wide, 2 narrow.")
+    lines.push("pub fn quarter(locale_i: u64, quarter_1_4: u64, width: u64, standalone: bool) -> str {")
+    lines.push("    let l = pick_locale(locale_i)")
+    lines.push("    let q = if quarter_1_4 >= 1 && quarter_1_4 <= 4 { quarter_1_4 - 1 } else { 0 }")
+    lines.push("    let w = if width < 3 { width } else { 0 }")
+    lines.push("    let c: u64 = if standalone { 1 } else { 0 }")
+    lines.push("    QUARTERS[((l * 2 + c) * 3 + w) * 4 + q]")
+    lines.push("}")
+    lines.push("")
+    lines.push("/// Day period; key: 0 am, 1 pm, 2 noon, 3 midnight, 4 morning1, 5 morning2,")
+    lines.push("/// 6 afternoon1, 7 afternoon2, 8 evening1, 9 night1, 10 night2.")
+    lines.push("pub fn day_period(locale_i: u64, key: u64, width: u64, standalone: bool) -> str {")
+    lines.push("    let l = pick_locale(locale_i)")
+    lines.push("    let k = if key < 11 { key } else { 0 }")
+    lines.push("    let w = if width < 3 { width } else { 0 }")
+    lines.push("    let c: u64 = if standalone { 1 } else { 0 }")
+    lines.push("    DAY_PERIODS[((l * 2 + c) * 3 + w) * 11 + k]")
+    lines.push("}")
+    lines.push("")
+    lines.push("/// Pattern for a skeleton (e.g. `yMMMd`), or the empty string when unknown.")
+    lines.push("pub fn skeleton_pattern(locale_i: u64, skeleton: str) -> str {")
+    lines.push("    let l = pick_locale(locale_i)")
+    lines.push("    let start = SKELETON_OFFSETS[l]")
+    lines.push("    let end = SKELETON_OFFSETS[l + 1]")
+    lines.push("    let i = start")
+    lines.push("    while i < end {")
+    lines.push("        if SKELETONS[i] == skeleton {")
+    lines.push("            return SKELETON_PATTERNS[i]")
+    lines.push("        }")
+    lines.push("        i += 1")
+    lines.push("    }")
+    lines.push("    \"\"")
+    lines.push("}")
+    lines.push("")
+    lines.push("/// Relative pattern for a unit (0 second .. 6 year), direction, and plural category")
+    lines.push("/// (0 zero, 1 one, 2 two, 3 few, 4 many, 5 other).")
+    lines.push("pub fn relative_pattern(locale_i: u64, unit: u64, future: bool, category: u64) -> str {")
+    lines.push("    let l = pick_locale(locale_i)")
+    lines.push("    let u = if unit < 7 { unit } else { 0 }")
+    lines.push("    let d: u64 = if future { 1 } else { 0 }")
+    lines.push("    let c = if category < 6 { category } else { 5 }")
+    lines.push("    REL_PATTERNS[(((l * 7 + u) * 2 + d) * 6 + c)]")
+    lines.push("}")
+    lines.push("")
+    lines.push("/// Relative word for delta zero (e.g. `today`, `now`), or the empty string.")
+    lines.push("pub fn relative_zero(locale_i: u64, unit: u64) -> str {")
+    lines.push("    let l = pick_locale(locale_i)")
+    lines.push("    let u = if unit < 7 { unit } else { 0 }")
+    lines.push("    REL_ZERO[l * 7 + u]")
+    lines.push("}")
+    lines.push("")
+    lines.push("/// Time pattern for style: 0 full, 1 long, 2 medium, 3 short.")
+    lines.push("pub fn time_pattern(locale_i: u64, style: u64) -> str {")
+    lines.push("    let l = pick_locale(locale_i)")
+    lines.push("    let s = if style < 4 { style } else { 3 }")
+    lines.push("    TIME_PATTERNS[l * 4 + s]")
+    lines.push("}")
+    lines.push("")
+    lines.push("/// Fallback pattern for date intervals, with `{0}` and `{1}` placeholders.")
+    lines.push("pub fn interval_fallback(locale_i: u64) -> str {")
+    lines.push("    let l = pick_locale(locale_i)")
+    lines.push("    INTERVAL_FALLBACK[l]")
+    lines.push("}")
+    lines.push("")
+    lines.push("/// Interval pattern for a skeleton (e.g. `yMMMd`) and differing field (`y`, `M`, `d`),")
+    lines.push("/// or the empty string when unknown.")
+    lines.push("pub fn interval_pattern(locale_i: u64, skeleton: str, field: str) -> str {")
+    lines.push("    let l = pick_locale(locale_i)")
+    lines.push("    let start = INTERVAL_OFFSETS[l]")
+    lines.push("    let end = INTERVAL_OFFSETS[l + 1]")
+    lines.push("    let i = start")
+    lines.push("    while i < end {")
+    lines.push("        if INTERVAL_SKELETONS[i] == skeleton && INTERVAL_FIELDS[i] == field {")
+    lines.push("            return INTERVAL_PATTERNS[i]")
+    lines.push("        }")
+    lines.push("        i += 1")
+    lines.push("    }")
+    lines.push("    \"\"")
+    lines.push("}")
+
+    let output = std.text.join(lines, "\n")
+    glotte.gen.write_text("${ctx.out_root}/date_data.blood", output)?
+    "date: ${locales.len()} locales, ${date_patterns.len()} patterns, ${skel_names.len()} skeletons, ${rel_pats.len()} relative patterns"
+}
+

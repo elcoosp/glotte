@@ -1,0 +1,122 @@
+namespace glotte.collate
+
+struct ParsedLine {
+    ok: bool,
+    text: str,
+    surrogate: bool,
+}
+
+priv fn hex_digit(b: u8) -> u32 {
+    if b >= 48 && b <= 57 {
+        (b - 48).to_u32()
+    } else if b >= 65 && b <= 70 {
+        (b - 55).to_u32()
+    } else if b >= 97 && b <= 102 {
+        (b - 87).to_u32()
+    } else {
+        0
+    }
+}
+
+priv fn parse_hex_line(line: str) -> ParsedLine {
+    let body = line.split("#")[0]
+    let parts = body.split(";")
+    let s = parts[0].trim()
+    if s.is_empty() {
+        return ParsedLine { ok: false, text: "", surrogate: false }
+    }
+    let out = std.text.with_capacity(32)
+    let i: u64 = 0
+    let n = s.len()
+    let sur = false
+    while i < n {
+        while i < n && s.byte(i) <= 32 {
+            i += 1
+        }
+        if i >= n {
+            break
+        }
+        let cp: u32 = 0
+        let any = false
+        while i < n {
+            let b = s.byte(i)
+            if b <= 32 {
+                break
+            }
+            cp = (cp << 4) | hex_digit(b)
+            any = true
+            i += 1
+        }
+        if any {
+            if cp >= 0xD800 && cp <= 0xDFFF {
+                sur = true
+            } else {
+                std.text.push_scalar(mut out, cp)
+            }
+        }
+    }
+    ParsedLine { ok: true, text: out, surrogate: sur }
+}
+
+@derive(Copy) struct ReplayResult {
+    lines: u64,
+    compared: u64,
+    inversions: u64,
+    skipped: u64,
+}
+
+priv fn replay(path: str, o: CollateOptions) -> ReplayResult needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        _ => ""
+    }
+    let lines = text.lines()
+    let c = root()
+    let has_prev = false
+    let prev = ""
+    let total: u64 = 0
+    let compared: u64 = 0
+    let inversions: u64 = 0
+    let skipped: u64 = 0
+    let i: u64 = 0
+    while i < lines.len() {
+        let p = parse_hex_line(lines[i])
+        if p.ok && !p.surrogate {
+            total += 1
+            if has_prev {
+                let r = compare_with(c, prev, p.text, o)
+                compared += 1
+                if r == .Greater {
+                    inversions += 1
+                }
+            }
+            prev = p.text
+            has_prev = true
+        } else if p.ok && p.surrogate {
+            skipped += 1
+        }
+        i += 1
+    }
+    ReplayResult { lines: total, compared: compared, inversions: inversions, skipped: skipped }
+}
+
+@timeout(ms: 120000)
+test "conformance non-ignorable short" {
+    provide { std.sys.Host } {
+        let o = CollateOptions { strength: .Tertiary, alternate: .NonIgnorable }
+        let r = replay("fixtures/collation/CollationTest_CLDR_NON_IGNORABLE_SHORT.txt", o)
+        dbg("NON_IGNORABLE lines=${r.lines} compared=${r.compared} inversions=${r.inversions} skipped=${r.skipped}")
+        assert r.lines > 200000
+        assert r.inversions == 0
+    }
+}
+
+@timeout(ms: 120000)
+test "conformance shifted short" {
+    provide { std.sys.Host } {
+        let o = CollateOptions { strength: .Quaternary, alternate: .Shifted }
+        let r = replay("fixtures/collation/CollationTest_CLDR_SHIFTED_SHORT.txt", o)
+        dbg("SHIFTED lines=${r.lines} compared=${r.compared} inversions=${r.inversions} skipped=${r.skipped}")
+        assert r.lines > 200000
+        assert r.inversions == 0
+    }
+}

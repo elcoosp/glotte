@@ -5,6 +5,7 @@ Package {
     caps: [.Fs, .Stdio, .Env, .Tty]
     deps: [
         Dep { name: "glotte", caps: [] }
+        Dep { name: "syntax", source: .Blood, caps: [] }
         Dep {
             name: "aorte"
             source: .Git { url: "https://github.com/elcoosp/aorte.git", rev: "a413e0ef22e17643ba9b59231cf83f0109f7363c", path: "aorte" }

@@ -23,55 +23,62 @@ priv fn split_commas(s: str) -> Vec<str> {
 }
 
 priv fn run(ctx: Context, domain: str, mut rows: Vec<str>) -> u8 needs { std.sys.Fs } {
-    let names: Vec<str> = ["locale", "plural", "num", "date", "list", "msg", "collate"]
+    let names: Vec<str> = ["locale", "plural", "num", "date", "list", "msg", "collate", "display"]
     for name in names {
         if domain == "all" || domain == name {
             let line = if name == "locale" {
                 glotte.gen.locale.generate(ctx) catch {
                     _ => {
-                        rows.push("FAILED locale".clone())
+                        rows.push("FAILED locale")
                         continue
                     }
                 }
             } else if name == "plural" {
                 glotte.gen.plural.generate(ctx) catch {
                     _ => {
-                        rows.push("FAILED plural".clone())
+                        rows.push("FAILED plural")
                         continue
                     }
                 }
             } else if name == "num" {
                 glotte.gen.num.generate(ctx) catch {
                     _ => {
-                        rows.push("FAILED num".clone())
+                        rows.push("FAILED num")
                         continue
                     }
                 }
             } else if name == "date" {
                 glotte.gen.date.generate(ctx) catch {
                     _ => {
-                        rows.push("FAILED date".clone())
+                        rows.push("FAILED date")
                         continue
                     }
                 }
             } else if name == "list" {
                 glotte.gen.list.generate(ctx) catch {
                     _ => {
-                        rows.push("FAILED list".clone())
+                        rows.push("FAILED list")
                         continue
                     }
                 }
             } else if name == "msg" {
                 glotte.gen.msg.generate(ctx) catch {
                     _ => {
-                        rows.push("FAILED msg".clone())
+                        rows.push("FAILED msg")
+                        continue
+                    }
+                }
+            } else if name == "collate" {
+                glotte.gen.collate.generate(ctx) catch {
+                    _ => {
+                        rows.push("FAILED collate")
                         continue
                     }
                 }
             } else {
-                glotte.gen.collate.generate(ctx) catch {
+                glotte.gen.display.generate(ctx) catch {
                     _ => {
-                        rows.push("FAILED collate".clone())
+                        rows.push("FAILED display")
                         continue
                     }
                 }
@@ -80,7 +87,7 @@ priv fn run(ctx: Context, domain: str, mut rows: Vec<str>) -> u8 needs { std.sys
         }
     }
     if rows.len() == 0 {
-        rows.push("unknown domain".clone())
+        rows.push("unknown domain")
         return 2
     }
     0

@@ -1,0 +1,854 @@
+namespace glotte.date
+
+/// CLDR date style, from most to least verbose.
+@derive(Copy) pub enum DateStyle {
+    Full,
+    Long,
+    Medium,
+    Short,
+}
+
+/// Unit for relative time formatting.
+@derive(Copy) pub enum RelativeUnit {
+    Second,
+    Minute,
+    Hour,
+    Day,
+    Week,
+    Month,
+    Year,
+}
+
+@derive(Copy) priv struct Civil {
+    year: i32,
+    month: u64,
+    day: u64,
+    weekday: u64,
+    hour: u64,
+    minute: u64,
+    second: u64,
+    nano: u64,
+}
+
+/// Format a civil date with a CLDR date style, writing into `out`.
+pub fn format(date: std.time.Date, loc: glotte.locale.Locale, style: DateStyle, mut out: std.bytes.Bytes) {
+    let li = locale_index(loc)
+    let p = glotte.data.date.date_pattern(li, style_index(style))
+    if p.is_empty() {
+        out.push_str(std.time.format_date(date))
+        return
+    }
+    emit_pattern(p, li, civil_of_date(date), mut out)
+}
+
+/// Format a date with a CLDR skeleton (for example `yMMMd`, `yMMMEd`, `yMd`, `MMMEd`).
+/// Returns `true` when the skeleton resolved to a pattern; time fields use midnight.
+pub fn format_skeleton(date: std.time.Date, loc: glotte.locale.Locale, skeleton: str, mut out: std.bytes.Bytes) -> bool {
+    format_skeleton_fields(loc, skeleton, civil_of_date(date), mut out)
+}
+
+/// Format a date-time with a CLDR skeleton; supports time skeletons such as `Hm` and `Hms`.
+pub fn format_skeleton_time(dt: std.time.DateTime, loc: glotte.locale.Locale, skeleton: str, mut out: std.bytes.Bytes) -> bool {
+    format_skeleton_fields(loc, skeleton, civil_of_datetime(dt), mut out)
+}
+
+/// Format a date interval with a CLDR date style. Uses the locale's interval pattern for
+/// the greatest differing field (year, month, day) when available; otherwise writes the
+/// formatted start and end separated by the locale's interval fallback. Equal endpoints
+/// format as a single date.
+pub fn format_interval(start: std.time.Date, end: std.time.Date, loc: glotte.locale.Locale, style: DateStyle, mut out: std.bytes.Bytes) -> bool {
+    let li = locale_index(loc)
+    let p = glotte.data.date.date_pattern(li, style_index(style))
+    if p.is_empty() {
+        return false
+    }
+    if same_date(start, end) {
+        emit_pattern(p, li, civil_of_date(start), mut out)
+        return true
+    }
+    if emit_interval(li, style_skeleton(style), start, end, mut out) {
+        return true
+    }
+    emit_fallback(li, p, start, end, mut out)
+    true
+}
+
+/// Format a date interval with a CLDR skeleton (for example `yMMMd`). Uses the locale's
+/// interval pattern for the greatest differing field (year, month, day) when available;
+/// otherwise writes the formatted start and end separated by the locale's interval
+/// fallback. Equal endpoints format as a single date. Returns `false` for an unknown
+/// skeleton.
+pub fn format_skeleton_interval(start: std.time.Date, end: std.time.Date, loc: glotte.locale.Locale, skeleton: str, mut out: std.bytes.Bytes) -> bool {
+    let li = locale_index(loc)
+    let p = find_skeleton(li, skeleton)
+    if p.is_empty() {
+        return false
+    }
+    if same_date(start, end) {
+        emit_pattern(p, li, civil_of_date(start), mut out)
+        return true
+    }
+    if emit_interval(li, skeleton, start, end, mut out) {
+        return true
+    }
+    emit_fallback(li, p, start, end, mut out)
+    true
+}
+
+/// Format a time with a CLDR time skeleton (for example `Hm`, `Hms`, `hm`, `hms`, `Hmv`).
+/// Respects the locale's `-u-hc-` hour-cycle extension (`h12`, `h23`, `h11`, `h24`).
+/// Time zone fields are omitted. Returns `false` for an unknown skeleton.
+pub fn format_time(dt: std.time.DateTime, loc: glotte.locale.Locale, skeleton: str, mut out: std.bytes.Bytes) -> bool {
+    let li = locale_index(loc)
+    let base = find_skeleton(li, skeleton)
+    if base.is_empty() {
+        return false
+    }
+    let hc = glotte.locale.extension(loc, "hc")
+    let pat = if hc.is_empty() { base } else { hour_cycle_pattern(li, skeleton, base, hc) }
+    emit_time_pattern(pat, li, civil_of_datetime(dt), mut out)
+    true
+}
+
+/// Format a signed relative amount (`delta` units from now; negative is past, positive future).
+pub fn format_relative(delta: i64, unit: RelativeUnit, loc: glotte.locale.Locale, mut out: std.bytes.Bytes) {
+    let li = locale_index(loc)
+    let ui = unit_index(unit)
+    if delta == 0 {
+        let z = glotte.data.date.relative_zero(li, ui)
+        if !z.is_empty() {
+            out.push_str(z)
+            return
+        }
+    }
+    let future = delta > 0
+    let n: u64 = if delta < 0 { (0 - delta).to_u64() } else { delta.to_u64() }
+    let cat = plural_category(li, n)
+    let p = glotte.data.date.relative_pattern(li, ui, future, cat)
+    let p = if p.is_empty() { glotte.data.date.relative_pattern(li, ui, future, 5) } else { p }
+    if p.is_empty() {
+        return
+    }
+    emit_relative_pattern(p, n, mut out)
+}
+
+priv fn format_skeleton_fields(loc: glotte.locale.Locale, skeleton: str, f: Civil, mut out: std.bytes.Bytes) -> bool {
+    let li = locale_index(loc)
+    let p = find_skeleton(li, skeleton)
+    if p.is_empty() {
+        return false
+    }
+    emit_pattern(p, li, f, mut out)
+    true
+}
+
+priv fn find_skeleton(li: u64, skeleton: str) -> str {
+    let p = glotte.data.date.skeleton_pattern(li, skeleton)
+    if !p.is_empty() {
+        return p
+    }
+    if li != 0 {
+        return glotte.data.date.skeleton_pattern(0, skeleton)
+    }
+    ""
+}
+
+priv fn find_interval_pattern(li: u64, skeleton: str, field: str) -> str {
+    let p = glotte.data.date.interval_pattern(li, skeleton, field)
+    if !p.is_empty() {
+        return p
+    }
+    if li != 0 {
+        return glotte.data.date.interval_pattern(0, skeleton, field)
+    }
+    ""
+}
+
+priv fn same_date(start: std.time.Date, end: std.time.Date) -> bool {
+    start.year == end.year && start.month == end.month && start.day == end.day
+}
+
+priv fn differing_field(start: std.time.Date, end: std.time.Date) -> str {
+    if start.year != end.year {
+        "y"
+    } else if start.month != end.month {
+        "M"
+    } else if start.day != end.day {
+        "d"
+    } else {
+        ""
+    }
+}
+
+priv fn style_skeleton(style: DateStyle) -> str {
+    match style {
+        .Full => "yMMMMEd",
+        .Long => "yMMMMd",
+        .Medium => "yMMMd",
+        .Short => "yMd",
+    }
+}
+
+priv fn emit_interval(li: u64, skeleton: str, start: std.time.Date, end: std.time.Date, mut out: std.bytes.Bytes) -> bool {
+    let field = differing_field(start, end)
+    if field.is_empty() {
+        return false
+    }
+    let pat = find_interval_pattern(li, skeleton, field)
+    if pat.is_empty() {
+        return false
+    }
+    emit_interval_pattern(pat, li, civil_of_date(start), civil_of_date(end), mut out)
+    true
+}
+
+priv fn field_group(ch: u8) -> u64 {
+    if ch == 'y' || ch == 'Y' || ch == 'u' || ch == 'r' {
+        0
+    } else if ch == 'Q' || ch == 'q' {
+        1
+    } else if ch == 'M' || ch == 'L' {
+        2
+    } else if ch == 'd' {
+        3
+    } else if ch == 'E' || ch == 'c' || ch == 'e' {
+        4
+    } else if ch == 'a' || ch == 'b' || ch == 'B' {
+        5
+    } else if ch == 'h' || ch == 'H' || ch == 'K' || ch == 'k' {
+        6
+    } else if ch == 'm' {
+        7
+    } else if ch == 's' {
+        8
+    } else if ch == 'S' {
+        9
+    } else if ch == 'G' {
+        10
+    } else {
+        11
+    }
+}
+
+/// Render a CLDR interval pattern: the first occurrence of each field takes the start
+/// civil date, later occurrences (or other fields) take the end civil date.
+priv fn emit_interval_pattern(pattern: str, li: u64, a: Civil, b: Civil, mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    let n = pattern.len()
+    let seen: u64 = 0
+    while i < n {
+        let ch = pattern.byte(i)
+        if ch == '\'' {
+            i += 1
+            if i < n && pattern.byte(i) == '\'' {
+                out.push_byte('\'')
+                i += 1
+                continue
+            }
+            while i < n {
+                let q = pattern.byte(i)
+                if q == '\'' {
+                    if i + 1 < n && pattern.byte(i + 1) == '\'' {
+                        out.push_byte('\'')
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                    break
+                }
+                out.push_byte(q)
+                i += 1
+            }
+            continue
+        }
+        if is_letter(ch) {
+            let run: u64 = 1
+            while i + run < n && pattern.byte(i + run) == ch {
+                run += 1
+            }
+            let mask: u64 = 1 << field_group(ch)
+            let f = if (seen & mask) != 0 { b } else { a }
+            seen = seen | mask
+            emit_field(ch, run, f, li, mut out)
+            i += run
+        } else {
+            out.push_byte(ch)
+            i += 1
+        }
+    }
+}
+
+priv fn emit_fallback(li: u64, p: str, start: std.time.Date, end: std.time.Date, mut out: std.bytes.Bytes) {
+    let fb = glotte.data.date.interval_fallback(li)
+    let a = civil_of_date(start)
+    let b = civil_of_date(end)
+    if fb.is_empty() {
+        emit_pattern(p, li, a, mut out)
+        out.push_str(" – ")
+        emit_pattern(p, li, b, mut out)
+        return
+    }
+    let i: u64 = 0
+    let n = fb.len()
+    while i < n {
+        if i + 2 < n && fb.byte(i) == '{' && fb.byte(i + 1) == '0' && fb.byte(i + 2) == '}' {
+            emit_pattern(p, li, a, mut out)
+            i += 3
+        } else if i + 2 < n && fb.byte(i) == '{' && fb.byte(i + 1) == '1' && fb.byte(i + 2) == '}' {
+            emit_pattern(p, li, b, mut out)
+            i += 3
+        } else {
+            out.push_byte(fb.byte(i))
+            i += 1
+        }
+    }
+}
+
+priv fn is_hour_letter(ch: u8) -> bool {
+    ch == 'h' || ch == 'H' || ch == 'K' || ch == 'k'
+}
+
+priv fn is_zone_letter(ch: u8) -> bool {
+    ch == 'z' || ch == 'Z' || ch == 'O' || ch == 'v' || ch == 'V' || ch == 'x' || ch == 'X'
+}
+
+priv fn cycle_hour(hc: str) -> u8 {
+    if hc == "h12" {
+        'h'
+    } else if hc == "h23" {
+        'H'
+    } else if hc == "h11" {
+        'K'
+    } else if hc == "h24" {
+        'k'
+    } else {
+        0
+    }
+}
+
+priv fn hour_cycle_pattern(li: u64, skeleton: str, base: str, hc: str) -> str {
+    let target = cycle_hour(hc)
+    if target == 0 {
+        return base.clone()
+    }
+    let alt = replace_hour_letter(skeleton, target)
+    if !alt.is_empty() {
+        let alt_pat = glotte.data.date.skeleton_pattern(li, alt)
+        if !alt_pat.is_empty() {
+            return alt_pat
+        }
+        if li != 0 {
+            let root_pat = glotte.data.date.skeleton_pattern(0, alt)
+            if !root_pat.is_empty() {
+                return root_pat
+            }
+        }
+    }
+    rewrite_hour_cycle(base, target)
+}
+
+priv fn replace_hour_letter(skeleton: str, target: u8) -> str {
+    let out = std.bytes.Bytes.with_capacity(skeleton.len() + 1)
+    let i: u64 = 0
+    let replaced = false
+    while i < skeleton.len() {
+        let ch = skeleton.byte(i)
+        if !replaced && is_hour_letter(ch) {
+            out.push_byte(target)
+            replaced = true
+        } else {
+            out.push_byte(ch)
+        }
+        i += 1
+    }
+    if !replaced {
+        return ""
+    }
+    out.to_str() ?? ""
+}
+
+priv fn push_spaces(mut out: std.bytes.Bytes, count: u64) {
+    let i: u64 = 0
+    while i < count {
+        out.push_byte(' ')
+        i += 1
+    }
+}
+
+/// Rewrite the hour field of `pattern` to the requested hour cycle, adding a day period
+/// for 12-hour cycles and dropping it for 24-hour cycles.
+priv fn rewrite_hour_cycle(pattern: str, target: u8) -> str {
+    let wants_period = target == 'h' || target == 'K'
+    let out = std.bytes.Bytes.with_capacity(pattern.len() + 8)
+    let n = pattern.len()
+    let i: u64 = 0
+    let period_seen = false
+    let pending_space: u64 = 0
+    while i < n {
+        let ch = pattern.byte(i)
+        if ch == '\'' {
+            push_spaces(mut out, pending_space)
+            pending_space = 0
+            out.push_byte('\'')
+            i += 1
+            if i < n && pattern.byte(i) == '\'' {
+                out.push_byte('\'')
+                i += 1
+                continue
+            }
+            while i < n {
+                let q = pattern.byte(i)
+                out.push_byte(q)
+                i += 1
+                if q == '\'' {
+                    if i < n && pattern.byte(i) == '\'' {
+                        out.push_byte('\'')
+                        i += 1
+                        continue
+                    }
+                    break
+                }
+            }
+            continue
+        }
+        if is_letter(ch) {
+            let run: u64 = 1
+            while i + run < n && pattern.byte(i + run) == ch {
+                run += 1
+            }
+            if is_hour_letter(ch) {
+                push_spaces(mut out, pending_space)
+                pending_space = 0
+                let k: u64 = 0
+                while k < run {
+                    out.push_byte(target)
+                    k += 1
+                }
+                i += run
+            } else if ch == 'a' || ch == 'b' || ch == 'B' {
+                if wants_period {
+                    push_spaces(mut out, pending_space)
+                    pending_space = 0
+                    let k: u64 = 0
+                    while k < run {
+                        out.push_byte(ch)
+                        k += 1
+                    }
+                    period_seen = true
+                }
+                i += run
+            } else {
+                push_spaces(mut out, pending_space)
+                pending_space = 0
+                let k: u64 = 0
+                while k < run {
+                    out.push_byte(ch)
+                    k += 1
+                }
+                i += run
+            }
+        } else if ch == ' ' {
+            pending_space += 1
+            i += 1
+        } else {
+            push_spaces(mut out, pending_space)
+            pending_space = 0
+            out.push_byte(ch)
+            i += 1
+        }
+    }
+    if wants_period && !period_seen {
+        out.push_str(" a")
+    }
+    out.to_str() ?? pattern.clone()
+}
+
+/// Emit a time pattern, omitting time zone fields and the spaces that separated them.
+priv fn emit_time_pattern(pattern: str, li: u64, f: Civil, mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    let n = pattern.len()
+    let pending_space: u64 = 0
+    while i < n {
+        let ch = pattern.byte(i)
+        if ch == '\'' {
+            push_spaces(mut out, pending_space)
+            pending_space = 0
+            i += 1
+            if i < n && pattern.byte(i) == '\'' {
+                out.push_byte('\'')
+                i += 1
+                continue
+            }
+            while i < n {
+                let q = pattern.byte(i)
+                if q == '\'' {
+                    if i + 1 < n && pattern.byte(i + 1) == '\'' {
+                        out.push_byte('\'')
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                    break
+                }
+                out.push_byte(q)
+                i += 1
+            }
+            continue
+        }
+        if is_letter(ch) {
+            let run: u64 = 1
+            while i + run < n && pattern.byte(i + run) == ch {
+                run += 1
+            }
+            if !is_zone_letter(ch) {
+                push_spaces(mut out, pending_space)
+                pending_space = 0
+                emit_field(ch, run, f, li, mut out)
+            }
+            i += run
+        } else if ch == ' ' {
+            pending_space += 1
+            i += 1
+        } else {
+            push_spaces(mut out, pending_space)
+            pending_space = 0
+            out.push_byte(ch)
+            i += 1
+        }
+    }
+}
+
+priv fn style_index(style: DateStyle) -> u64 {
+    match style {
+        .Full => 0,
+        .Long => 1,
+        .Medium => 2,
+        .Short => 3,
+    }
+}
+
+priv fn unit_index(unit: RelativeUnit) -> u64 {
+    match unit {
+        .Second => 0,
+        .Minute => 1,
+        .Hour => 2,
+        .Day => 3,
+        .Week => 4,
+        .Month => 5,
+        .Year => 6,
+    }
+}
+
+priv fn locale_index(loc: glotte.locale.Locale) -> u64 {
+    let n = glotte.data.date.locale_count()
+    let full_len = loc.len.to_u64()
+    let target_len = full_len
+    let k: u64 = 0
+    while k < full_len {
+        if loc.buf[k] == '-' {
+            target_len = k
+            break
+        }
+        k += 1
+    }
+    let i: u64 = 0
+    while i < n {
+        let tag = glotte.data.date.locale_tag(i)
+        if tag.len() == target_len {
+            let j: u64 = 0
+            let ok = true
+            while j < target_len {
+                if tag.byte(j) != loc.buf[j] {
+                    ok = false
+                    break
+                }
+                j += 1
+            }
+            if ok {
+                return i
+            }
+        }
+        i += 1
+    }
+    0
+}
+
+/// Plural category for the baked locales: 0 zero, 1 one, 2 two, 3 few, 4 many, 5 other.
+/// Local workaround until `glotte.plural` lands; integer rules for en/fr/ar/ja/ru.
+priv fn plural_category(li: u64, n: u64) -> u64 {
+    let tag = glotte.data.date.locale_tag(li)
+    if tag == "fr" {
+        if n == 0 || n == 1 {
+            return 1
+        }
+        if n % 1000000 == 0 {
+            return 4
+        }
+        return 5
+    }
+    if tag == "ar" {
+        if n == 0 {
+            return 0
+        }
+        if n == 1 {
+            return 1
+        }
+        if n == 2 {
+            return 2
+        }
+        let m = n % 100
+        if m >= 3 && m <= 10 {
+            return 3
+        }
+        if m >= 11 && m <= 99 {
+            return 4
+        }
+        return 5
+    }
+    if tag == "ja" {
+        return 5
+    }
+    if tag == "ru" {
+        let m10 = n % 10
+        let m100 = n % 100
+        if m10 == 1 && m100 != 11 {
+            return 1
+        }
+        if m10 >= 2 && m10 <= 4 && !(m100 >= 12 && m100 <= 14) {
+            return 3
+        }
+        if m10 == 0 || (m10 >= 5 && m10 <= 9) || (m100 >= 11 && m100 <= 14) {
+            return 4
+        }
+        return 5
+    }
+    if n == 1 {
+        1
+    } else {
+        5
+    }
+}
+
+priv fn civil_of_date(date: std.time.Date) -> Civil {
+    Civil {
+        year: date.year,
+        month: date.month.to_u64(),
+        day: date.day.to_u64(),
+        weekday: weekday_index(std.time.weekday(date)),
+        hour: 0,
+        minute: 0,
+        second: 0,
+        nano: 0,
+    }
+}
+
+priv fn civil_of_datetime(dt: std.time.DateTime) -> Civil {
+    Civil {
+        year: dt.date.year,
+        month: dt.date.month.to_u64(),
+        day: dt.date.day.to_u64(),
+        weekday: weekday_index(std.time.weekday(dt.date)),
+        hour: dt.time.hour.to_u64(),
+        minute: dt.time.minute.to_u64(),
+        second: dt.time.second.to_u64(),
+        nano: dt.time.nano.to_u64(),
+    }
+}
+
+priv fn weekday_index(w: std.time.Weekday) -> u64 {
+    match w {
+        .Mon => 0,
+        .Tue => 1,
+        .Wed => 2,
+        .Thu => 3,
+        .Fri => 4,
+        .Sat => 5,
+        .Sun => 6,
+    }
+}
+
+priv fn emit_pattern(pattern: str, li: u64, f: Civil, mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    let n = pattern.len()
+    while i < n {
+        let b = pattern.byte(i)
+        if b == '\'' {
+            i += 1
+            if i < n && pattern.byte(i) == '\'' {
+                out.push_byte('\'')
+                i += 1
+                continue
+            }
+            while i < n {
+                let q = pattern.byte(i)
+                if q == '\'' {
+                    if i + 1 < n && pattern.byte(i + 1) == '\'' {
+                        out.push_byte('\'')
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                    break
+                }
+                out.push_byte(q)
+                i += 1
+            }
+            continue
+        }
+        if is_letter(b) {
+            let run: u64 = 1
+            while i + run < n && pattern.byte(i + run) == b {
+                run += 1
+            }
+            emit_field(b, run, f, li, mut out)
+            i += run
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+}
+
+priv fn is_letter(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn emit_field(b: u8, run: u64, f: Civil, li: u64, mut out: std.bytes.Bytes) {
+    if b == 'G' {
+        let w: u64 = if run <= 3 { 0 } else if run == 4 { 1 } else { 2 }
+        let e: u64 = if f.year <= 0 { 0 } else { 1 }
+        out.push_str(glotte.data.date.era(li, e, w))
+    } else if b == 'y' || b == 'Y' || b == 'u' || b == 'r' {
+        emit_year(f.year, run, mut out)
+    } else if b == 'Q' || b == 'q' {
+        let q = (f.month - 1) / 3 + 1
+        if run <= 2 {
+            emit_padded(q, run, mut out)
+        } else {
+            let w: u64 = if run == 3 { 0 } else if run == 4 { 1 } else { 2 }
+            out.push_str(glotte.data.date.quarter(li, q, w, b == 'q'))
+        }
+    } else if b == 'M' || b == 'L' {
+        if run == 1 {
+            out.push_u64(f.month)
+        } else if run == 2 {
+            emit_padded(f.month, 2, mut out)
+        } else {
+            let w: u64 = if run == 3 { 1 } else if run == 4 { 0 } else { 2 }
+            out.push_str(glotte.data.date.month(li, f.month, w, b == 'L'))
+        }
+    } else if b == 'd' {
+        emit_padded(f.day, run, mut out)
+    } else if b == 'E' || b == 'c' || b == 'e' {
+        if (b == 'c' || b == 'e') && run <= 2 {
+            out.push_u64(f.weekday + 1)
+        } else {
+            let w: u64 = if run <= 3 { 1 } else if run == 4 { 0 } else { 2 }
+            out.push_str(glotte.data.date.weekday(li, f.weekday, w, b == 'c'))
+        }
+    } else if b == 'a' || b == 'b' || b == 'B' {
+        emit_period(b, run, f, li, mut out)
+    } else if b == 'h' {
+        let h = f.hour % 12
+        let h12 = if h == 0 { 12 } else { h }
+        emit_padded(h12, run, mut out)
+    } else if b == 'H' {
+        emit_padded(f.hour, run, mut out)
+    } else if b == 'K' {
+        emit_padded(f.hour % 12, run, mut out)
+    } else if b == 'k' {
+        let h = if f.hour == 0 { 24 } else { f.hour }
+        emit_padded(h, run, mut out)
+    } else if b == 'm' {
+        emit_padded(f.minute, run, mut out)
+    } else if b == 's' {
+        emit_padded(f.second, run, mut out)
+    } else if b == 'S' {
+        emit_fraction(f.nano, run, mut out)
+    }
+}
+
+priv fn emit_padded(value: u64, width: u64, mut out: std.bytes.Bytes) {
+    if width >= 2 && value < 10 {
+        out.push_byte('0')
+    }
+    out.push_u64(value)
+}
+
+priv fn emit_year(year: i32, run: u64, mut out: std.bytes.Bytes) {
+    let y: i64 = if year <= 0 { 1 - year.to_i64() } else { year.to_i64() }
+    if run == 2 {
+        let two = (y % 100).to_u64()
+        emit_padded(two, 2, mut out)
+    } else {
+        out.push_i64(y)
+    }
+}
+
+priv fn emit_fraction(nano: u64, width: u64, mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    let n = if width > 9 { 9 } else { width }
+    while i < n {
+        let div: u64 = 100_000_000
+        let k: u64 = 0
+        while k < i {
+            div /= 10
+            k += 1
+        }
+        let digit = (nano / div) % 10
+        out.push_byte(48 + digit.to_u8())
+        i += 1
+    }
+}
+
+priv fn emit_period(b: u8, run: u64, f: Civil, li: u64, mut out: std.bytes.Bytes) {
+    let w: u64 = if run <= 3 { 0 } else if run == 4 { 1 } else { 2 }
+    if b == 'a' {
+        let key: u64 = if f.hour < 12 { 0 } else { 1 }
+        out.push_str(glotte.data.date.day_period(li, key, w, false))
+        return
+    }
+    if b == 'b' {
+        let key: u64 = if f.hour == 0 {
+            3
+        } else if f.hour == 12 {
+            2
+        } else if f.hour < 12 {
+            0
+        } else {
+            1
+        }
+        out.push_str(glotte.data.date.day_period(li, key, w, false))
+        return
+    }
+    let key: u64 = if f.hour < 12 {
+        4
+    } else if f.hour < 17 {
+        6
+    } else if f.hour < 21 {
+        8
+    } else {
+        9
+    }
+    let s = glotte.data.date.day_period(li, key, w, false)
+    if s.is_empty() {
+        let fallback: u64 = if f.hour < 12 { 0 } else { 1 }
+        out.push_str(glotte.data.date.day_period(li, fallback, w, false))
+    } else {
+        out.push_str(s)
+    }
+}
+
+priv fn emit_relative_pattern(p: str, n: u64, mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    let len = p.len()
+    while i < len {
+        if i + 2 < len && p.byte(i) == '{' && p.byte(i + 1) == '0' && p.byte(i + 2) == '}' {
+            out.push_u64(n)
+            i += 3
+        } else {
+            out.push_byte(p.byte(i))
+            i += 1
+        }
+    }
+}

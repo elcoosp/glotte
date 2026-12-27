@@ -1,7 +1,159 @@
 namespace glotte.cli.debug
 
+// Explain the resolution path: canonical locale, fallback chain, plural
+// operands + category, catalogue entry and rendered output, pinned CLDR version.
+
+priv fn digits_str(d: [u8; 32], len: u8) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+    let n = len.to_u64()
+    let i: u64 = 0
+    while i < n {
+        out.push_byte(48 + d[i])
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn category_list(mask: u32) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+    let names: [str; 6] = ["zero", "one", "two", "few", "many", "other"]
+    let bit: u64 = 0
+    while bit < 6 {
+        let flag: u32 = 1u32 << bit.to_u32()
+        if (mask & flag) != 0 {
+            if !out.is_empty() {
+                out.push_str(", ")
+            }
+            out.push_str(names[bit])
+        }
+        bit += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn print_chain(loc: glotte.locale.Locale) needs { std.sys.Stdio } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    let links = glotte.locale.chain(loc)
+    let first = true
+    for link in links {
+        if !first {
+            out.push_str(" -> ")
+        }
+        let tag = glotte.locale.to_str(link)
+        if tag.is_empty() {
+            out.push_str("root")
+        } else {
+            out.push_str(tag)
+        }
+        first = false
+    }
+    std.sys.Stdio.write_out("fallback chain: ${out.to_str() ?? ""}\n") catch {
+        _ => ()
+    }
+}
+
+priv fn print_number_facts(loc: glotte.locale.Locale, raw: str, ordinal: bool) needs { std.sys.Stdio } {
+    let d = decimal.Decimal.parse(raw) catch {
+        _ => {
+            std.sys.Stdio.eprintln("glotte debug: invalid number '${raw}'")
+            return
+        }
+    }
+    let ops = glotte.plural.operands(d)
+    let kind: glotte.plural.PluralKind = if ordinal { .Ordinal } else { .Cardinal }
+    let cat = glotte.plural.category(loc, d, kind)
+    let i_str = digits_str(ops.i_digits, ops.i_len)
+    let f_str = digits_str(ops.f_digits, ops.f_len)
+    let t_str = digits_str(ops.t_digits, ops.t_len)
+    let line = "operands: i=${i_str} v=${ops.f_len.to_u64()} w=${ops.w.to_u64()} f=${f_str} t=${t_str} e=${ops.e}\n"
+    std.sys.Stdio.write_out(line) catch {
+        _ => ()
+    }
+    std.sys.Stdio.write_out("category (${if ordinal { "ordinal" } else { "cardinal" }}): ${glotte.plural.category_name(cat)}\n") catch {
+        _ => ()
+    }
+    std.sys.Stdio.write_out("categories (${if ordinal { "ordinal" } else { "cardinal" }}): ${category_list(glotte.plural.categories(loc, kind))}\n") catch {
+        _ => ()
+    }
+}
+
 pub fn run(args: glotte.cli.DebugArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let _ = args
-    std.sys.Stdio.eprintln("glotte debug: not wired yet")
-    1
+    let loc = glotte.locale.parse(args.locale) catch {
+        _ => {
+            std.sys.Stdio.eprintln("glotte debug: invalid locale '${args.locale}'")
+            return 2
+        }
+    }
+    let canonical = glotte.locale.canonicalize(loc)
+    std.sys.Stdio.write_out("locale: ${glotte.locale.to_str(loc)}\n") catch {
+        _ => return 1
+    }
+    std.sys.Stdio.write_out("canonical: ${glotte.locale.to_str(canonical)}\n") catch {
+        _ => return 1
+    }
+    print_chain(canonical)
+    std.sys.Stdio.write_out("cldr: ${glotte.data.cldr_version()}\n") catch {
+        _ => return 1
+    }
+    if !args.number.is_empty() {
+        print_number_facts(canonical, args.number, args.ordinal)
+    }
+    if !args.decimal.is_empty() {
+        print_number_facts(canonical, args.decimal, args.ordinal)
+    }
+    if !args.catalogue.is_empty() && !args.key.is_empty() {
+        let text = std.sys.Fs.read_text(args.catalogue) catch {
+            _ => {
+                std.sys.Stdio.eprintln("glotte debug: cannot read catalogue '${args.catalogue}'")
+                return 1
+            }
+        }
+        let cat = glotte.msg.compile_catalogue(text, canonical)
+        for e in cat.errors {
+            std.sys.Stdio.eprintln("${args.catalogue}: GLT-0102: ${glotte.msg.error_name(e.kind)} at ${e.start}..${e.end}")
+        }
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+        let errs: Vec<glotte.msg.MsgError> = []
+        let args_m: [glotte.msg.Arg] = []
+        let found = glotte.msg.render_catalogue(cat, args.key, args_m, canonical, mut out, mut errs)
+        if !found {
+            std.sys.Stdio.eprintln("glotte debug: key '${args.key}' not found in ${args.catalogue}")
+            return 1
+        }
+        for e in errs {
+            std.sys.Stdio.eprintln("render diagnostic: ${glotte.msg.error_name(e.kind)} at ${e.start}..${e.end}")
+        }
+        std.sys.Stdio.write_out("rendered: ${out.to_str() ?? ""}\n") catch {
+            _ => return 1
+        }
+    }
+    0
+}
+
+test "lists plural operands and category" {
+    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs } {
+        let args = glotte.cli.DebugArgs { locale: "fr", key: "", number: "1234.50", decimal: "", ordinal: false, catalogue: "" }
+        let code = run(args)
+        assert code == 0
+        let text = std.sys.Stdio.Capture.stdout_text() catch {
+            _ => ""
+        }
+        assert text.contains("locale: fr")
+        assert text.contains("operands: i=1234 v=2 w=1 f=50 t=5 e=0")
+        assert text.contains("category (cardinal): other")
+        assert text.contains("fallback chain: fr")
+        assert text.contains("cldr: ")
+    }
+    }
+}
+
+test "rejects an invalid locale" {
+    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs } {
+        let args = glotte.cli.DebugArgs { locale: "not a locale!", key: "", number: "", decimal: "", ordinal: false, catalogue: "" }
+        let code = run(args)
+        assert code == 2
+    }
+    }
 }

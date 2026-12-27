@@ -1,0 +1,87 @@
+namespace glotte.list
+
+priv fn loc(tag: str) -> glotte.locale.Locale {
+    glotte.locale.parse(tag) ?? glotte.locale.root()
+}
+
+priv fn fmt(items: [str], tag: str, kind: ListKind, length: ListLength) -> str {
+    let out = std.bytes.Bytes.new()
+    format_with(items, loc(tag), kind, length, mut out)
+    out.to_str() ?? ""
+}
+
+test "en lists" {
+    let none: [str] = []
+    let one: [str] = ["a"]
+    let two: [str] = ["a", "b"]
+    let three: [str] = ["a", "b", "c"]
+    let five: [str] = ["a", "b", "c", "d", "e"]
+    assert fmt(none, "en", .And, .Standard) == ""
+    assert fmt(one, "en", .And, .Standard) == "a"
+    assert fmt(two, "en", .And, .Standard) == "a and b"
+    assert fmt(three, "en", .And, .Standard) == "a, b, and c"
+    assert fmt(five, "en", .And, .Standard) == "a, b, c, d, and e"
+    assert fmt(three, "en", .Or, .Standard) == "a, b, or c"
+    assert fmt(three, "en", .And, .Short) == "a, b, & c"
+    assert fmt(three, "en", .And, .Narrow) == "a, b, c"
+    assert fmt(three, "en", .Unit, .Standard) == "a, b, c"
+    assert fmt(two, "en", .UnitNarrow, .Standard) == "a b"
+    assert fmt(five, "en", .UnitNarrow, .Standard) == "a b c d e"
+    assert fmt(two, "en", .UnitShort, .Standard) == "a, b"
+}
+
+test "fr lists" {
+    let two: [str] = ["a", "b"]
+    let three: [str] = ["a", "b", "c"]
+    let five: [str] = ["a", "b", "c", "d", "e"]
+    assert fmt(two, "fr", .And, .Standard) == "a et b"
+    assert fmt(three, "fr", .And, .Standard) == "a, b et c"
+    assert fmt(five, "fr", .And, .Standard) == "a, b, c, d et e"
+    assert fmt(three, "fr", .Or, .Standard) == "a, b ou c"
+    assert fmt(three, "fr", .And, .Narrow) == "a, b, c"
+    assert fmt(three, "fr", .Unit, .Standard) == "a, b et c"
+    assert fmt(three, "fr", .UnitNarrow, .Standard) == "a b c"
+}
+
+test "ar lists" {
+    let two: [str] = ["a", "b"]
+    let three: [str] = ["a", "b", "c"]
+    let five: [str] = ["a", "b", "c", "d", "e"]
+    assert fmt(two, "ar", .And, .Standard) == "a وb"
+    assert fmt(three, "ar", .And, .Standard) == "a وb وc"
+    assert fmt(five, "ar", .And, .Standard) == "a وb وc وd وe"
+    assert fmt(three, "ar", .Or, .Standard) == "a أو b أو c"
+    assert fmt(three, "ar", .Unit, .Standard) == "a، وb، وc"
+    assert fmt(three, "ar", .UnitNarrow, .Standard) == "a وb وc"
+}
+
+test "ja lists" {
+    let two: [str] = ["a", "b"]
+    let three: [str] = ["a", "b", "c"]
+    let five: [str] = ["a", "b", "c", "d", "e"]
+    assert fmt(two, "ja", .And, .Standard) == "a、b"
+    assert fmt(three, "ja", .And, .Standard) == "a、b、c"
+    assert fmt(five, "ja", .And, .Standard) == "a、b、c、d、e"
+    assert fmt(two, "ja", .Or, .Standard) == "aまたはb"
+    assert fmt(three, "ja", .Or, .Standard) == "a、b、またはc"
+    assert fmt(three, "ja", .Unit, .Standard) == "a b c"
+    assert fmt(two, "ja", .UnitNarrow, .Standard) == "ab"
+    assert fmt(three, "ja", .UnitNarrow, .Standard) == "abc"
+}
+
+test "ru lists" {
+    let two: [str] = ["a", "b"]
+    let three: [str] = ["a", "b", "c"]
+    let five: [str] = ["a", "b", "c", "d", "e"]
+    assert fmt(two, "ru", .And, .Standard) == "a и b"
+    assert fmt(three, "ru", .And, .Standard) == "a, b и c"
+    assert fmt(five, "ru", .And, .Standard) == "a, b, c, d и e"
+    assert fmt(three, "ru", .Or, .Standard) == "a, b или c"
+    assert fmt(three, "ru", .And, .Narrow) == "a, b, c"
+    assert fmt(three, "ru", .Unit, .Standard) == "a b c"
+}
+
+test "unknown locale falls back to the first baked locale" {
+    let three: [str] = ["a", "b", "c"]
+    assert fmt(three, "de", .And, .Standard) == "a, b, and c"
+}

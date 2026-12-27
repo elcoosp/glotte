@@ -1,0 +1,185 @@
+namespace glotte.display
+
+priv fn loc(tag: str) -> glotte.locale.Locale {
+    glotte.locale.parse(tag) ?? glotte.locale.root()
+}
+
+priv fn lang(code: str, tag: str) -> str {
+    let out = std.bytes.Bytes.new()
+    language_name(code, loc(tag), mut out)
+    out.to_str() ?? ""
+}
+
+priv fn reg(code: str, tag: str) -> str {
+    let out = std.bytes.Bytes.new()
+    region_name(code, loc(tag), mut out)
+    out.to_str() ?? ""
+}
+
+priv fn scr(code: str, tag: str) -> str {
+    let out = std.bytes.Bytes.new()
+    script_name(code, loc(tag), mut out)
+    out.to_str() ?? ""
+}
+
+priv fn cname(code: str, tag: str) -> str {
+    let out = std.bytes.Bytes.new()
+    currency_name(code, loc(tag), mut out)
+    out.to_str() ?? ""
+}
+
+priv fn csym(code: str, tag: str) -> str {
+    let out = std.bytes.Bytes.new()
+    currency_symbol(code, loc(tag), mut out)
+    out.to_str() ?? ""
+}
+
+test "en display names" {
+    assert lang("fr", "en") == "French"
+    assert lang("en", "en") == "English"
+    assert lang("ar", "en") == "Arabic"
+    assert lang("ja", "en") == "Japanese"
+    assert lang("ru", "en") == "Russian"
+    assert reg("US", "en") == "United States"
+    assert reg("FR", "en") == "France"
+    assert reg("JP", "en") == "Japan"
+    assert reg("RU", "en") == "Russia"
+    assert scr("Latn", "en") == "Latin"
+    assert scr("Arab", "en") == "Arabic"
+    assert scr("Cyrl", "en") == "Cyrillic"
+    assert cname("USD", "en") == "US Dollar"
+    assert cname("EUR", "en") == "Euro"
+    assert cname("JPY", "en") == "Japanese Yen"
+    assert cname("RUB", "en") == "Russian Ruble"
+    assert csym("USD", "en") == "$$"
+    assert csym("EUR", "en") == "€"
+    assert csym("JPY", "en") == "¥"
+    assert csym("RUB", "en") == "RUB"
+}
+
+test "fr display names" {
+    assert lang("fr", "fr") == "français"
+    assert lang("en", "fr") == "anglais"
+    assert lang("ar", "fr") == "arabe"
+    assert lang("ja", "fr") == "japonais"
+    assert lang("ru", "fr") == "russe"
+    assert reg("US", "fr") == "États-Unis"
+    assert reg("FR", "fr") == "France"
+    assert reg("JP", "fr") == "Japon"
+    assert reg("RU", "fr") == "Russie"
+    assert scr("Latn", "fr") == "latin"
+    assert scr("Arab", "fr") == "arabe"
+    assert scr("Cyrl", "fr") == "cyrillique"
+    assert cname("USD", "fr") == "dollar des États-Unis"
+    assert cname("EUR", "fr") == "euro"
+    assert cname("JPY", "fr") == "yen japonais"
+    assert cname("RUB", "fr") == "rouble russe"
+    assert csym("USD", "fr") == "$$US"
+    assert csym("EUR", "fr") == "€"
+    assert csym("JPY", "fr") == "JPY"
+}
+
+test "ar display names" {
+    assert lang("fr", "ar") == "الفرنسية"
+    assert lang("en", "ar") == "الإنجليزية"
+    assert lang("ar", "ar") == "العربية"
+    assert lang("ja", "ar") == "اليابانية"
+    assert lang("ru", "ar") == "الروسية"
+    assert reg("US", "ar") == "الولايات المتحدة"
+    assert reg("FR", "ar") == "فرنسا"
+    assert reg("JP", "ar") == "اليابان"
+    assert reg("RU", "ar") == "روسيا"
+    assert scr("Latn", "ar") == "اللاتينية"
+    assert scr("Arab", "ar") == "العربية"
+    assert scr("Cyrl", "ar") == "السيريلية"
+    assert cname("USD", "ar") == "دولار أمريكي"
+    assert cname("EUR", "ar") == "يورو"
+    assert cname("JPY", "ar") == "ين ياباني"
+    assert cname("RUB", "ar") == "روبل روسي"
+    assert csym("USD", "ar") == "US$$"
+    assert csym("EUR", "ar") == "€"
+    assert csym("JPY", "ar") == "JP¥"
+}
+
+test "ja display names" {
+    assert lang("fr", "ja") == "フランス語"
+    assert lang("en", "ja") == "英語"
+    assert lang("ar", "ja") == "アラビア語"
+    assert lang("ja", "ja") == "日本語"
+    assert lang("ru", "ja") == "ロシア語"
+    assert reg("US", "ja") == "アメリカ合衆国"
+    assert reg("FR", "ja") == "フランス"
+    assert reg("JP", "ja") == "日本"
+    assert reg("RU", "ja") == "ロシア"
+    assert scr("Latn", "ja") == "ラテン文字"
+    assert scr("Arab", "ja") == "アラビア文字"
+    assert scr("Cyrl", "ja") == "キリル文字"
+    assert cname("USD", "ja") == "米ドル"
+    assert cname("EUR", "ja") == "ユーロ"
+    assert cname("JPY", "ja") == "日本円"
+    assert cname("RUB", "ja") == "ロシア ルーブル"
+    assert csym("USD", "ja") == "$$"
+    assert csym("EUR", "ja") == "€"
+    assert csym("JPY", "ja") == "￥"
+}
+
+test "ru display names" {
+    assert lang("fr", "ru") == "французский"
+    assert lang("en", "ru") == "английский"
+    assert lang("ar", "ru") == "арабский"
+    assert lang("ja", "ru") == "японский"
+    assert lang("ru", "ru") == "русский"
+    assert reg("US", "ru") == "Соединенные Штаты"
+    assert reg("FR", "ru") == "Франция"
+    assert reg("JP", "ru") == "Япония"
+    assert reg("RU", "ru") == "Россия"
+    assert scr("Latn", "ru") == "латиница"
+    assert scr("Arab", "ru") == "арабица"
+    assert scr("Cyrl", "ru") == "кириллица"
+    assert cname("USD", "ru") == "доллар США"
+    assert cname("EUR", "ru") == "евро"
+    assert cname("JPY", "ru") == "японская иена"
+    assert cname("RUB", "ru") == "российский рубль"
+    assert csym("USD", "ru") == "$$"
+    assert csym("EUR", "ru") == "€"
+    assert csym("JPY", "ru") == "¥"
+    assert csym("RUB", "ru") == "₽"
+}
+
+test "vertical fallback: region subtag then english" {
+    assert lang("fr", "fr-CA") == "français"
+    assert lang("fr", "de") == "French"
+    assert reg("US", "de-AT") == "United States"
+    assert scr("Latn", "de") == "Latin"
+    assert cname("USD", "de") == "US Dollar"
+    assert csym("USD", "de") == "$$"
+}
+
+test "missing symbol falls back to english" {
+    assert csym("RUB", "fr") == "RUB"
+    assert csym("RUB", "ar") == "RUB"
+    assert csym("RUB", "ja") == "RUB"
+    assert csym("SAR", "ru") == "SAR"
+}
+
+test "root locale falls back to english" {
+    assert lang("fr", "") == "French"
+    assert cname("USD", "") == "US Dollar"
+}
+
+test "unknown codes return false and write nothing" {
+    let out = std.bytes.Bytes.new()
+    assert !language_name("zzz", loc("en"), mut out)
+    assert !region_name("ZZZ", loc("en"), mut out)
+    assert !script_name("Xxxx", loc("en"), mut out)
+    assert !currency_name("ZZZ", loc("en"), mut out)
+    assert !currency_symbol("ZZZ", loc("en"), mut out)
+    assert (out.to_str() ?? "") == ""
+}
+
+test "written output appends to existing bytes" {
+    let out = std.bytes.Bytes.new()
+    out.push_str("x:")
+    assert language_name("fr", loc("fr"), mut out)
+    assert (out.to_str() ?? "") == "x:français"
+}

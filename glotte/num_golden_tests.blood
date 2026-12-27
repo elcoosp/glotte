@@ -1,0 +1,132 @@
+namespace glotte.num
+
+priv fn gloc(tag: str) -> glotte.locale.Locale {
+    glotte.locale.parse(tag) ?? glotte.locale.root()
+}
+
+priv fn gdec(s: str) -> decimal.Decimal {
+    decimal.Decimal.parse(s) ?? decimal.Decimal.ONE
+}
+
+priv fn gfmt(s: str, tag: str, o: NumberOptions) -> str {
+    format_str(gdec(s), gloc(tag), o)
+}
+
+test "golden en decimal, grouping, negative, fraction" {
+    let o = NumberOptions {}
+    assert gfmt("0.0", "en", o) == "0"
+    assert gfmt("1.5", "en", o) == "1.5"
+    assert gfmt("1234567.891", "en", o) == "1,234,567.891"
+    assert gfmt("-1234567.891", "en", o) == "-1,234,567.891"
+    assert gfmt("-0.0", "en", o) == "0"
+}
+
+test "golden en percent and scientific" {
+    let p = NumberOptions { style: .Percent }
+    assert gfmt("0.5", "en", p) == "50%"
+    assert gfmt("0.1234", "en", p) == "12.34%"
+    assert gfmt("-0.5", "en", p) == "-50%"
+    let s = NumberOptions { style: .Scientific }
+    assert gfmt("1234.56", "en", s) == "1.235E3"
+    assert gfmt("0.0015", "en", s) == "1.5E-3"
+    assert gfmt("-0.0015", "en", s) == "-1.5E-3"
+    assert gfmt("0", "en", s) == "0E0"
+}
+
+test "golden en min/max fraction and rounding" {
+    let o1 = NumberOptions { min_fraction: 2, max_fraction: 2 }
+    assert gfmt("1.5", "en", o1) == "1.50"
+    let o2 = NumberOptions { max_fraction: 0 }
+    assert gfmt("2.5", "en", o2) == "2"
+    assert gfmt("3.5", "en", o2) == "4"
+    assert gfmt("-2.5", "en", o2) == "-2"
+    let o3 = NumberOptions { max_fraction: 4 }
+    assert gfmt("1.23456", "en", o3) == "1.2346"
+    let o4 = NumberOptions { min_fraction: 1, max_fraction: 3 }
+    assert gfmt("5", "en", o4) == "5.0"
+    let o5 = NumberOptions { min_fraction: 3, max_fraction: 3 }
+    assert gfmt("1.5", "en", o5) == "1.500"
+    let o6 = NumberOptions { max_fraction: 0, rounding: .HalfAwayFromZero }
+    assert gfmt("2.5", "en", o6) == "3"
+    let o7 = NumberOptions { max_fraction: 0, rounding: .HalfTowardZero }
+    assert gfmt("2.5", "en", o7) == "2"
+    let o8 = NumberOptions { max_fraction: 0, rounding: .Ceiling }
+    assert gfmt("-2.1", "en", o8) == "-2"
+    let o9 = NumberOptions { max_fraction: 0, rounding: .Floor }
+    assert gfmt("-2.1", "en", o9) == "-3"
+}
+
+test "golden en grouping modes and currency" {
+    let none = NumberOptions { grouping: .None }
+    assert format_i64_str(1234567, gloc("en"), none) == "1234567"
+    let always = NumberOptions { grouping: .Always }
+    assert format_i64_str(1000, gloc("en"), always) == "1,000"
+    let cur = with_currency(NumberOptions { style: .Currency }, "USD")
+    assert gfmt("1234.5", "en", cur) == "USD1,234.50"
+    assert gfmt("-1234.5", "en", cur) == "-USD1,234.50"
+}
+
+test "golden fr decimal, percent, currency" {
+    let o = NumberOptions {}
+    assert gfmt("0.0", "fr", o) == "0"
+    assert gfmt("1.5", "fr", o) == "1,5"
+    assert gfmt("-1234567.891", "fr", o) == "-1\u{202f}234\u{202f}567,891"
+    let p = NumberOptions { style: .Percent }
+    assert gfmt("0.5", "fr", p) == "50\u{a0}%"
+    assert gfmt("0.1234", "fr", p) == "12,34\u{a0}%"
+    let cur = with_currency(NumberOptions { style: .Currency }, "EUR")
+    assert gfmt("1234.5", "fr", cur) == "1\u{202f}234,50\u{a0}EUR"
+}
+
+test "golden ar native numbering" {
+    let o = NumberOptions { numbering: .Native }
+    assert gfmt("0.0", "ar", o) == "٠"
+    assert gfmt("1.5", "ar", o) == "١٫٥"
+    assert gfmt("1234567.891", "ar", o) == "١٬٢٣٤٬٥٦٧٫٨٩١"
+    assert gfmt("-1234567.891", "ar", o) == "\u{061c}-١٬٢٣٤٬٥٦٧٫٨٩١"
+    let p = NumberOptions { style: .Percent, numbering: .Native }
+    assert gfmt("0.5", "ar", p) == "٥٠٪\u{061c}"
+    let s = NumberOptions { style: .Scientific, numbering: .Native }
+    assert gfmt("1234.5", "ar", s) == "١٫٢٣٤E٣"
+    let cur = with_currency(NumberOptions { style: .Currency, numbering: .Native }, "USD")
+    assert gfmt("1234.5", "ar", cur) == "\u{200f}١٬٢٣٤٫٥٠\u{a0}USD"
+}
+
+test "golden ar latin numbering" {
+    let o = NumberOptions { numbering: .Latn }
+    assert gfmt("1.5", "ar", o) == "1.5"
+    assert gfmt("-1234567.891", "ar", o) == "\u{200e}-1,234,567.891"
+    let p = NumberOptions { style: .Percent, numbering: .Latn }
+    assert gfmt("0.5", "ar", p) == "50\u{200e}%\u{200e}"
+}
+
+test "golden ja decimal and percent" {
+    let o = NumberOptions {}
+    assert gfmt("0.0", "ja", o) == "0"
+    assert gfmt("1.5", "ja", o) == "1.5"
+    assert gfmt("-1234567.891", "ja", o) == "-1,234,567.891"
+    let p = NumberOptions { style: .Percent }
+    assert gfmt("0.5", "ja", p) == "50%"
+    let cur = with_currency(NumberOptions { style: .Currency }, "JPY")
+    assert gfmt("1234.5", "ja", cur) == "JPY1,234.50"
+}
+
+test "golden ru decimal, percent, currency" {
+    let o = NumberOptions {}
+    assert gfmt("0.0", "ru", o) == "0"
+    assert gfmt("1.5", "ru", o) == "1,5"
+    assert gfmt("-1234567.891", "ru", o) == "-1\u{a0}234\u{a0}567,891"
+    let p = NumberOptions { style: .Percent }
+    assert gfmt("0.5", "ru", p) == "50\u{a0}%"
+    let cur = with_currency(NumberOptions { style: .Currency }, "RUB")
+    assert gfmt("1234.5", "ru", cur) == "1\u{a0}234,50\u{a0}RUB"
+}
+
+test "golden scientific carry and fraction options" {
+    let s1 = NumberOptions { style: .Scientific, max_fraction: 1 }
+    assert gfmt("999.9", "en", s1) == "1E3"
+    let s2 = NumberOptions { style: .Scientific, min_fraction: 1, max_fraction: 1 }
+    assert gfmt("999.9", "en", s2) == "1.0E3"
+    let s3 = NumberOptions { style: .Scientific, min_fraction: 2, max_fraction: 2 }
+    assert gfmt("1.5", "en", s3) == "1.50E0"
+}

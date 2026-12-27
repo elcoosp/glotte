@@ -1,0 +1,185 @@
+namespace glotte.msg
+
+// MessageFormat 2 runtime and build-time catalogue compiler (pure, no Fs, no needs).
+//
+// Pipeline:
+//   source (MF2 or W3C message resource catalogue)
+//     -> parse (lossless CST/AST: declarations, matcher, variants, markup, expressions)
+//     -> validate (MF2 data-model diagnostics)
+//     -> compile -> Plan
+//     -> render / render_diag (writing into std.bytes.Bytes)
+//
+// Public render API:
+//   compile(src) -> Plan
+//   render(plan, args, loc, mut out) -> Option<MsgError>          (hot path)
+//   render_diag(plan, args, loc, mut out, mut errs)               (all diagnostics)
+//   render_source(src, args, loc, mut out) -> Option<MsgError>
+//   render_diag_bidi(plan, args, loc, isolate, mut out, mut errs) (FSI/PDI isolation mode)
+//
+// Build-time catalogue API (pure; used by bsx):
+//   compile_catalogue(src, locale) -> Catalogue
+//     Parses a W3C message resource: optional `---` frontmatter with `locale: <tag>`,
+//     then `key = message` or `.key = message` entries. Multi-line message values are
+//     supported; `#` comment lines are skipped. The passed locale is used when the
+//     frontmatter has no locale.
+//   Catalogue.render(key, args, loc, mut out, mut errs) -> bool
+//     Renders the entry with that key and returns true when it exists.
+//   render_catalogue(cat, key, args, loc, mut out, mut errs) -> bool
+//     Free-function form of the above.
+
+/// One compiled catalogue entry.
+pub struct CatalogueEntry {
+    pub key: str,
+    pub plan: Plan,
+}
+
+/// A compiled message-resource catalogue.
+pub struct Catalogue {
+    pub locale: glotte.locale.Locale,
+    pub locale_tag: str,
+    pub entries: Vec<CatalogueEntry>,
+    pub errors: Vec<MsgError>,
+}
+
+priv fn line_bounds(src: str, start: u64) -> (u64, u64) {
+    let at = start
+    while at < src.len() && src.byte(at) != '\n' {
+        at += 1
+    }
+    let end = at
+    if at < src.len() && src.byte(at) == '\n' {
+        at += 1
+    }
+    (end, at)
+}
+
+priv fn trim_range(src: str, start: u64, end: u64) -> str {
+    let s = src[start..end].trim()
+    s.clone()
+}
+
+priv fn parse_frontmatter(src: str) -> (str, u64) {
+    let (e0, next0) = line_bounds(src, 0)
+    if trim_range(src, 0, e0) != "---" {
+        return ("", 0)
+    }
+    let at = next0
+    let locale_tag = ""
+    while at < src.len() {
+        let (e, next) = line_bounds(src, at)
+        let line = trim_range(src, at, e)
+        if line == "---" {
+            return (locale_tag, next)
+        }
+        if line.starts_with("locale:") {
+            locale_tag = line[7..line.len()].trim().clone()
+        }
+        at = next
+    }
+    (locale_tag, src.len())
+}
+
+priv fn is_key_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+priv fn entry_header(src: str, start: u64, end: u64) -> Option<(str, u64)> {
+    let i = start
+    while i < end && (src.byte(i) == ' ' || src.byte(i) == '\t') {
+        i += 1
+    }
+    if i >= end || src.byte(i) == '#' || src.byte(i) == '/' {
+        return .None
+    }
+    if src.byte(i) == '.' {
+        i += 1
+    }
+    let kstart = i
+    while i < end && is_key_char(src.byte(i)) {
+        i += 1
+    }
+    if i == kstart {
+        return .None
+    }
+    let key = src[kstart..i].clone()
+    while i < end && (src.byte(i) == ' ' || src.byte(i) == '\t') {
+        i += 1
+    }
+    if i >= end || src.byte(i) != '=' {
+        return .None
+    }
+    i += 1
+    while i < end && (src.byte(i) == ' ' || src.byte(i) == '\t') {
+        i += 1
+    }
+    .Some((key, i))
+}
+
+priv fn looks_like_header(src: str, start: u64, end: u64) -> bool {
+    entry_header(src, start, end) is .Some(_)
+}
+
+/// Parse and compile a W3C message resource catalogue into plans.
+pub fn compile_catalogue(src: str, locale: glotte.locale.Locale) -> Catalogue {
+    let (tag, body_start) = parse_frontmatter(src)
+    let loc = locale
+    let tag_out = glotte.locale.to_str(locale)
+    if !tag.is_empty() {
+        tag_out = tag.clone()
+        loc = glotte.locale.parse(tag) ?? locale
+    }
+    let entries: Vec<CatalogueEntry> = []
+    let all_errs: Vec<MsgError> = []
+    let at = body_start
+    while at < src.len() {
+        let (e, next) = line_bounds(src, at)
+        if trim_range(src, at, e).is_empty() {
+            at = next
+            continue
+        }
+        if trim_range(src, at, e).starts_with("#") {
+            at = next
+            continue
+        }
+        if entry_header(src, at, e) is .Some((key, vstart)) {
+            let mend = e
+            let j = next
+            let last_next = next
+            while j < src.len() {
+                let (je, jnext) = line_bounds(src, j)
+                if looks_like_header(src, j, je) {
+                    break
+                }
+                mend = je
+                last_next = jnext
+                j = jnext
+            }
+            let msgsrc = trim_range(src, vstart, mend)
+            let plan = compile(msgsrc)
+            for er in plan.errors {
+                all_errs.push(er)
+            }
+            entries.push(CatalogueEntry { key: key, plan: plan })
+            at = last_next
+        } else {
+            at = next
+        }
+    }
+    Catalogue { locale: loc, locale_tag: tag_out, entries: entries, errors: all_errs }
+}
+
+/// Render a catalogue entry by key; returns false when the key is missing.
+pub fn render_catalogue(cat: Catalogue, key: str, args: [Arg], loc: glotte.locale.Locale, mut out: std.bytes.Bytes, mut errs: Vec<MsgError>) -> bool {
+    for e in cat.entries {
+        if e.key == key {
+            render_diag(e.plan, args, loc, mut out, mut errs)
+            return true
+        }
+    }
+    false
+}
+
+/// Method form of `render_catalogue`.
+pub fn Catalogue.render(cat: Catalogue, key: str, args: [Arg], loc: glotte.locale.Locale, mut out: std.bytes.Bytes, mut errs: Vec<MsgError>) -> bool {
+    render_catalogue(cat, key, args, loc, mut out, mut errs)
+}

@@ -1,0 +1,193 @@
+namespace glotte.msg
+
+fn render_to_string(src: str, args: [Arg], loc: glotte.locale.Locale) -> (str, Vec<MsgError>) {
+    let plan = compile(src)
+    let out = std.bytes.Bytes.with_capacity(64)
+    let errs: Vec<MsgError> = []
+    render_diag(plan, args, loc, mut out, mut errs)
+    (out.to_str() ?? "", errs)
+}
+
+test "parser round trip simple and complex" {
+    let srcs: Vec<str> = [
+        r"hello {world}",
+        r"hello {$place}",
+        r".input {$x :number minimumFractionDigits=2} .match $x 1 {{one}} * {{other}}",
+        r".local $x = {|a\|b|} {{{$x} and {42 :integer}}}",
+        r".local $x = {1 :number} .local $y = {$x :number} .match $x $y 1 1 {{both}} 1 * {{x}} * 1 {{y}} * * {{none}}",
+        r"{#tag foo=|bar| @a @b=13}content{/tag}",
+        r"escape \{ and \} and \\",
+    ]
+    for src in srcs {
+        let (m, e) = parse(src)
+        assert e.is_none()
+        if m is .Some(msg) {
+            let once = serialize_message(msg)
+            let (m2, e2) = parse(once)
+            assert e2.is_none()
+            if m2 is .Some(msg2) {
+                assert serialize_message(msg2) == once
+            }
+        }
+    }
+}
+
+test "syntax error has offset" {
+    let (m, e) = parse("hello {")
+    assert m.is_none()
+    if e is .Some(er) {
+        assert error_name(er.kind) == "syntax-error"
+        assert er.start > 0
+    }
+}
+
+test "render literal escapes and text" {
+    let (s, errs) = render_to_string(r"\\ \{ \} \|", [], glotte.locale.root())
+    assert errs.len() == 0
+    assert s == r"\ { } |"
+}
+
+test "render placeholders and unannotated numbers" {
+    let args: [Arg] = [Arg { name: "one", value: ArgValue.Number("1.3") }]
+    let (s, errs) = render_to_string(r"{$one} and {42}", args, glotte.locale.root())
+    assert errs.len() == 0
+    assert s == "1.3 and 42"
+    let fr = glotte.locale.parse("fr") ?? glotte.locale.root()
+    let (s2, errs2) = render_to_string(r"{$one}", args, fr)
+    assert errs2.len() == 0
+    assert s2 == "1,3"
+}
+
+test "plural category selection via percent" {
+    let src = r".input {$n :percent} .match $n one {{one}} * {{other}}"
+    let a1: [Arg] = [Arg { name: "n", value: ArgValue.Number("0.01") }]
+    let (s1, e1) = render_to_string(src, a1, glotte.locale.root())
+    assert e1.len() == 0
+    assert s1 == "one"
+    let a2: [Arg] = [Arg { name: "n", value: ArgValue.Number("1") }]
+    let (s2, e2) = render_to_string(src, a2, glotte.locale.root())
+    assert e2.len() == 0
+    assert s2 == "other"
+}
+
+test "nested selects with multiple selectors" {
+    let src = r".local $x = {1 :test:select} .local $y = {0 :test:select} .match $x $y 1 1 {{1,1}} 1 * {{1,*}} * 1 {{*,1}} * * {{*,*}}"
+    let (s, errs) = render_to_string(src, [], glotte.locale.root())
+    assert errs.len() == 0
+    assert s == "1,*"
+    let src2 = r".local $x = {0 :test:select} .local $y = {1 :test:select} .match $x $y 1 1 {{1,1}} 1 * {{1,*}} * 1 {{*,1}} * * {{*,*}}"
+    let (s2, errs2) = render_to_string(src2, [], glotte.locale.root())
+    assert errs2.len() == 0
+    assert s2 == "*,1"
+}
+
+test "fallback output and diagnostics" {
+    let (s, errs) = render_to_string(r"hello {foo :number}", [], glotte.locale.root())
+    assert s == r"hello {|foo|}"
+    assert errs.len() == 1
+    assert error_name(errs[0].kind) == "bad-operand"
+
+    let (s2, errs2) = render_to_string(r"{$missing}", [], glotte.locale.root())
+    assert s2 == r"{$missing}"
+    assert errs2.len() == 1
+    assert error_name(errs2[0].kind) == "unresolved-variable"
+
+    let (s3, errs3) = render_to_string(r".local $v = {|x| :test:undefined} {{{$v}}}", [], glotte.locale.root())
+    assert s3 == r"{$v}"
+    assert errs3.len() == 1
+    assert error_name(errs3[0].kind) == "unknown-function"
+}
+
+test "render returns first error" {
+    let plan = compile(r"{$nope}")
+    let out = std.bytes.Bytes.with_capacity(32)
+    let e = render(plan, [], glotte.locale.root(), mut out)
+    if e is .Some(er) {
+        assert error_name(er.kind) == "unresolved-variable"
+    }
+    assert (out.to_str() ?? "") == r"{$nope}"
+}
+
+test "data model validation errors" {
+    let plan = compile(r".input {$x :string} .match $x * {{a}} * {{b}}")
+    assert plan.errors.len() > 0
+    let found = false
+    for er in plan.errors {
+        if error_name(er.kind) == "duplicate-variant" {
+            found = true
+        }
+    }
+    assert found
+    let plan2 = compile(r".input {$x} .match $x one {{a}} * {{b}}")
+    let found2 = false
+    for er in plan2.errors {
+        if error_name(er.kind) == "missing-selector-annotation" {
+            found2 = true
+        }
+    }
+    assert found2
+}
+
+test "compile catalogue and render entries" {
+    let src = "---\nlocale: fr\n---\n# a comment\n.greeting = Hello, {$$name}!\nunread = .input {$$n :number} .match $$n one {{Un}} * {{Many}}\n"
+    let cat = compile_catalogue(src, glotte.locale.root())
+    assert cat.locale_tag == "fr"
+    assert cat.entries.len() == 2
+    assert cat.errors.len() == 0
+    let out = std.bytes.Bytes.with_capacity(64)
+    let errs: Vec<MsgError> = []
+    let args: [Arg] = [Arg { name: "name", value: ArgValue.Str("Ada") }]
+    let ok = cat.render("greeting", args, glotte.locale.root(), mut out, mut errs)
+    assert ok
+    assert errs.len() == 0
+    assert (out.to_str() ?? "") == "Hello, Ada!"
+    let out2 = std.bytes.Bytes.with_capacity(64)
+    let errs2: Vec<MsgError> = []
+    let missing = render_catalogue(cat, "nope", [], glotte.locale.root(), mut out2, mut errs2)
+    assert !missing
+}
+
+test "bidi isolation mode" {
+    let plan = compile(r".local $x = {1} {{ {$x}}}")
+    let out = std.bytes.Bytes.with_capacity(64)
+    let errs: Vec<MsgError> = []
+    render_diag_bidi(plan, [], glotte.locale.root(), true, mut out, mut errs)
+    assert (out.to_str() ?? "") == " \u{2068}1\u{2069}"
+}
+
+@budget(max_heap_allocs: 0)
+fn budget_render_text(plan: Plan, loc: glotte.locale.Locale, mut out: std.bytes.Bytes) -> Option<MsgError> {
+    render(plan, [], loc, mut out)
+}
+
+test "zero allocation on simple render hot path" {
+    let plan = compile("hello world")
+    let out = std.bytes.Bytes.with_capacity(32)
+    let e = budget_render_text(plan, glotte.locale.root(), mut out)
+    assert e.is_none()
+    assert (out.to_str() ?? "") == "hello world"
+}
+
+test "number options map to glotte.num" {
+    let en = glotte.locale.parse("en") ?? glotte.locale.root()
+    let (s, e) = render_to_string(r"{1234.5 :number useGrouping=false}", [], en)
+    assert e.len() == 0
+    assert s == "1234.5"
+    let (s2, e2) = render_to_string(r"{1234.5 :number}", [], en)
+    assert e2.len() == 0
+    assert s2 == "1,234.5"
+    let ar = glotte.locale.parse("ar") ?? glotte.locale.root()
+    let (s3, e3) = render_to_string(r"{1234.5 :number numberingSystem=latn}", [], ar)
+    assert e3.len() == 0
+    assert s3 == "1,234.5"
+    let (s4, e4) = render_to_string(r"{0.5 :percent}", [], en)
+    assert e4.len() == 0
+    assert s4 == "50%"
+    let (s5, e5) = render_to_string(r"{42 :currency currency=EUR}", [], en)
+    assert e5.len() == 0
+    assert s5 == "EUR42.00"
+    let (s6, e6) = render_to_string(r"{42 :number signDisplay=always}", [], en)
+    assert e6.len() == 0
+    assert s6 == "+42"
+}
+

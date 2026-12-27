@@ -1,0 +1,1139 @@
+namespace glotte.msg
+
+/// Maximum number of declarations a plan can evaluate into stack slots.
+pub const MAX_DECLS: u64 = 64
+
+/// A typed runtime argument.
+pub enum ArgValue {
+    Str(str),
+    Number(str),
+    Bool(bool),
+    DateTime(str),
+}
+
+pub struct Arg {
+    pub name: str,
+    pub value: ArgValue,
+}
+
+/// Result of resolving an expression or declaration.
+struct Val {
+    pub kind: u8,
+    pub raw: str,
+    pub out: str,
+    pub sel: str,
+    pub sign: u8,
+    pub percent: bool,
+    pub formatted: bool,
+    pub failed: bool,
+    pub sel_failed: bool,
+    pub no_sel_error: bool,
+    pub unresolved: bool,
+    pub select_only: bool,
+}
+
+priv fn val_unset() -> Val {
+    Val {
+        kind: 0,
+        raw: "",
+        out: "",
+        sel: "",
+        sign: 0,
+        percent: false,
+        formatted: false,
+        failed: false,
+        sel_failed: false,
+        no_sel_error: false,
+        unresolved: false,
+        select_only: false,
+    }
+}
+
+priv fn val_str(s: str) -> Val {
+    Val {
+        kind: 1,
+        raw: s.clone(),
+        out: s.clone(),
+        sel: "",
+        sign: 0,
+        percent: false,
+        formatted: false,
+        failed: false,
+        sel_failed: false,
+        no_sel_error: false,
+        unresolved: false,
+        select_only: false,
+    }
+}
+
+priv fn val_num(raw: str, out: str, sign: u8) -> Val {
+    Val {
+        kind: 2,
+        raw: raw.clone(),
+        out: out.clone(),
+        sel: "",
+        sign: sign,
+        percent: false,
+        formatted: true,
+        failed: false,
+        sel_failed: false,
+        no_sel_error: false,
+        unresolved: false,
+        select_only: false,
+    }
+}
+
+struct Env {
+    names: Vec<str>,
+    vals: Vec<Val>,
+    args: Vec<Arg>,
+    loc: glotte.locale.Locale,
+}
+
+priv fn arg_to_val(a: Arg) -> Val {
+    match a.value {
+        .Str(s) => val_str(s)
+        .Number(n) => Val {
+            kind: 2,
+            raw: n.clone(),
+            out: "",
+            sel: "",
+            sign: 0,
+            percent: false,
+            formatted: false,
+            failed: false,
+            sel_failed: false,
+            no_sel_error: false,
+            unresolved: false,
+            select_only: false,
+        }
+        .Bool(b) => Val {
+            kind: 3,
+            raw: if b { "true" } else { "false" },
+            out: "",
+            sel: "",
+            sign: 0,
+            percent: false,
+            formatted: false,
+            failed: false,
+            sel_failed: false,
+            no_sel_error: false,
+            unresolved: false,
+            select_only: false,
+        }
+        .DateTime(s) => Val {
+            kind: 4,
+            raw: s.clone(),
+            out: s.clone(),
+            sel: "",
+            sign: 0,
+            percent: false,
+            formatted: false,
+            failed: false,
+            sel_failed: false,
+            no_sel_error: false,
+            unresolved: false,
+            select_only: false,
+        }
+    }
+}
+
+priv fn env_find_val(env: Env, name: str) -> Option<Val> {
+    let i: u64 = 0
+    while i < env.names.len() {
+        if env.names[i] == name {
+            return .Some(env.vals[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn env_find_arg(env: Env, name: str) -> Option<Val> {
+    for a in env.args {
+        if nfc(a.name) == name {
+            return .Some(arg_to_val(a))
+        }
+    }
+    .None
+}
+
+priv fn env_lookup(env: Env, name: str) -> Option<Val> {
+    if env_find_val(env, name) is .Some(v) {
+        return .Some(v)
+    }
+    env_find_arg(env, name)
+}
+
+priv fn lit_to_val(l: Lit) -> Val {
+    match l.kind {
+        .Quoted => val_str(l.value),
+        .Number => Val {
+            kind: 2,
+            raw: l.value.clone(),
+            out: l.value.clone(),
+            sel: "",
+            sign: 0,
+            percent: false,
+            formatted: false,
+            failed: false,
+            sel_failed: false,
+            no_sel_error: false,
+            unresolved: false,
+            select_only: false,
+        },
+        .Bare => val_str(l.value),
+    }
+}
+
+priv fn opt_resolve(v: OptValue, env: Env) -> Option<str> {
+    match v {
+        .Literal(l) => .Some(l.value.clone())
+        .Variable(n) => {
+            if env_lookup(env, n) is .Some(val) {
+                if !val.out.is_empty() {
+                    return .Some(val.out)
+                }
+                return .Some(val.raw)
+            }
+            .None
+        }
+    }
+}
+
+priv fn find_option(e: Expr, name: str) -> Option<OptValue> {
+    for o in e.options {
+        if o.name == name {
+            return .Some(o.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn parse_u8_option(s: str) -> Option<u8> {
+    if s.is_empty() || s.len() > 3 {
+        return .None
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        i += 1
+    }
+    let n = std.num.parse_u64(s) catch { _ => return .None }
+    if n > 100 {
+        return .None
+    }
+    .Some(n.to_u8())
+}
+
+@derive(Copy) struct NumOptions {
+    pub min_frac: u8,
+    pub max_frac: u8,
+    pub sign: u8,
+    pub grouping: glotte.num.Grouping,
+    pub numbering: glotte.num.Numbering,
+    pub select_exact: bool,
+    pub bad: bool,
+    pub bad_select: bool,
+}
+
+priv fn parse_num_opts(e: Expr, env: Env) -> NumOptions {
+    let opts = NumOptions { min_frac: 0, max_frac: 3, sign: 0, grouping: .Auto, numbering: .Auto, select_exact: false, bad: false, bad_select: false }
+    for o in e.options {
+        if o.name == "minimumFractionDigits" || o.name == "maximumFractionDigits" || o.name == "minimumSignificantDigits" || o.name == "maximumSignificantDigits" {
+            if opt_resolve(o.value, env) is .Some(s) {
+                if parse_u8_option(s) is .None {
+                    opts.bad = true
+                } else if o.name == "minimumFractionDigits" {
+                    opts.min_frac = parse_u8_option(s) ?? 0
+                } else if o.name == "maximumFractionDigits" {
+                    opts.max_frac = parse_u8_option(s) ?? 3
+                }
+            } else {
+                opts.bad = true
+            }
+        } else if o.name == "signDisplay" {
+            if opt_resolve(o.value, env) is .Some(s) {
+                if s == "always" {
+                    opts.sign = 1
+                } else if s == "exceptZero" {
+                    opts.sign = 2
+                } else if s != "auto" && s != "negative" && s != "never" {
+                    opts.bad = true
+                }
+            } else {
+                opts.bad = true
+            }
+        } else if o.name == "useGrouping" {
+            if opt_resolve(o.value, env) is .Some(s) {
+                if s == "false" {
+                    opts.grouping = .None
+                } else if s == "true" || s == "auto" {
+                    opts.grouping = .Auto
+                } else if s == "always" {
+                    opts.grouping = .Always
+                } else {
+                    opts.bad = true
+                }
+            } else {
+                opts.bad = true
+            }
+        } else if o.name == "numberingSystem" {
+            if opt_resolve(o.value, env) is .Some(s) {
+                if s == "latn" {
+                    opts.numbering = .Latn
+                } else if s == "auto" {
+                    opts.numbering = .Auto
+                } else if s.is_empty() {
+                    opts.bad = true
+                } else {
+                    opts.numbering = .Native
+                }
+            } else {
+                opts.bad = true
+            }
+        } else if o.name == "select" {
+            if o.value is .Literal(l) && l.value == "exact" {
+                opts.select_exact = true
+            } else {
+                opts.bad = true
+                opts.bad_select = true
+            }
+        }
+    }
+    opts
+}
+
+priv fn parse_dec(s: str) -> Option<decimal.Decimal> {
+    if !is_number_token(s) {
+        return .None
+    }
+    let d = decimal.Decimal.parse(s) catch { _ => return .None }
+    .Some(d)
+}
+
+priv fn decimal_plain(d: decimal.Decimal, max_frac: u8) -> str {
+    let n = decimal.Decimal.normalize(d)
+    let natural = decimal.Decimal.scale(n)
+    let ts = if natural > max_frac { max_frac } else { natural }
+    let r = decimal.Decimal.rescale(d, ts, .HalfEven) catch { _ => d }
+    decimal.Decimal.to_str(r)
+}
+
+priv fn format_number(d: decimal.Decimal, loc: glotte.locale.Locale, o: NumOptions, style: glotte.num.Style, currency: str) -> str {
+    let no = glotte.num.NumberOptions {
+        style: style,
+        min_fraction: o.min_frac,
+        max_fraction: o.max_frac,
+        grouping: o.grouping,
+        numbering: o.numbering,
+    }
+    if style == .Currency && !currency.is_empty() {
+        no = glotte.num.with_currency(no, currency)
+    }
+    let s = glotte.num.format_str(d, loc, no)
+    if o.sign == 1 || (o.sign == 2 && !d.is_zero()) {
+        if !d.is_negative() || d.is_zero() {
+            let signed = "+"
+            signed.push(s)
+            return signed
+        }
+    }
+    s
+}
+
+priv fn push_err(mut errs: Vec<MsgError>, kind: ErrorType) {
+    errs.push(MsgError { kind: kind, start: 0, end: 0 })
+}
+
+priv fn format_fallback_into(e: Expr, mut out: std.bytes.Bytes) {
+    if e.operand is .Some(op) {
+        match op {
+            .Literal(l) => {
+                out.push_str("{|")
+                let tmp: str = ""
+                push_quoted_body(mut tmp, l.value)
+                out.push_str(tmp)
+                out.push_str("|}")
+            }
+            .Variable(n) => {
+                out.push_str("{$")
+                out.push_str(n)
+                out.push_str("}")
+            }
+        }
+        return
+    }
+    if e.func is .Some(f) {
+        out.push_str("{:")
+        out.push_str(f)
+        out.push_str("}")
+    }
+}
+
+priv fn is_date_like(s: str) -> bool {
+    if s.len() < 10 {
+        return false
+    }
+    let i: u64 = 0
+    while i < 10 {
+        let b = s.byte(i)
+        if i == 4 || i == 7 {
+            if b != '-' {
+                return false
+            }
+        } else {
+            if b < '0' || b > '9' {
+                return false
+            }
+        }
+        i += 1
+    }
+    if s.len() == 10 {
+        return true
+    }
+    s.byte(10) == 'T'
+}
+
+priv fn plural_category(raw: str, percent: bool, loc: glotte.locale.Locale) -> str {
+    let d = parse_dec(raw) ?? decimal.Decimal.zero()
+    if percent {
+        let hundred = decimal.Decimal.from_i64(100)
+        d = decimal.Decimal.mul_with(d, hundred, .HalfEven) catch { _ => d }
+    }
+    let norm = decimal.Decimal.normalize(d)
+    let tag = glotte.locale.to_str(loc)
+    let floc = loc
+    if tag.is_empty() || tag.starts_with("und") {
+        floc = glotte.locale.parse("en") ?? loc
+    }
+    let c = glotte.plural.category(floc, norm, .Cardinal)
+    glotte.plural.category_name(c)
+}
+
+priv fn known_func(name: str) -> bool {
+    name == "string" || name == "number" || name == "integer" || name == "percent" || name == "offset" || name == "date" || name == "time" || name == "datetime" || name == "currency" || name == "unit" || name == "test:select" || name == "test:format" || name == "test:function"
+}
+
+priv fn apply_func(name: str, e: Expr, operand: Val, has_operand: bool, env: Env, mut errs: Vec<MsgError>) -> Val {
+    if !known_func(name) {
+        push_err(mut errs, .UnknownFunction)
+        let v = val_unset()
+        v.failed = true
+        return v
+    }
+    if name == "string" {
+        if !has_operand {
+            push_err(mut errs, .BadOperand)
+            let v = val_unset()
+            v.failed = true
+            return v
+        }
+        if operand.kind == 0 {
+            let v = val_unset()
+            v.failed = true
+            v.no_sel_error = true
+            return v
+        }
+        let text = if operand.kind == 2 && !operand.out.is_empty() {
+            operand.out.clone()
+        } else {
+            operand.raw.clone()
+        }
+        let v = val_str(nfc(text))
+        v.sel = nfc(operand.raw)
+        if find_option(e, "u:dir") is .Some(ov) {
+            if ov is .Literal(l) {
+                if l.value == "ltr" {
+                    v.sign = 1
+                } else if l.value == "rtl" {
+                    v.sign = 2
+                } else if l.value == "auto" {
+                    v.sign = 3
+                }
+            }
+        }
+        return v
+    }
+    if !has_operand {
+        push_err(mut errs, .BadOperand)
+        let v = val_unset()
+        v.failed = true
+        v.sel_failed = true
+        return v
+    }
+    if operand.kind == 0 || operand.failed {
+        push_err(mut errs, .BadOperand)
+        let v = val_unset()
+        v.failed = true
+        v.sel_failed = true
+        return v
+    }
+    if name == "number" || name == "integer" {
+        let opts = parse_num_opts(e, env)
+        if name == "integer" {
+            opts.max_frac = 0
+            opts.min_frac = 0
+        }
+        if opts.bad {
+            push_err(mut errs, .BadOption)
+        }
+        let raw_in = ""
+        if operand.kind == 2 {
+            raw_in = operand.raw.clone()
+        } else if operand.kind == 1 || operand.kind == 5 {
+            raw_in = if !operand.out.is_empty() { operand.out.clone() } else { operand.raw.clone() }
+        } else {
+            push_err(mut errs, .BadOperand)
+            let v = val_unset()
+            v.failed = true
+            v.sel_failed = true
+            return v
+        }
+        if opts.select_exact && operand.formatted {
+            push_err(mut errs, .BadOption)
+            let v = val_unset()
+            v.failed = true
+            v.sel_failed = true
+            return v
+        }
+        let d = parse_dec(raw_in) ?? {
+            push_err(mut errs, .BadOperand)
+            let v = val_unset()
+            v.failed = true
+            v.sel_failed = true
+            return v
+        }
+        let out = format_number(d, env.loc, opts, .Decimal, "")
+        let raw = decimal_plain(d, opts.max_frac)
+        let v = val_num(raw, out, opts.sign)
+        if opts.bad_select {
+            v.sel_failed = true
+        }
+        if opts.select_exact {
+            v.select_only = true
+        }
+        if operand.select_only {
+            push_err(mut errs, .BadOption)
+            v.sel_failed = true
+        }
+        return v
+    }
+    if name == "percent" {
+        let opts = parse_num_opts(e, env)
+        if opts.bad {
+            push_err(mut errs, .BadOption)
+        }
+        let raw_in = ""
+        if operand.kind == 2 {
+            raw_in = operand.raw.clone()
+        } else if operand.kind == 1 || operand.kind == 5 {
+            raw_in = if !operand.out.is_empty() { operand.out.clone() } else { operand.raw.clone() }
+        } else {
+            push_err(mut errs, .BadOperand)
+            let v = val_unset()
+            v.failed = true
+            v.sel_failed = true
+            return v
+        }
+        let d = parse_dec(raw_in) ?? {
+            push_err(mut errs, .BadOperand)
+            let v = val_unset()
+            v.failed = true
+            v.sel_failed = true
+            return v
+        }
+        let out = format_number(d, env.loc, opts, .Percent, "")
+        let raw = decimal_plain(d, 3)
+        let v = val_num(raw, out, 0)
+        v.percent = true
+        return v
+    }
+    if name == "offset" {
+        let addv = find_option(e, "add")
+        let subv = find_option(e, "subtract")
+        let bad = false
+        let delta = decimal.Decimal.zero()
+        let delta_ok = false
+        if addv is .Some(v) && subv is .Some(_) {
+            bad = true
+        } else if addv is .Some(v) {
+            if v is .Literal(l) {
+                if parse_dec(l.value) is .Some(d) {
+                    delta = d
+                    delta_ok = true
+                } else {
+                    bad = true
+                }
+            } else {
+                bad = true
+            }
+        } else if subv is .Some(v) {
+            if v is .Literal(l) {
+                if parse_dec(l.value) is .Some(d) {
+                    delta = decimal.Decimal.neg(d)
+                    delta_ok = true
+                } else {
+                    bad = true
+                }
+            } else {
+                bad = true
+            }
+        } else {
+            bad = true
+        }
+        if bad || !delta_ok {
+            push_err(mut errs, .BadOption)
+            let v = val_unset()
+            v.failed = true
+            v.sel_failed = true
+            return v
+        }
+        let raw_in = ""
+        if operand.kind == 2 {
+            raw_in = operand.raw.clone()
+        } else if operand.kind == 1 || operand.kind == 5 {
+            raw_in = if !operand.out.is_empty() { operand.out.clone() } else { operand.raw.clone() }
+        } else {
+            push_err(mut errs, .BadOperand)
+            let v = val_unset()
+            v.failed = true
+            v.sel_failed = true
+            return v
+        }
+        let d = parse_dec(raw_in) ?? {
+            push_err(mut errs, .BadOperand)
+            let v = val_unset()
+            v.failed = true
+            v.sel_failed = true
+            return v
+        }
+        let res = decimal.Decimal.checked_add(d, delta) catch { _ => d }
+        let nopts = NumOptions { min_frac: 0, max_frac: 3, sign: operand.sign, grouping: .Auto, numbering: .Auto, select_exact: false, bad: false, bad_select: false }
+        let out = format_number(res, env.loc, nopts, .Decimal, "")
+        let raw = decimal_plain(res, 3)
+        return val_num(raw, out, operand.sign)
+    }
+    if name == "currency" || name == "unit" {
+        if operand.kind == 5 && !operand.out.is_empty() {
+            return operand.clone()
+        }
+        let opt_name = if name == "currency" { "currency" } else { "unit" }
+        let req_ok = false
+        if find_option(e, opt_name) is .Some(v) {
+            if opt_resolve(v, env) is .Some(s) {
+                if name == "unit" {
+                    req_ok = !s.is_empty()
+                } else if s.len() == 3 {
+                    let all_upper = true
+                    let i: u64 = 0
+                    while i < 3 {
+                        let b = s.byte(i)
+                        if b < 'A' || b > 'Z' {
+                            all_upper = false
+                        }
+                        i += 1
+                    }
+                    req_ok = all_upper
+                }
+            }
+        }
+        let raw_in = ""
+        let numeric = false
+        if operand.kind == 2 {
+            raw_in = operand.raw.clone()
+            numeric = true
+        } else if operand.kind == 1 || operand.kind == 5 {
+            raw_in = if !operand.out.is_empty() { operand.out.clone() } else { operand.raw.clone() }
+            numeric = parse_dec(raw_in) is .Some(_)
+        }
+        if !req_ok || !numeric {
+            push_err(mut errs, .BadOperand)
+            let v = val_unset()
+            v.failed = true
+            v.sel_failed = true
+            return v
+        }
+        let d = parse_dec(raw_in) ?? decimal.Decimal.zero()
+        let code = opt_resolve(find_option(e, opt_name) ?? .Literal(Lit { kind: .Bare, value: "" }), env) ?? ""
+        let copts = parse_num_opts(e, env)
+        if name == "currency" {
+            let out = format_number(d, env.loc, copts, .Currency, code)
+            let v = Val { kind: 5, raw: raw_in.clone(), out: out, sel: "", sign: 0, percent: false, formatted: true, failed: false, sel_failed: true, no_sel_error: false, unresolved: false, select_only: false }
+            return v
+        }
+        let out = "${format_number(d, env.loc, copts, .Unit, "")} ${code}"
+        let v = Val { kind: 5, raw: raw_in.clone(), out: out, sel: "", sign: 0, percent: false, formatted: true, failed: false, sel_failed: true, no_sel_error: false, unresolved: false, select_only: false }
+        return v
+    }
+    if name == "date" || name == "time" || name == "datetime" {
+        let ok = false
+        let text = ""
+        if operand.kind == 4 || operand.kind == 5 {
+            ok = true
+            text = if !operand.out.is_empty() { operand.out.clone() } else { operand.raw.clone() }
+        } else if operand.kind == 1 {
+            text = operand.raw.clone()
+            ok = is_date_like(text)
+        }
+        if !ok {
+            push_err(mut errs, .BadOperand)
+            let v = val_unset()
+            v.failed = true
+            v.sel_failed = true
+            return v
+        }
+        return Val { kind: 5, raw: text.clone(), out: text, sel: "", sign: 0, percent: false, formatted: true, failed: false, sel_failed: true, no_sel_error: false, unresolved: false, select_only: false }
+    }
+    if name == "test:select" {
+        let dp: i32 = -1
+        let sel_fail = false
+        let bad = false
+        if find_option(e, "decimalPlaces") is .Some(v) {
+            if v is .Literal(l) {
+                if parse_u8_option(l.value) is .Some(n) && n <= 6 {
+                    dp = n.to_i32()
+                } else {
+                    bad = true
+                }
+            } else {
+                bad = true
+            }
+        }
+        if find_option(e, "fails") is .Some(v) {
+            if v is .Literal(l) {
+                if l.value == "select" {
+                    sel_fail = true
+                }
+            } else {
+                bad = true
+            }
+        }
+        if bad {
+            push_err(mut errs, .BadOption)
+            sel_fail = true
+        }
+        let raw_in = if operand.kind == 2 {
+            if !operand.out.is_empty() { operand.out.clone() } else { operand.raw.clone() }
+        } else if operand.kind == 1 || operand.kind == 5 {
+            if !operand.out.is_empty() { operand.out.clone() } else { operand.raw.clone() }
+        } else {
+            push_err(mut errs, .BadOperand)
+            let v = val_unset()
+            v.failed = true
+            v.sel_failed = true
+            return v
+        }
+        let d = parse_dec(raw_in) ?? {
+            push_err(mut errs, .BadOperand)
+            let v = val_unset()
+            v.failed = true
+            v.sel_failed = true
+            return v
+        }
+        let out = if dp >= 0 {
+            let sopts = NumOptions { min_frac: dp.to_u8(), max_frac: dp.to_u8(), sign: 0, grouping: .Auto, numbering: .Auto, select_exact: false, bad: false, bad_select: false }
+            format_number(d, env.loc, sopts, .Decimal, "")
+        } else {
+            raw_in.clone()
+        }
+        let v = val_num(decimal_plain(d, 3), out, 0)
+        v.sel = out
+        if sel_fail {
+            v.sel_failed = true
+        }
+        if bad {
+            v.failed = true
+        }
+        return v
+    }
+    if name == "test:format" {
+        let text = if operand.kind == 2 && !operand.out.is_empty() { operand.out.clone() } else if operand.kind == 2 { operand.raw.clone() } else { operand.raw.clone() }
+        let v = val_str(text)
+        v.sel_failed = true
+        return v
+    }
+    if name == "test:function" {
+        if find_option(e, "fails") is .Some(_) {
+            if operand.kind == 1 {
+                push_err(mut errs, .BadOperand)
+            } else {
+                push_err(mut errs, .BadOption)
+            }
+            let v = val_unset()
+            v.failed = true
+            v.sel_failed = true
+            return v
+        }
+        let text = if operand.kind == 2 && !operand.out.is_empty() { operand.out.clone() } else { operand.raw.clone() }
+        return val_str(text)
+    }
+    push_err(mut errs, .UnknownFunction)
+    let v = val_unset()
+    v.failed = true
+    v
+}
+
+priv fn operand_val(op: Operand, env: Env, mut errs: Vec<MsgError>) -> Val {
+    match op {
+        .Literal(l) => lit_to_val(l),
+        .Variable(n) => {
+            if env_lookup(env, n) is .Some(v) {
+                return v
+            }
+            push_err(mut errs, .UnresolvedVariable)
+            let v = val_unset()
+            v.failed = true
+            v.raw = n.clone()
+            return v
+        }
+    }
+}
+
+priv fn eval_decl(d: Decl, env: Env, mut errs: Vec<MsgError>) -> Val {
+    if d.kind == .Input {
+        let was_unresolved = !(env_find_arg(env, d.name) is .Some(_))
+        let base = if env_find_arg(env, d.name) is .Some(v) {
+            v
+        } else {
+            let u = val_unset()
+            u.failed = true
+            u.unresolved = true
+            u
+        }
+        if d.expr.func is .Some(f) {
+            let res = apply_func(f, d.expr, base, true, env, mut errs)
+            res.unresolved = was_unresolved
+            return res
+        }
+        return base
+    }
+    let base = val_unset()
+    let has_operand = false
+    if d.expr.operand is .Some(op) {
+        has_operand = true
+        base = operand_val(op, env, mut errs)
+    }
+    if d.expr.func is .Some(f) {
+        return apply_func(f, d.expr, base, has_operand, env, mut errs)
+    }
+    base
+}
+
+priv fn val_display(v: Val, loc: glotte.locale.Locale) -> str {
+    if v.failed {
+        return ""
+    }
+    if v.kind == 2 && v.out.is_empty() {
+        let d = parse_dec(v.raw) ?? return v.raw.clone()
+        let dopts = NumOptions { min_frac: 0, max_frac: 3, sign: v.sign, grouping: .Auto, numbering: .Auto, select_exact: false, bad: false, bad_select: false }
+        return format_number(d, loc, dopts, .Decimal, "")
+    }
+    if v.kind == 3 {
+        return v.raw.clone()
+    }
+    if !v.out.is_empty() {
+        return v.out.clone()
+    }
+    v.raw.clone()
+}
+
+priv fn render_expr(e: Expr, env: Env, isolate: bool, mut out: std.bytes.Bytes, mut errs: Vec<MsgError>) {
+    if e.func is .Some(name) {
+        let operand = val_unset()
+        let has_operand = false
+        if e.operand is .Some(op) {
+            has_operand = true
+            operand = operand_val(op, env, mut errs)
+        }
+        if !known_func(name) {
+            push_err(mut errs, .UnknownFunction)
+            format_fallback_into(e, mut out)
+            return
+        }
+        if !has_operand {
+            push_err(mut errs, .BadOperand)
+            format_fallback_into(e, mut out)
+            return
+        }
+        if operand.kind == 0 || operand.failed {
+            if name != "string" {
+                push_err(mut errs, .BadOperand)
+            }
+            format_fallback_into(e, mut out)
+            return
+        }
+        let v = apply_func(name, e, operand, true, env, mut errs)
+        if v.failed {
+            format_fallback_into(e, mut out)
+            return
+        }
+        let iso: u32 = 0
+        if isolate {
+            if name == "string" {
+                iso = 0x2068
+                if find_option(e, "u:dir") is .Some(ov) {
+                    if ov is .Literal(l) {
+                        if l.value == "ltr" {
+                            iso = 0x2066
+                        } else if l.value == "rtl" {
+                            iso = 0x2067
+                        }
+                    }
+                }
+            } else if name == "test:select" || name == "test:format" || name == "test:function" {
+                iso = 0x2068
+            }
+        }
+        if iso != 0 {
+            push_cp(mut out, iso)
+        }
+        out.push_str(val_display(v, env.loc))
+        if iso != 0 {
+            push_cp(mut out, 0x2069)
+        }
+        return
+    }
+    match e.operand {
+        .Some(.Literal(l)) => {
+            if isolate {
+                push_cp(mut out, 0x2068)
+            }
+            out.push_str(l.value)
+            if isolate {
+                push_cp(mut out, 0x2069)
+            }
+        }
+        .Some(.Variable(n)) => {
+            if env_lookup(env, n) is .Some(v) {
+                if v.unresolved {
+                    push_err(mut errs, .UnresolvedVariable)
+                }
+                if v.failed || v.kind == 0 || v.unresolved {
+                    out.push_str("{$")
+                    out.push_str(n)
+                    out.push_str("}")
+                } else {
+                    if isolate {
+                        if v.sign == 1 {
+                            push_cp(mut out, 0x2066)
+                        } else if v.sign == 2 {
+                            push_cp(mut out, 0x2067)
+                        } else {
+                            push_cp(mut out, 0x2068)
+                        }
+                    }
+                    out.push_str(val_display(v, env.loc))
+                    if isolate {
+                        push_cp(mut out, 0x2069)
+                    }
+                }
+            } else {
+                push_err(mut errs, .UnresolvedVariable)
+                out.push_str("{$")
+                out.push_str(n)
+                out.push_str("}")
+            }
+        }
+        .None => ()
+    }
+}
+
+priv fn render_pattern(items: Vec<Item>, env: Env, isolate: bool, mut out: std.bytes.Bytes, mut errs: Vec<MsgError>) {
+    for it in items {
+        match it {
+            .Text(t) => out.push_str(t)
+            .Expr(e) => render_expr(e, env, isolate, mut out, mut errs)
+            .Markup(m) => {
+                for o in m.options {
+                    if o.name == "u:dir" {
+                        push_err(mut errs, .BadOption)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn select_value(v: Val, loc: glotte.locale.Locale, mut errs: Vec<MsgError>) -> str {
+    if v.kind == 0 {
+        if v.no_sel_error {
+            return ""
+        }
+        push_err(mut errs, .BadSelector)
+        return ""
+    }
+    if v.sel_failed {
+        push_err(mut errs, .BadSelector)
+        return ""
+    }
+    if v.percent {
+        return plural_category(v.raw, true, loc)
+    }
+    if v.kind == 2 {
+        if !v.sel.is_empty() {
+            return v.sel.clone()
+        }
+        let cat = plural_category(v.raw, false, loc)
+        let composite = ""
+        composite.push(v.raw)
+        composite.push("\u{1f}")
+        composite.push(cat)
+        return composite
+    }
+    if v.kind == 5 {
+        push_err(mut errs, .BadSelector)
+        return ""
+    }
+    if v.kind == 1 {
+        if !v.sel.is_empty() {
+            return v.sel.clone()
+        }
+        return nfc(v.raw)
+    }
+    if v.kind == 3 {
+        return v.raw.clone()
+    }
+    push_err(mut errs, .BadSelector)
+    ""
+}
+
+priv fn key_matches(k: Key, s: str) -> bool {
+    match k {
+        .Wildcard => true
+        .Literal(l) => {
+            if l.value == s {
+                return true
+            }
+            let n = l.value.len()
+            if s.len() > n && s.starts_with(l.value) && s.byte(n) == 31 {
+                return true
+            }
+            if s.len() > n && s.ends_with(l.value) && s.byte(s.len() - n - 1) == 31 {
+                return true
+            }
+            false
+        }
+    }
+}
+
+priv fn variant_matches(v: Variant, sels: Vec<str>) -> bool {
+    if v.keys.len() != sels.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < sels.len() {
+        if !key_matches(v.keys[i], sels[i]) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// A compiled message plan: source, parsed model, and validation diagnostics.
+pub struct Plan {
+    pub src: str,
+    pub message: Message,
+    pub errors: Vec<MsgError>,
+}
+
+/// Parse and validate a message into a renderable plan.
+pub fn compile(src: str) -> Plan {
+    let (mo, syn) = parse(src)
+    if syn is .Some(e) {
+        let errs: Vec<MsgError> = [e]
+        let msg = Message { decls: [], body: .Pattern([]) }
+        return Plan { src: src.clone(), message: msg, errors: errs }
+    }
+    let msg = mo ?? Message { decls: [], body: .Pattern([]) }
+    let errs = validate(msg)
+    Plan { src: src.clone(), message: msg, errors: errs }
+}
+
+priv fn render_plan(plan: Plan, args: [Arg], loc: glotte.locale.Locale, isolate: bool, mut out: std.bytes.Bytes, mut errs: Vec<MsgError>) {
+    for e in plan.errors {
+        errs.push(e)
+    }
+    if plan.errors.len() > 0 {
+        return
+    }
+    let env = Env { names: [], vals: [], args: [], loc: loc }
+    for a in args {
+        env.args.push(a.clone())
+    }
+    if plan.message.decls.len() > MAX_DECLS {
+        push_err(mut errs, .BadSelector)
+        return
+    }
+    for d in plan.message.decls {
+        let v = eval_decl(d, env, mut errs)
+        env.names.push(d.name.clone())
+        env.vals.push(v)
+    }
+    match plan.message.body {
+        .Pattern(items) => {
+            render_pattern(items, env, isolate, mut out, mut errs)
+        }
+        .Matcher(mt) => {
+            let sels: Vec<str> = []
+            for s in mt.selectors {
+                if env_lookup(env, s) is .Some(v) {
+                    if v.unresolved {
+                        push_err(mut errs, .UnresolvedVariable)
+                    }
+                    let sv = select_value(v, loc, mut errs)
+                    sels.push(sv)
+                } else {
+                    push_err(mut errs, .UnresolvedVariable)
+                    push_err(mut errs, .BadSelector)
+                    sels.push("")
+                }
+            }
+            let chosen: u64 = mt.variants.len()
+            let i: u64 = 0
+            while i < mt.variants.len() {
+                if variant_matches(mt.variants[i], sels) {
+                    chosen = i
+                    break
+                }
+                i += 1
+            }
+            if chosen >= mt.variants.len() && mt.variants.len() > 0 {
+                chosen = mt.variants.len() - 1
+            }
+            if chosen < mt.variants.len() {
+                render_pattern(mt.variants[chosen].pattern, env, isolate, mut out, mut errs)
+            }
+        }
+    }
+}
+
+/// Render a compiled plan; returns the first diagnostic when any occurred.
+pub fn render(plan: Plan, args: [Arg], loc: glotte.locale.Locale, mut out: std.bytes.Bytes) -> Option<MsgError> {
+    let errs: Vec<MsgError> = []
+    render_plan(plan, args, loc, false, mut out, mut errs)
+    if errs.len() > 0 {
+        return .Some(errs[0])
+    }
+    .None
+}
+
+/// Render a compiled plan, collecting every diagnostic.
+pub fn render_diag(plan: Plan, args: [Arg], loc: glotte.locale.Locale, mut out: std.bytes.Bytes, mut errs: Vec<MsgError>) {
+    render_plan(plan, args, loc, false, mut out, mut errs)
+}
+
+/// Render a plan with explicit bidi isolation (FSI/PDI wrappers) for string values.
+pub fn render_diag_bidi(plan: Plan, args: [Arg], loc: glotte.locale.Locale, isolate: bool, mut out: std.bytes.Bytes, mut errs: Vec<MsgError>) {
+    render_plan(plan, args, loc, isolate, mut out, mut errs)
+}
+
+/// Parse, validate, and render a message source in one step.
+pub fn render_source(src: str, args: [Arg], loc: glotte.locale.Locale, mut out: std.bytes.Bytes) -> Option<MsgError> {
+    let plan = compile(src)
+    render(plan, args, loc, mut out)
+}

@@ -1,7 +1,165 @@
 namespace glotte.cli.pseudo
 
+// Pseudo-localization for QA: accent vowels/consonants, elongate vowels, wrap
+// literal text in markers. Expressions, markup and matcher keys are untouched.
+// Single-character messages and messages with markup are left as-is.
+
+priv fn push_accented(mut out: std.bytes.Bytes, c: u8) {
+    let mapped = false
+    if c == 'a' { out.push_str("àà"); mapped = true }
+    if c == 'e' { out.push_str("éé"); mapped = true }
+    if c == 'i' { out.push_str("îî"); mapped = true }
+    if c == 'o' { out.push_str("öö"); mapped = true }
+    if c == 'u' { out.push_str("üü"); mapped = true }
+    if c == 'A' { out.push_str("ÀÀ"); mapped = true }
+    if c == 'E' { out.push_str("ÉÉ"); mapped = true }
+    if c == 'I' { out.push_str("ÎÎ"); mapped = true }
+    if c == 'O' { out.push_str("ÖÖ"); mapped = true }
+    if c == 'U' { out.push_str("ÜÜ"); mapped = true }
+    if c == 'c' { out.push_str("ç"); mapped = true }
+    if c == 'C' { out.push_str("Ç"); mapped = true }
+    if c == 'n' { out.push_str("ñ"); mapped = true }
+    if c == 'N' { out.push_str("Ñ"); mapped = true }
+    if c == 's' { out.push_str("š"); mapped = true }
+    if c == 'S' { out.push_str("Š"); mapped = true }
+    if c == 'y' { out.push_str("ÿ"); mapped = true }
+    if c == 'Y' { out.push_str("Ÿ"); mapped = true }
+    if c == 'z' { out.push_str("ž"); mapped = true }
+    if c == 'Z' { out.push_str("Ž"); mapped = true }
+    if !mapped { out.push_byte(c) }
+}
+
+priv fn accent_text(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() * 2 + 8)
+    let i: u64 = 0
+    while i < s.len() {
+        push_accented(mut out, s.byte(i))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn text_len(items: [glotte.msg.Item]) -> u64 {
+    let n: u64 = 0
+    for it in items {
+        if it is .Text(t) {
+            n += t.len()
+        }
+    }
+    n
+}
+
+priv fn has_markup(items: [glotte.msg.Item]) -> bool {
+    for it in items {
+        if it is .Markup(_) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pseudo_pattern(items: [glotte.msg.Item]) -> Vec<glotte.msg.Item> {
+    let out: Vec<glotte.msg.Item> = []
+    for it in items {
+        if it is .Text(t) {
+            out.push(.Text(accent_text(t)))
+        } else {
+            out.push(it.clone())
+        }
+    }
+    out
+}
+
+priv fn wrapped(items: [glotte.msg.Item]) -> Vec<glotte.msg.Item> {
+    if text_len(items) < 2 || has_markup(items) {
+        let same: Vec<glotte.msg.Item> = []
+        for it in items {
+            same.push(it.clone())
+        }
+        return same
+    }
+    let out: Vec<glotte.msg.Item> = []
+    out.push(.Text("⟦"))
+    for it in items {
+        if it is .Text(t) {
+            out.push(.Text(accent_text(t)))
+        } else {
+            out.push(it.clone())
+        }
+    }
+    out.push(.Text("⟧"))
+    out
+}
+
+priv fn pseudo_message(m: glotte.msg.Message) -> glotte.msg.Message {
+    let body: glotte.msg.Body = if m.body is .Pattern(items) {
+        .Pattern(wrapped(items))
+    } else if m.body is .Matcher(mt) {
+        let variants: Vec<glotte.msg.Variant> = []
+        for v in mt.variants {
+            variants.push(glotte.msg.Variant { keys: v.keys.clone(), pattern: pseudo_pattern(v.pattern.view_of()) })
+        }
+        .Matcher(glotte.msg.Matcher { selectors: mt.selectors.clone(), variants: variants })
+    } else {
+        m.body.clone()
+    }
+    glotte.msg.Message { decls: m.decls.clone(), body: body }
+}
+
 pub fn run(args: glotte.cli.PseudoArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let _ = args
-    std.sys.Stdio.eprintln("glotte pseudo: not wired yet")
-    1
+    if args.files.len() == 0 {
+        std.sys.Stdio.eprintln("glotte pseudo: no catalogue files given")
+        return 2
+    }
+    let fallback = glotte.locale.parse(args.locale) ?? glotte.locale.root()
+    for file in args.files {
+        let text = std.sys.Fs.read_text(file) catch {
+            _ => {
+                std.sys.Stdio.eprintln("${file}: GLT-0401: cannot read catalogue")
+                return 1
+            }
+        }
+        let cat = glotte.msg.compile_catalogue(text, fallback)
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len() + 64)
+        out.push_str("---\nlocale: ")
+        if cat.locale_tag.is_empty() {
+            out.push_str("en-x-pseudo")
+        } else {
+            out.push_str(cat.locale_tag)
+        }
+        out.push_str("\n---\n")
+        for entry in cat.entries {
+            let pseudo = pseudo_message(entry.plan.message)
+            out.push_str(entry.key)
+            out.push_str(" = ")
+            out.push_str(glotte.msg.serialize_message(pseudo))
+            out.push_str("\n")
+        }
+        std.sys.Stdio.write_out(out.to_str() catch {
+            _ => return 1
+        }) catch {
+            _ => return 1
+        }
+    }
+    0
+}
+
+test "pseudo-localizes text and leaves expressions intact" {
+    provide { std.sys.Stdio.Capture } {
+        provide { std.sys.MemFs } {
+            std.sys.write_text("en.mf2", "---\nlocale: en\n---\ngreet = Hello, {$$name}!\n") catch {
+                _ => ()
+            }
+            let args = glotte.cli.PseudoArgs { locale: "", files: ["en.mf2"] }
+            let code = run(args)
+            assert code == 0
+            let text = std.sys.Stdio.Capture.stdout_text() catch {
+                _ => ""
+            }
+            assert text.contains("⟦")
+            assert text.contains("{$$name}") == true
+            assert text.contains("{$$name}") == true
+            assert text.contains("Héé")
+        }
+    }
 }

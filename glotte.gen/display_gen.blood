@@ -1,0 +1,307 @@
+namespace glotte.gen.display
+
+struct Pair {
+    key: str,
+    val: str,
+}
+
+struct Cur {
+    key: str,
+    name: str,
+    sym: str,
+}
+
+priv fn need(c: std.json.Cursor, key: str) -> std.json.Cursor fails { glotte.gen.Error } {
+    c.field(key) catch {
+        _ => fail .Bad
+    }
+}
+
+priv fn opt_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    c.get_field(key) catch {
+        _ => .None
+    }
+}
+
+priv fn next_field(mut c: std.json.Cursor) -> Option<std.json.Field> fails { glotte.gen.Error } {
+    c.next_field() catch {
+        _ => fail .Bad
+    }
+}
+
+priv fn field_key(f: std.json.Field) -> str fails { glotte.gen.Error } {
+    std.json.key_str(f.key_raw) catch {
+        _ => fail .Bad
+    }
+}
+
+priv fn opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    let o = opt_field(c, key)
+    if o is .Some(v) {
+        let r = v.as_str() catch {
+            _ => return .None
+        }
+        return .Some(r.clone())
+    }
+    .None
+}
+
+priv fn sort_pairs(move pairs: Vec<Pair>) -> Vec<Pair> {
+    pairs.sort_by { a, b => std.text.cmp(a.key, b.key) }
+    pairs
+}
+
+priv fn sort_curs(move pairs: Vec<Cur>) -> Vec<Cur> {
+    pairs.sort_by { a, b => std.text.cmp(a.key, b.key) }
+    pairs
+}
+
+priv fn collect_map(c: std.json.Cursor) -> Vec<Pair> fails { glotte.gen.Error } {
+    let out: Vec<Pair> = []
+    let it = c
+    loop {
+        let nf = next_field(mut it)?
+        let .Some(f) = nf else { break }
+        let key = field_key(f)?
+        let val = f.value.as_str() catch {
+            _ => continue
+        }
+        out.push(Pair { key: key.clone(), val: val.clone() })
+    }
+    out
+}
+
+priv fn collect_currencies(c: std.json.Cursor) -> Vec<Cur> fails { glotte.gen.Error } {
+    let out: Vec<Cur> = []
+    let it = c
+    loop {
+        let nf = next_field(mut it)?
+        let .Some(f) = nf else { break }
+        let key = field_key(f)?
+        let name = opt_str(f.value, "displayName") ?? ""
+        if name.is_empty() {
+            continue
+        }
+        let sym = opt_str(f.value, "symbol") ?? ""
+        out.push(Cur { key: key.clone(), name: name, sym: sym })
+    }
+    out
+}
+
+priv fn quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == '$' {
+            out.push_byte('$')
+            out.push_byte('$')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte('"')
+    out.to_str() ?? "\"\""
+}
+
+priv fn load_locale(ctx: glotte.gen.Context, loc: str, file: str, section: str) -> Vec<Pair> needs { std.sys.Fs } fails { glotte.gen.Error } {
+    let path = "${ctx.cldr_root}/cldr-localenames-full/main/${loc}/${file}"
+    let text = glotte.gen.read_text(path)?
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let mainc = need(root, "main")?
+    let locc = need(mainc, loc)?
+    let ldn = need(locc, "localeDisplayNames")?
+    let sec = need(ldn, section)?
+    sort_pairs(move collect_map(sec)?)
+}
+
+priv fn load_currencies(ctx: glotte.gen.Context, loc: str) -> Vec<Cur> needs { std.sys.Fs } fails { glotte.gen.Error } {
+    let path = "${ctx.cldr_root}/cldr-numbers-full/main/${loc}/currencies.json"
+    let text = glotte.gen.read_text(path)?
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let mainc = need(root, "main")?
+    let locc = need(mainc, loc)?
+    let numbers = need(locc, "numbers")?
+    let cur = need(numbers, "currencies")?
+    sort_curs(move collect_currencies(cur)?)
+}
+
+priv fn push_str_array(mut lines: Vec<str>, name: str, items: Vec<str>) {
+    lines.push("priv const ${name}: [str; ${items.len()}] = [".clone())
+    let i: u64 = 0
+    while i < items.len() {
+        let comma = if i + 1 < items.len() { "," } else { "" }
+        let q = quote(items[i])
+        lines.push("    ${q}${comma}".clone())
+        i += 1
+    }
+    lines.push("]")
+    lines.push("")
+}
+
+priv fn push_u64_array(mut lines: Vec<str>, name: str, items: Vec<u64>) {
+    lines.push("priv const ${name}: [u64; ${items.len()}] = [".clone())
+    let i: u64 = 0
+    while i < items.len() {
+        let comma = if i + 1 < items.len() { "," } else { "" }
+        lines.push("    ${items[i]}${comma}".clone())
+        i += 1
+    }
+    lines.push("]")
+    lines.push("")
+}
+
+priv fn push_lookup(mut lines: Vec<str>, fname: str, codes_name: str, vals_name: str, off_name: str) {
+    lines.push("/// Look up `code` in the baked table for locale index `locale_i`.")
+    lines.push("pub fn ${fname}(locale_i: u64, code: str) -> Option<str> {".clone())
+    lines.push("    let l = if locale_i + 1 < ${off_name}.len() { locale_i } else { 0 }".clone())
+    lines.push("    let lo0 = ${off_name}[l]".clone())
+    lines.push("    let hi0 = ${off_name}[l + 1]".clone())
+    lines.push("    let lo = lo0")
+    lines.push("    let hi = hi0")
+    lines.push("    while lo < hi {")
+    lines.push("        let mid = lo + (hi - lo) / 2")
+    lines.push("        let ord = std.text.cmp(${codes_name}[mid], code)".clone())
+    lines.push("        if ord is .Equal {")
+    lines.push("            let v = ${vals_name}[mid]".clone())
+    lines.push("            if v.len() == 0 {")
+    lines.push("                return .None")
+    lines.push("            }")
+    lines.push("            return .Some(v.clone())")
+    lines.push("        }")
+    lines.push("        if ord is .Less {")
+    lines.push("            lo = mid + 1")
+    lines.push("        } else {")
+    lines.push("            hi = mid")
+    lines.push("        }")
+    lines.push("    }")
+    lines.push("    .None")
+    lines.push("}")
+    lines.push("")
+}
+
+/// Generate the display tables into the data package. Returns a report line.
+pub fn generate(ctx: glotte.gen.Context) -> str needs { std.sys.Fs } fails { glotte.gen.Error } {
+    let locales: Vec<str> = []
+    let lang_codes: Vec<str> = []
+    let lang_names: Vec<str> = []
+    let lang_off: Vec<u64> = [0u64]
+    let region_codes: Vec<str> = []
+    let region_names: Vec<str> = []
+    let region_off: Vec<u64> = [0u64]
+    let script_codes: Vec<str> = []
+    let script_names: Vec<str> = []
+    let script_off: Vec<u64> = [0u64]
+    let cur_codes: Vec<str> = []
+    let cur_names: Vec<str> = []
+    let cur_syms: Vec<str> = []
+    let cur_off: Vec<u64> = [0u64]
+
+    for loc in ctx.locales {
+        let langs = load_locale(ctx, loc, "languages.json", "languages")?
+        for p in langs {
+            lang_codes.push(p.key.clone())
+            lang_names.push(p.val.clone())
+        }
+        lang_off.push(lang_codes.len())
+
+        let regions = load_locale(ctx, loc, "territories.json", "territories")?
+        for p in regions {
+            region_codes.push(p.key.clone())
+            region_names.push(p.val.clone())
+        }
+        region_off.push(region_codes.len())
+
+        let scripts = load_locale(ctx, loc, "scripts.json", "scripts")?
+        for p in scripts {
+            script_codes.push(p.key.clone())
+            script_names.push(p.val.clone())
+        }
+        script_off.push(script_codes.len())
+
+        let currencies = load_currencies(ctx, loc)?
+        for p in currencies {
+            cur_codes.push(p.key.clone())
+            cur_names.push(p.name.clone())
+            cur_syms.push(p.sym.clone())
+        }
+        cur_off.push(cur_codes.len())
+
+        locales.push(loc.clone())
+    }
+
+    let lines: Vec<str> = []
+    lines.push("namespace glotte.data.display")
+    lines.push("")
+    lines.push("// CLDR display names, generated by glotte.gen.display. Do not edit.")
+    lines.push("")
+    push_str_array(mut lines, "LOCALES", locales)
+    push_u64_array(mut lines, "LANG_OFFSETS", lang_off)
+    push_str_array(mut lines, "LANG_CODES", lang_codes)
+    push_str_array(mut lines, "LANG_NAMES", lang_names)
+    push_u64_array(mut lines, "REGION_OFFSETS", region_off)
+    push_str_array(mut lines, "REGION_CODES", region_codes)
+    push_str_array(mut lines, "REGION_NAMES", region_names)
+    push_u64_array(mut lines, "SCRIPT_OFFSETS", script_off)
+    push_str_array(mut lines, "SCRIPT_CODES", script_codes)
+    push_str_array(mut lines, "SCRIPT_NAMES", script_names)
+    push_u64_array(mut lines, "CURRENCY_OFFSETS", cur_off)
+    push_str_array(mut lines, "CURRENCY_CODES", cur_codes)
+    push_str_array(mut lines, "CURRENCY_NAMES", cur_names)
+    push_str_array(mut lines, "CURRENCY_SYMBOLS", cur_syms)
+
+    lines.push("/// Schema version of these tables.")
+    lines.push("pub fn schema_version() -> u64 {")
+    lines.push("    1")
+    lines.push("}")
+    lines.push("")
+    lines.push("/// Number of baked locales.")
+    lines.push("pub fn locale_count() -> u64 {")
+    lines.push("    LOCALES.len()")
+    lines.push("}")
+    lines.push("")
+    lines.push("/// Baked locale tag at index `i` (falls back to the first locale).")
+    lines.push("pub fn locale_tag(i: u64) -> str {")
+    lines.push("    if LOCALES.len() == 0 {")
+    lines.push("        return \"\"")
+    lines.push("    }")
+    lines.push("    if i < LOCALES.len() { LOCALES[i] } else { LOCALES[0] }")
+    lines.push("}")
+    lines.push("")
+    lines.push("/// Index of a baked locale tag, or 999 when absent.")
+    lines.push("pub fn locale_index(tag: str) -> u64 {")
+    lines.push("    let i: u64 = 0")
+    lines.push("    while i < LOCALES.len() {")
+    lines.push("        if LOCALES[i] == tag {")
+    lines.push("            return i")
+    lines.push("        }")
+    lines.push("        i += 1")
+    lines.push("    }")
+    lines.push("    999")
+    lines.push("}")
+    lines.push("")
+
+    push_lookup(mut lines, "language", "LANG_CODES", "LANG_NAMES", "LANG_OFFSETS")
+    push_lookup(mut lines, "region_name", "REGION_CODES", "REGION_NAMES", "REGION_OFFSETS")
+    push_lookup(mut lines, "script", "SCRIPT_CODES", "SCRIPT_NAMES", "SCRIPT_OFFSETS")
+    push_lookup(mut lines, "currency_name", "CURRENCY_CODES", "CURRENCY_NAMES", "CURRENCY_OFFSETS")
+    push_lookup(mut lines, "currency_symbol", "CURRENCY_CODES", "CURRENCY_SYMBOLS", "CURRENCY_OFFSETS")
+
+    let output = std.text.join(lines, "\n")
+    glotte.gen.write_text("${ctx.out_root}/display_data.blood", output)?
+    "display: ${locales.len()} locales, ${lang_codes.len()} languages, ${region_codes.len()} regions, ${script_codes.len()} scripts, ${cur_codes.len()} currencies"
+}

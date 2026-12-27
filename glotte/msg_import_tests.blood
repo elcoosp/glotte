@@ -1,0 +1,70 @@
+namespace glotte.msg
+
+priv fn render_key(cat: Catalogue, key: str, args: [Arg], loc: glotte.locale.Locale) -> (str, Vec<MsgError>) {
+    let out = std.bytes.Bytes.with_capacity(64)
+    let errs: Vec<MsgError> = []
+    let ok = render_catalogue(cat, key, args, loc, mut out, mut errs)
+    if !ok {
+        errs.push(MsgError { kind: .UnresolvedVariable, start: 0, end: 0 })
+    }
+    (out.to_str() ?? "", errs)
+}
+
+test "import mf1 simple args, plural and select" {
+    let src = "greeting = Hello, {who}!\nunread = {count, plural, =0 {No messages} one {# message} other {# messages}}\ngender = {gender, select, male {He replied} female {She replied} other {They replied}}\n"
+    let out = import_mf1(src)
+    let cat = compile_catalogue(out, glotte.locale.root())
+    assert cat.errors.len() == 0
+    assert cat.entries.len() == 3
+    let a: [Arg] = [Arg { name: "who", value: ArgValue.Str("Ada") }]
+    let (g, ge) = render_key(cat, "greeting", a, glotte.locale.parse("en") ?? glotte.locale.root())
+    assert ge.len() == 0
+    assert g == "Hello, Ada!"
+    let a0: [Arg] = [Arg { name: "count", value: ArgValue.Number("0") }]
+    let (s0, e0) = render_key(cat, "unread", a0, glotte.locale.parse("en") ?? glotte.locale.root())
+    assert e0.len() == 0
+    assert s0 == "No messages"
+    let a1: [Arg] = [Arg { name: "count", value: ArgValue.Number("1") }]
+    let (s1, e1) = render_key(cat, "unread", a1, glotte.locale.parse("en") ?? glotte.locale.root())
+    assert e1.len() == 0
+    assert s1 == "1 message"
+    let a5: [Arg] = [Arg { name: "count", value: ArgValue.Number("5") }]
+    let (s5, e5) = render_key(cat, "unread", a5, glotte.locale.parse("en") ?? glotte.locale.root())
+    assert e5.len() == 0
+    assert s5 == "5 messages"
+    let ag: [Arg] = [Arg { name: "gender", value: ArgValue.Str("female") }]
+    let (sg, eg) = render_key(cat, "gender", ag, glotte.locale.parse("en") ?? glotte.locale.root())
+    assert eg.len() == 0
+    assert sg == "She replied"
+}
+
+test "import po entries with context and comments" {
+    let src = "# section header\nmsgctxt \"greeting\"\nmsgid \"Hello, world\"\nmsgstr \"Bonjour, monde\"\n\nmsgid \"farewell\"\nmsgstr \"Goodbye\"\n"
+    let out = import_po(src)
+    assert out.starts_with("# section header")
+    let cat = compile_catalogue(out, glotte.locale.root())
+    assert cat.errors.len() == 0
+    assert cat.entries.len() == 2
+    let (s, errs) = render_key(cat, "greeting", [], glotte.locale.parse("fr") ?? glotte.locale.root())
+    assert errs.len() == 0
+    assert s == "Bonjour, monde"
+    let (s2, errs2) = render_key(cat, "farewell", [], glotte.locale.parse("en") ?? glotte.locale.root())
+    assert errs2.len() == 0
+    assert s2 == "Goodbye"
+}
+
+test "import fluent placeables and comments" {
+    let src = "# salutation\nhello = Hello, { $$name }!\nbye = Goodbye\n"
+    let out = import_fluent(src)
+    assert out.starts_with("# salutation")
+    let cat = compile_catalogue(out, glotte.locale.root())
+    assert cat.errors.len() == 0
+    assert cat.entries.len() == 2
+    let a: [Arg] = [Arg { name: "name", value: ArgValue.Str("Ada") }]
+    let (s, errs) = render_key(cat, "hello", a, glotte.locale.parse("en") ?? glotte.locale.root())
+    assert errs.len() == 0
+    assert s == "Hello, Ada!"
+    let (s2, errs2) = render_key(cat, "bye", [], glotte.locale.parse("en") ?? glotte.locale.root())
+    assert errs2.len() == 0
+    assert s2 == "Goodbye"
+}

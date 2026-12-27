@@ -1,0 +1,269 @@
+namespace glotte.collate
+
+priv fn key_of(c: Collator, s: str) -> std.bytes.Bytes {
+    let key = std.bytes.Bytes.with_capacity(64)
+    sort_key(c, s, mut key)
+    key
+}
+
+priv fn cmp_bytes(a: std.bytes.Bytes, b: std.bytes.Bytes) -> Ordering {
+    let av = a.view_of()
+    let bv = b.view_of()
+    let n = if av.len() < bv.len() { av.len() } else { bv.len() }
+    let i: u64 = 0
+    while i < n {
+        if av[i] < bv[i] {
+            return .Less
+        }
+        if av[i] > bv[i] {
+            return .Greater
+        }
+        i += 1
+    }
+    if av.len() < bv.len() {
+        .Less
+    } else if av.len() > bv.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+test "ascii order" {
+    let c = root()
+    assert compare(c, "a", "b") == .Less
+    assert compare(c, "b", "a") == .Greater
+    assert compare(c, "abc", "abc") == .Equal
+    assert compare(c, "ab", "abc") == .Less
+    assert compare(c, "", "a") == .Less
+}
+
+test "primary ignores case and accents" {
+    let c = root()
+    let o = CollateOptions { strength: .Primary }
+    assert compare_with(c, "a", "A", o) == .Equal
+    assert compare_with(c, "e", "é", o) == .Equal
+    assert compare(c, "a", "A") == .Less
+    assert compare(c, "e", "é") == .Less
+    assert compare(c, "é", "f") == .Less
+}
+
+test "secondary strength ignores case only" {
+    let c = root()
+    let o = CollateOptions { strength: .Secondary }
+    assert compare_with(c, "a", "A", o) == .Equal
+    assert compare_with(c, "e", "é", o) == .Less
+    assert compare(c, "é", "É") == .Less
+}
+
+test "sort key agrees with compare" {
+    let c = root()
+    let xs: Vec<str> = ["banana", "Apple", "apple", "éclair", "eclair", "Éclair", "zebra", "", "a-b", "ab"]
+    for a in xs {
+        for b in xs {
+            let r = compare(c, a, b)
+            let kr = cmp_bytes(key_of(c, a), key_of(c, b))
+            assert (r == .Equal) == (kr == .Equal)
+            if kr == .Less {
+                assert r == .Less
+            }
+            if kr == .Greater {
+                assert r == .Greater
+            }
+        }
+    }
+}
+
+test "transitivity" {
+    let c = root()
+    assert compare(c, "apple", "banana") == .Less
+    assert compare(c, "banana", "cherry") == .Less
+    assert compare(c, "apple", "cherry") == .Less
+    assert compare(c, "a", "aa") == .Less
+    assert compare(c, "aa", "ab") == .Less
+    assert compare(c, "a", "ab") == .Less
+}
+
+test "sort en" {
+    let c = root()
+    let xs: Vec<str> = ["pear", "Apple", "banana", "apple"]
+    sort(c, mut xs)
+    assert xs[0] == "apple"
+    assert xs[1] == "Apple"
+    assert xs[2] == "banana"
+    assert xs[3] == "pear"
+}
+
+test "sort de standard" {
+    let c = root()
+    let xs: Vec<str> = ["Zebra", "Äpfel", "Apfel", "Aal"]
+    sort(c, mut xs)
+    assert xs[0] == "Aal"
+    assert xs[1] == "Apfel"
+    assert xs[2] == "Äpfel"
+    assert xs[3] == "Zebra"
+}
+
+test "sort fr" {
+    let c = root()
+    let xs: Vec<str> = ["école", "élève", "eau", "Élan"]
+    sort(c, mut xs)
+    assert xs[0] == "eau"
+    assert xs[1] == "école"
+    assert xs[2] == "Élan"
+    assert xs[3] == "élève"
+}
+
+test "shifted ignores punctuation until quaternary" {
+    let c = root()
+    let t = CollateOptions { strength: .Tertiary, alternate: .Shifted }
+    let q = CollateOptions { strength: .Quaternary, alternate: .Shifted }
+    assert compare_with(c, "a-b", "ab", t) == .Equal
+    assert compare_with(c, "a-b", "ab", q) == .Less
+    assert compare_with(c, "a b", "ab", t) == .Equal
+    assert compare_with(c, "a b", "ab", q) == .Less
+}
+
+test "case first upper" {
+    let c = root()
+    let o = CollateOptions { strength: .Tertiary, case_first: .Upper }
+    assert compare_with(c, "A", "a", o) == .Less
+    assert compare_with(c, "a", "A", o) == .Greater
+}
+
+test "sort key clears reused buffer" {
+    let c = root()
+    let key = std.bytes.Bytes.with_capacity(32)
+    sort_key(c, "hello", mut key)
+    let l1 = key.len()
+    sort_key(c, "a", mut key)
+    assert key.len() < l1
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_probe(c: Collator, a: str, b: str, mut key: std.bytes.Bytes) -> Ordering {
+    sort_key(c, a, mut key)
+    key.clear()
+    sort_key(c, b, mut key)
+    compare(c, a, b)
+}
+
+test "compare and sort_key allocate nothing" {
+    let c = root()
+    let key = std.bytes.Bytes.with_capacity(64)
+    assert zero_alloc_probe(c, "hello", "world", mut key) == .Less
+    assert zero_alloc_probe(c, "a-b", "ab", mut key) == .Less
+    assert zero_alloc_probe(c, "é", "e", mut key) == .Greater
+}
+
+test "sort sv standard tailoring" {
+    let l = glotte.locale.parse("sv") ?? glotte.locale.root()
+    let c = for_locale(l)
+    let xs: Vec<str> = ["öga", "zebra", "äpple", "åsa", "alpha"]
+    sort(c, mut xs)
+    assert xs[0] == "alpha"
+    assert xs[1] == "zebra"
+    assert xs[2] == "åsa"
+    assert xs[3] == "äpple"
+    assert xs[4] == "öga"
+}
+
+test "sort es standard tailoring" {
+    let l = glotte.locale.parse("es") ?? glotte.locale.root()
+    let c = for_locale(l)
+    let xs: Vec<str> = ["o", "ñ", "n", "nz"]
+    sort(c, mut xs)
+    assert xs[0] == "n"
+    assert xs[1] == "nz"
+    assert xs[2] == "ñ"
+    assert xs[3] == "o"
+}
+
+test "numeric ordering via kn extension" {
+    let kn = for_locale(glotte.locale.parse("en-u-kn") ?? glotte.locale.root())
+    assert kn.numeric
+    assert compare(kn, "a2", "a10") == .Less
+    assert compare(kn, "a10", "a2") == .Greater
+    assert compare(kn, "2", "10") == .Less
+    assert compare(kn, "item 9", "item 10") == .Less
+    assert compare(kn, "a2", "a02") == .Less
+    assert compare(kn, "a2", "a2") == .Equal
+    let off = for_locale(glotte.locale.parse("en-u-kn-false") ?? glotte.locale.root())
+    assert !off.numeric
+    let c = root()
+    assert !c.numeric
+    assert compare(c, "a2", "a10") == .Greater
+    let o = CollateOptions { numeric: true }
+    assert compare_with(c, "a2", "a10", o) == .Less
+    let xs: Vec<str> = ["a10", "a2", "a02", "a1"]
+    sort(kn, mut xs)
+    assert xs[0] == "a1"
+    assert xs[1] == "a2"
+    assert xs[2] == "a02"
+    assert xs[3] == "a10"
+}
+
+test "numeric sort key agrees with compare" {
+    let c = for_locale(glotte.locale.parse("en-u-kn") ?? glotte.locale.root())
+    let xs: Vec<str> = ["a2", "a10", "a02", "2a", "20", "a", "", "a2b", "a10a", "0", "00", "007", "7"]
+    for a in xs {
+        for b in xs {
+            let r = compare(c, a, b)
+            let kr = cmp_bytes(key_of(c, a), key_of(c, b))
+            assert (r == .Equal) == (kr == .Equal)
+            if kr == .Less {
+                assert r == .Less
+            }
+            if kr == .Greater {
+                assert r == .Greater
+            }
+        }
+    }
+    let plain = root()
+    let o = CollateOptions { numeric: true }
+    let key = std.bytes.Bytes.with_capacity(64)
+    for a in xs {
+        for b in xs {
+            let r = compare_with(plain, a, b, o)
+            sort_key_with(plain, a, o, mut key)
+            let ka = key.clone()
+            sort_key_with(plain, b, o, mut key)
+            let kr = cmp_bytes(ka, key)
+            assert (r == .Equal) == (kr == .Equal)
+            if kr == .Less {
+                assert r == .Less
+            }
+            if kr == .Greater {
+                assert r == .Greater
+            }
+        }
+    }
+}
+
+test "co extension falls back to root for unbaked tailorings" {
+    let sv = for_locale(glotte.locale.parse("sv") ?? glotte.locale.root())
+    let sv_std = for_locale(glotte.locale.parse("sv-u-co-standard") ?? glotte.locale.root())
+    assert sv.table != 0
+    assert sv_std.table == sv.table
+    let pb = for_locale(glotte.locale.parse("sv-u-co-phonebook") ?? glotte.locale.root())
+    assert pb.table == 0
+    let tr = for_locale(glotte.locale.parse("es-u-co-traditional") ?? glotte.locale.root())
+    assert tr.table == 0
+    let unknown = for_locale(glotte.locale.parse("sv-u-co-foo") ?? glotte.locale.root())
+    assert unknown.table == 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_numeric_probe(c: Collator, a: str, b: str, mut key: std.bytes.Bytes) -> Ordering {
+    sort_key(c, a, mut key)
+    key.clear()
+    sort_key(c, b, mut key)
+    compare(c, a, b)
+}
+
+test "numeric compare and sort_key allocate nothing" {
+    let c = for_locale(glotte.locale.parse("en-u-kn") ?? glotte.locale.root())
+    let key = std.bytes.Bytes.with_capacity(64)
+    assert zero_alloc_numeric_probe(c, "a2", "a10", mut key) == .Less
+    assert zero_alloc_numeric_probe(c, "a007", "a7", mut key) == .Greater
+}

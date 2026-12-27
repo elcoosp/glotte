@@ -1,7 +1,450 @@
 namespace glotte.gen.num
 
+struct SystemData {
+    decimal: str,
+    group: str,
+    minus: str,
+    plus: str,
+    infinity: str,
+    nan_str: str,
+    percent_prefix: str,
+    percent_suffix: str,
+    digits: u8,
+}
+
+struct MetaData {
+    group_primary: u8,
+    group_secondary: u8,
+    min_grouping_digits: u8,
+    currency_prefix: str,
+    currency_suffix: str,
+    currency_code_before: bool,
+    currency_min_fraction: u8,
+    currency_max_fraction: u8,
+}
+
+struct Row {
+    code: u64,
+    latn: SystemData,
+    native: SystemData,
+    meta: MetaData,
+}
+
+struct PatternInfo {
+    group_primary: u8,
+    group_secondary: u8,
+    min_fraction: u8,
+    max_fraction: u8,
+    prefix: str,
+    suffix: str,
+}
+
+priv fn field(c: std.json.Cursor, key: str) -> std.json.Cursor fails { glotte.gen.Error } {
+    c.field(key) catch {
+        _ => fail .Bad
+    }
+}
+
+priv fn text(c: std.json.Cursor) -> str fails { glotte.gen.Error } {
+    c.as_str() catch {
+        _ => fail .Bad
+    }
+}
+
+priv fn field_str(c: std.json.Cursor, key: str) -> str fails { glotte.gen.Error } {
+    text(field(c, key)?)?
+}
+
+priv fn opt_str(c: std.json.Cursor, key: str) -> Option<str> fails { glotte.gen.Error } {
+    c.opt_str(key) catch {
+        _ => fail .Bad
+    }
+}
+
+priv fn is_placeholder(b: u8) -> bool {
+    b == '#' || b == '0' || (b >= '1' && b <= '9') || b == '@'
+}
+
+priv fn first_placeholder(pat: str) -> u64 {
+    let i: u64 = 0
+    while i < pat.len() {
+        if is_placeholder(pat.byte(i)) {
+            return i
+        }
+        i += 1
+    }
+    pat.len()
+}
+
+priv fn last_placeholder(pat: str) -> u64 {
+    let n = pat.len()
+    let i: u64 = n
+    while i > 0 {
+        if is_placeholder(pat.byte(i - 1)) {
+            return i
+        }
+        i -= 1
+    }
+    0
+}
+
+priv fn positive_subpattern(pat: str) -> str {
+    let i: u64 = 0
+    while i < pat.len() {
+        if pat.byte(i) == ';' {
+            return pat[0..i].clone()
+        }
+        i += 1
+    }
+    pat.clone()
+}
+
+priv fn parse_pattern(raw: str) -> PatternInfo {
+    let pat = positive_subpattern(raw)
+    let start = first_placeholder(pat)
+    let end = last_placeholder(pat)
+    let prefix = pat[0..start].clone()
+    let suffix = pat[end..pat.len()].clone()
+    let body = pat[start..end].clone()
+    let dot = if body.contains(".") {
+        body.find(".") catch {
+            _ => body.len()
+        }
+    } else {
+        body.len()
+    }
+    let int_part = body[0..dot].clone()
+    let frac_part = if dot < body.len() { body[dot + 1..body.len()].clone() } else { "" }
+    let commas: u64 = 0
+    let last_comma: u64 = 0
+    let prev_comma: u64 = 0
+    let i: u64 = 0
+    while i < int_part.len() {
+        if int_part.byte(i) == ',' {
+            if commas == 0 {
+                last_comma = i
+            } else {
+                prev_comma = last_comma
+                last_comma = i
+            }
+            commas += 1
+        }
+        i += 1
+    }
+    let full_int: u64 = if int_part.is_empty() { 1 } else { int_part.len() }
+    let primary_u: u64 = if commas == 0 { full_int } else { int_part.len() - last_comma - 1 }
+    let secondary_u: u64 = if commas >= 2 {
+        last_comma - prev_comma - 1
+    } else if commas == 1 {
+        primary_u
+    } else {
+        primary_u
+    }
+    let min_f: u64 = 0
+    let max_f: u64 = 0
+    let j: u64 = 0
+    while j < frac_part.len() {
+        let b = frac_part.byte(j)
+        if b == '0' {
+            min_f += 1
+            max_f += 1
+        } else if is_placeholder(b) {
+            max_f += 1
+        }
+        j += 1
+    }
+    PatternInfo {
+        group_primary: primary_u.to_u8(),
+        group_secondary: secondary_u.to_u8(),
+        min_fraction: min_f.to_u8(),
+        max_fraction: max_f.to_u8(),
+        prefix: prefix,
+        suffix: suffix,
+    }
+}
+
+priv fn fill_default(v: Option<str>, fallback: str) -> str {
+    if v is .Some(s) {
+        s.clone()
+    } else {
+        fallback.clone()
+    }
+}
+
+priv fn system_data(
+    nums: std.json.Cursor,
+    ns: str,
+    digits_idx: u8,
+) -> SystemData fails { glotte.gen.Error } {
+    let sym = field(nums, "symbols-numberSystem-${ns}")?
+    let percent = field(nums, "percentFormats-numberSystem-${ns}")?
+    let percent_std = field_str(percent, "standard")?
+    let pinfo = parse_pattern(percent_std)
+    let percent_sign = field_str(sym, "percentSign")?
+    let decimal = field_str(sym, "decimal")?
+    let group = field_str(sym, "group")?
+    let minus = field_str(sym, "minusSign")?
+    let plus = field_str(sym, "plusSign")?
+    let inf = fill_default(opt_str(sym, "infinity")?, "∞")
+    let nan_s = fill_default(opt_str(sym, "NaN")?, "NaN")
+    SystemData {
+        decimal: decimal,
+        group: group,
+        minus: minus,
+        plus: plus,
+        infinity: inf,
+        nan_str: nan_s,
+        percent_prefix: pinfo.prefix.replace("%", percent_sign),
+        percent_suffix: pinfo.suffix.replace("%", percent_sign),
+        digits: digits_idx,
+    }
+}
+
+priv fn read_digit_strings(ctx: glotte.gen.Context) -> Vec<str> needs { std.sys.Fs } fails { glotte.gen.Error } {
+    let path = "${ctx.cldr_root}/cldr-core/supplemental/numberingSystems.json"
+    let raw = glotte.gen.read_text(path)?
+    let bytes = std.bytes.of_str(raw)
+    let view = bytes.view_of()
+    let root = std.json.Cursor.new(view)
+    let sup = field(root, "supplemental")?
+    let systems = field(sup, "numberingSystems")?
+    let out: Vec<str> = []
+    for name in ["latn", "arab"] {
+        let entry = field(systems, name)?
+        let digits = field_str(entry, "_digits")?
+        let width = digits.len() / 10
+        let d: u64 = 0
+        while d < 10 {
+            let s = d * width
+            out.push(digits[s..s + width].clone())
+            d += 1
+        }
+    }
+    out
+}
+
+priv fn read_locale(ctx: glotte.gen.Context, loc: str) -> Row needs { std.sys.Fs } fails { glotte.gen.Error } {
+    let path = "${ctx.cldr_root}/cldr-numbers-full/main/${loc}/numbers.json"
+    let raw = glotte.gen.read_text(path)?
+    let bytes = std.bytes.of_str(raw)
+    let view = bytes.view_of()
+    let root = std.json.Cursor.new(view)
+    let main_c = field(root, "main")?
+    let loc_c = field(main_c, loc)?
+    let nums = field(loc_c, "numbers")?
+    let other = field(nums, "otherNumberingSystems")?
+    let native_ns = fill_default(opt_str(other, "native")?, "latn")
+    let native_idx: u8 = if native_ns == "arab" { 1 } else { 0 }
+    let latn = system_data(nums, "latn", 0)?
+    let native = if native_idx == 0 {
+        latn
+    } else {
+        system_data(nums, native_ns, native_idx)?
+    }
+    let mgd_raw = opt_str(nums, "minimumGroupingDigits")?
+    let mgd = if mgd_raw is .Some(v) {
+        std.num.parse_u64(v) catch {
+            _ => 1
+        }
+    } else {
+        1
+    }
+    let dec_pat = parse_pattern(field_str(field(nums, "decimalFormats-numberSystem-latn")?, "standard")?)
+    let cur_pat_str = field_str(field(nums, "currencyFormats-numberSystem-latn")?, "standard")?
+    let cur_pat = parse_pattern(cur_pat_str)
+    let cur_pos = if cur_pat_str.contains("¤") {
+        cur_pat_str.find("¤") catch {
+            _ => cur_pat_str.len()
+        }
+    } else {
+        cur_pat_str.len()
+    }
+    let code_before = cur_pos < first_placeholder(positive_subpattern(cur_pat_str))
+    let cur_prefix = cur_pat.prefix.replace("¤", "")
+    let cur_suffix = cur_pat.suffix.replace("¤", "")
+    let meta = MetaData {
+        group_primary: dec_pat.group_primary,
+        group_secondary: dec_pat.group_secondary,
+        min_grouping_digits: mgd.to_u8(),
+        currency_prefix: cur_prefix,
+        currency_suffix: cur_suffix,
+        currency_code_before: code_before,
+        currency_min_fraction: cur_pat.min_fraction,
+        currency_max_fraction: cur_pat.max_fraction,
+    }
+    let code = loc.byte(0).to_u64() * 256 + loc.byte(1).to_u64()
+    Row { code: code, latn: latn, native: native, meta: meta }
+}
+
+priv fn emit_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == '\\' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.push_byte('"')
+}
+
+priv fn emit_str_fn(mut out: std.bytes.Bytes, name: str, values: Vec<str>, fallback: str) {
+    out.push_str("pub fn ")
+    out.push_str(name)
+    out.push_str("(i: u64) -> str {\n    ")
+    let n: u64 = 0
+    while n < values.len() {
+        out.push_str("if i == ${n} { ")
+        emit_str(mut out, values[n])
+        out.push_str(" } else ")
+        n += 1
+    }
+    out.push_str("{\n        ")
+    emit_str(mut out, fallback)
+    out.push_str("\n    }\n}\n\n")
+}
+
+priv fn emit_u64_fn(mut out: std.bytes.Bytes, name: str, values: Vec<u64>, fallback: u64) {
+    out.push_str("pub fn ")
+    out.push_str(name)
+    out.push_str("(i: u64) -> u64 {\n    ")
+    let n: u64 = 0
+    while n < values.len() {
+        out.push_str("if i == ${n} { ${values[n]} } else ")
+        n += 1
+    }
+    out.push_str("{\n        ${fallback}\n    }\n}\n\n")
+}
+
+priv fn emit_bool_fn(mut out: std.bytes.Bytes, name: str, values: Vec<bool>, fallback: bool) {
+    out.push_str("pub fn ")
+    out.push_str(name)
+    out.push_str("(i: u64) -> bool {\n    ")
+    let n: u64 = 0
+    while n < values.len() {
+        out.push_str("if i == ${n} { ${values[n]} } else ")
+        n += 1
+    }
+    out.push_str("{\n        ${fallback}\n    }\n}\n\n")
+}
+
+priv fn emit_digit_fn(mut out: std.bytes.Bytes, name: str, digits: Vec<str>, offset: u64) {
+    out.push_str("priv fn ")
+    out.push_str(name)
+    out.push_str("(d: u8) -> str {\n    ")
+    let n: u64 = 0
+    while n < 10 {
+        out.push_str("if d == ${n} { ")
+        emit_str(mut out, digits[offset + n])
+        out.push_str(" } else ")
+        n += 1
+    }
+    out.push_str("{\n        ")
+    emit_str(mut out, digits[offset])
+    out.push_str("\n    }\n}\n\n")
+}
+
+priv fn emit_lang_fn(mut out: std.bytes.Bytes, rows: Vec<Row>) {
+    out.push_str("pub fn locale_index(b0: u8, b1: u8) -> u64 {\n")
+    out.push_str("    let code = b0.to_u64() * 256 + b1.to_u64()\n    ")
+    let i: u64 = 0
+    while i < rows.len() {
+        out.push_str("if code == ${rows[i].code} { return ${i} } else ")
+        i += 1
+    }
+    out.push_str("{\n        0\n    }\n}\n\n")
+}
+
+priv fn emit_footer(
+    mut out: std.bytes.Bytes,
+    rows: Vec<Row>,
+    digits: Vec<str>,
+) {
+    emit_lang_fn(mut out, rows)
+    let dec: Vec<str> = []
+    let grp: Vec<str> = []
+    let minus: Vec<str> = []
+    let plus: Vec<str> = []
+    let inf: Vec<str> = []
+    let nan_s: Vec<str> = []
+    let pp: Vec<str> = []
+    let ps: Vec<str> = []
+    let didx: Vec<u64> = []
+    let gp: Vec<u64> = []
+    let gs: Vec<u64> = []
+    let mgd: Vec<u64> = []
+    let cp: Vec<str> = []
+    let cs: Vec<str> = []
+    let cb: Vec<bool> = []
+    let cmn: Vec<u64> = []
+    let cmx: Vec<u64> = []
+    for r in rows {
+        dec.push(r.latn.decimal.clone())
+        grp.push(r.latn.group.clone())
+        minus.push(r.latn.minus.clone())
+        plus.push(r.latn.plus.clone())
+        inf.push(r.latn.infinity.clone())
+        nan_s.push(r.latn.nan_str.clone())
+        pp.push(r.latn.percent_prefix.clone())
+        ps.push(r.latn.percent_suffix.clone())
+        didx.push(r.latn.digits.to_u64())
+        dec.push(r.native.decimal.clone())
+        grp.push(r.native.group.clone())
+        minus.push(r.native.minus.clone())
+        plus.push(r.native.plus.clone())
+        inf.push(r.native.infinity.clone())
+        nan_s.push(r.native.nan_str.clone())
+        pp.push(r.native.percent_prefix.clone())
+        ps.push(r.native.percent_suffix.clone())
+        didx.push(r.native.digits.to_u64())
+        gp.push(r.meta.group_primary.to_u64())
+        gs.push(r.meta.group_secondary.to_u64())
+        mgd.push(r.meta.min_grouping_digits.to_u64())
+        cp.push(r.meta.currency_prefix.clone())
+        cs.push(r.meta.currency_suffix.clone())
+        cb.push(r.meta.currency_code_before)
+        cmn.push(r.meta.currency_min_fraction.to_u64())
+        cmx.push(r.meta.currency_max_fraction.to_u64())
+    }
+    out.push_str("pub fn system_row(locale: u64, native: bool) -> u64 {\n    if native { locale * 2 + 1 } else { locale * 2 }\n}\n\n")
+    emit_str_fn(mut out, "decimal_sep", dec, ".")
+    emit_str_fn(mut out, "group_sep", grp, ",")
+    emit_str_fn(mut out, "minus_sign", minus, "-")
+    emit_str_fn(mut out, "plus_sign", plus, "+")
+    emit_str_fn(mut out, "infinity", inf, "∞")
+    emit_str_fn(mut out, "nan_str", nan_s, "NaN")
+    emit_str_fn(mut out, "percent_prefix", pp, "")
+    emit_str_fn(mut out, "percent_suffix", ps, "%")
+    emit_u64_fn(mut out, "digits_index", didx, 0)
+    emit_u64_fn(mut out, "group_primary", gp, 3)
+    emit_u64_fn(mut out, "group_secondary", gs, 3)
+    emit_u64_fn(mut out, "min_grouping_digits", mgd, 1)
+    emit_str_fn(mut out, "currency_prefix", cp, "")
+    emit_str_fn(mut out, "currency_suffix", cs, "")
+    emit_bool_fn(mut out, "currency_code_before", cb, true)
+    emit_u64_fn(mut out, "currency_min_fraction", cmn, 2)
+    emit_u64_fn(mut out, "currency_max_fraction", cmx, 2)
+    emit_digit_fn(mut out, "latn_digit", digits, 0)
+    emit_digit_fn(mut out, "arab_digit", digits, 10)
+    out.push_str("pub fn digit(row: u64, d: u8) -> str {\n")
+    out.push_str("    if digits_index(row) == 1 { arab_digit(d) } else { latn_digit(d) }\n}\n\n")
+    out.push_str("pub fn schema_version() -> u64 {\n    2\n}\n")
+}
+
 /// Generate the num tables into the data package. Returns a report line.
-pub fn generate(ctx: glotte.gen.Context) -> str fails { glotte.gen.Error } {
-    let _ = ctx
-    "num: stub"
+pub fn generate(ctx: glotte.gen.Context) -> str needs { std.sys.Fs } fails { glotte.gen.Error } {
+    let digit_strings = read_digit_strings(ctx)?
+    let rows: Vec<Row> = []
+    for loc in ctx.locales {
+        rows.push(read_locale(ctx, loc)?)
+    }
+    let out = std.bytes.Bytes.with_capacity(8192)
+    out.push_str("// Generated by glotte.gen.num from vendored CLDR data. Do not edit.\n")
+    out.push_str("namespace glotte.data.num\n\n")
+    emit_footer(mut out, rows, digit_strings)
+    let path = "${ctx.out_root}/num_data.blood"
+    glotte.gen.write_text(path, out.to_str() ?? "")?
+    "num: generated ${ctx.locales.len()} locales"
 }

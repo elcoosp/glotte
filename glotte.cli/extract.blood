@@ -1,7 +1,153 @@
 namespace glotte.cli.extract
 
+// Extract `t("key")` message keys from .blood / .bsx sources using the shared
+// Blood tokenizer (`pkg/syntax`), never regex. Keys are written as a W3C
+// message-resource catalogue (frontmatter locale, one entry per key).
+
+priv fn is_ident(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn lang_for(path: str) -> str {
+    if path.ends_with(".bsx") {
+        return "typescript"
+    }
+    "blood"
+}
+
+priv fn unquote(raw: str) -> str {
+    if raw.len() < 2 {
+        return raw.clone()
+    }
+    let inner = raw[1..raw.len() - 1]
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(inner.len())
+    let i: u64 = 0
+    while i < inner.len() {
+        let c = inner.byte(i)
+        if c == '\\' && i + 1 < inner.len() {
+            let n = inner.byte(i + 1)
+            if n == 'n' {
+                out.push_byte(10)
+            } else if n == 't' {
+                out.push_byte(9)
+            } else {
+                out.push_byte(n)
+            }
+            i += 2
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn scan_line(line: str, spans: [syntax.Span], mut keys: Vec<str>) {
+    for sp in spans {
+        if sp.tone == .StringLit {
+            let i = sp.start
+            while i > 0 && (line.byte(i - 1) == ' ' || line.byte(i - 1) == '\t') {
+                i -= 1
+            }
+            if i == 0 || line.byte(i - 1) != '(' {
+                continue
+            }
+            i -= 1
+            while i > 0 && (line.byte(i - 1) == ' ' || line.byte(i - 1) == '\t') {
+                i -= 1
+            }
+            let end = i
+            while i > 0 && is_ident(line.byte(i - 1)) {
+                i -= 1
+            }
+            let callee = line[i..end]
+            if callee == "t" || callee == "tn" || callee == "msg" {
+                let raw = line[sp.start..sp.end].clone()
+                let key = unquote(raw)
+                if !key.is_empty() {
+                    keys.push(key)
+                }
+            }
+        }
+    }
+}
+
+priv fn contains(xs: [str], want: str) -> bool {
+    for x in xs {
+        if x == want {
+            return true
+        }
+    }
+    false
+}
+
 pub fn run(args: glotte.cli.ExtractArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let _ = args
-    std.sys.Stdio.eprintln("glotte extract: not wired yet")
-    1
+    if args.files.len() == 0 {
+        std.sys.Stdio.eprintln("glotte extract: no source files given")
+        return 2
+    }
+    let keys: Vec<str> = []
+    for file in args.files {
+        let text = std.sys.Fs.read_text(file) catch {
+            _ => {
+                std.sys.Stdio.eprintln("${file}: GLT-0201: cannot read source file")
+                return 1
+            }
+        }
+        let lexer = syntax.start(lang_for(file))
+        let spans: Vec<syntax.Span> = Vec.with_capacity(64)
+        for line in text.lines() {
+            syntax.lex_line(mut lexer, line, mut spans)
+            scan_line(line, spans.view_of(), mut keys)
+        }
+    }
+    let unique: Vec<str> = []
+    for k in keys {
+        if !contains(unique.view_of(), k) {
+            unique.push(k.clone())
+        }
+    }
+    unique.sort()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    out.push_str("---\nlocale: ")
+    out.push_str(args.locale)
+    out.push_str("\n---\n")
+    for k in unique {
+        out.push_str(k)
+        out.push_str(" = ")
+        out.push_str(k)
+        out.push_str("\n")
+    }
+    let rendered = out.to_str() catch {
+        _ => return 1
+    }
+    if args.out.is_empty() {
+        std.sys.Stdio.write_out(rendered) catch {
+            _ => return 1
+        }
+    } else {
+        std.sys.write_text(args.out, rendered) catch {
+            _ => return 1
+        }
+    }
+    0
+}
+
+test "extracts t() keys through the shared lexer" {
+    provide { std.sys.Stdio.Capture } {
+        provide { std.sys.MemFs } {
+            std.sys.write_text("src.blood", "let a = t(\"greet\")\nlet b = other(\"ignored\")\nlet c = t(\"bye\")\n") catch {
+                _ => ()
+            }
+            let args = glotte.cli.ExtractArgs { locale: "en", out: "out.mf2", files: ["src.blood"] }
+            let code = run(args)
+            assert code == 0
+            let text = std.sys.Fs.read_text("out.mf2") catch {
+                _ => ""
+            }
+            assert text.contains("greet = greet")
+            assert text.contains("bye = bye")
+            assert !text.contains("ignored")
+        }
+    }
 }

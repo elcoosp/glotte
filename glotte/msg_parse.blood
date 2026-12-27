@@ -1,0 +1,665 @@
+namespace glotte.msg
+
+/// Failure raised by the recursive-descent parser with its byte offset.
+@derive(Copy) struct SyntaxFail {
+    at: u64,
+}
+
+struct P {
+    src: str,
+    pos: u64,
+}
+
+priv fn is_space(cp: u32) -> bool {
+    cp == 32 || cp == 9 || cp == 10 || cp == 13 || cp == 0x3000
+}
+
+priv fn is_bidi(cp: u32) -> bool {
+    cp == 0x061C || cp == 0x200E || cp == 0x200F || (cp >= 0x2066 && cp <= 0x2069)
+}
+
+priv fn is_nonchar(cp: u32) -> bool {
+    (cp >= 0xFDD0 && cp <= 0xFDEF) || (cp & 0xFFFF) == 0xFFFE || (cp & 0xFFFF) == 0xFFFF
+}
+
+priv fn cp_of(p: P) -> (u32, u64) {
+    if p.pos >= p.src.len() {
+        return (0, 0)
+    }
+    utf8_at(p.src, p.pos)
+}
+
+priv fn peek_byte(p: P) -> u8 {
+    if p.pos < p.src.len() { p.src.byte(p.pos) } else { 0 }
+}
+
+priv fn skip_bidi(mut p: P) {
+    while p.pos < p.src.len() {
+        let (cp, n) = cp_of(p)
+        if is_bidi(cp) {
+            p.pos += n
+        } else {
+            break
+        }
+    }
+}
+
+priv fn skip_o(mut p: P) {
+    while p.pos < p.src.len() {
+        let (cp, n) = cp_of(p)
+        if is_space(cp) || is_bidi(cp) {
+            p.pos += n
+        } else {
+            break
+        }
+    }
+}
+
+priv fn skip_s(mut p: P) -> bool {
+    let got = false
+    while p.pos < p.src.len() {
+        let (cp, n) = cp_of(p)
+        if is_space(cp) {
+            got = true
+            p.pos += n
+        } else if is_bidi(cp) {
+            p.pos += n
+        } else {
+            break
+        }
+    }
+    got
+}
+
+priv fn is_name_start_cp(cp: u32) -> bool {
+    if cp < 0x80 {
+        return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') || cp == '_'
+    }
+    !is_space(cp) && !is_bidi(cp) && !is_nonchar(cp)
+}
+
+priv fn is_name_char_cp(cp: u32) -> bool {
+    if cp < 0x80 {
+        return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') || (cp >= '0' && cp <= '9') || cp == '_' || cp == '-' || cp == '.'
+    }
+    !is_space(cp) && !is_bidi(cp) && !is_nonchar(cp)
+}
+
+priv fn parse_name_raw(mut p: P) -> str fails { SyntaxFail } {
+    skip_bidi(mut p)
+    let start = p.pos
+    let (cp0, n0) = cp_of(p)
+    if n0 == 0 || !is_name_start_cp(cp0) {
+        fail SyntaxFail { at: p.pos }
+    }
+    p.pos += n0
+    while p.pos < p.src.len() {
+        let (cp, n) = cp_of(p)
+        if is_name_char_cp(cp) {
+            p.pos += n
+        } else {
+            break
+        }
+    }
+    let raw = p.src[start..p.pos].clone()
+    skip_bidi(mut p)
+    nfc(raw)
+}
+
+priv fn parse_identifier(mut p: P) -> str fails { SyntaxFail } {
+    let first = parse_name_raw(mut p)?
+    if peek_byte(p) == ':' {
+        p.pos += 1
+        let second = parse_name_raw(mut p)?
+        return "${first}:${second}"
+    }
+    first
+}
+
+priv fn is_number_token(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    let i: u64 = 0
+    if s.byte(i) == '-' {
+        i += 1
+        if i >= s.len() {
+            return false
+        }
+    }
+    let dstart = i
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+        i += 1
+    }
+    let dlen = i - dstart
+    if dlen == 0 {
+        return false
+    }
+    if dlen > 1 && s.byte(dstart) == '0' {
+        return false
+    }
+    if i < s.len() && s.byte(i) == '.' {
+        i += 1
+        let fstart = i
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+            i += 1
+        }
+        if i == fstart {
+            return false
+        }
+    }
+    if i < s.len() && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i += 1
+        if i < s.len() && (s.byte(i) == '+' || s.byte(i) == '-') {
+            i += 1
+        }
+        let estart = i
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+            i += 1
+        }
+        if i == estart {
+            return false
+        }
+    }
+    i == s.len()
+}
+
+priv fn is_lit_stop_byte(b: u8) -> bool {
+    b == '{' || b == '}' || b == '|' || b == '\\' || b == '@' || b == ':' || b == '=' || b == '$' || b == '#' || b == '/'
+}
+
+priv fn is_reserved_start(b: u8) -> bool {
+    b == '!' || b == '%' || b == '*' || b == '<' || b == '>' || b == '?' || b == '^' || b == '~' || b == '&' || b == '(' || b == ')' || b == '[' || b == ']' || b == ',' || b == ';'
+}
+
+priv fn normalize_lit(l: Lit) -> Lit {
+    Lit { kind: l.kind, value: nfc(l.value) }
+}
+
+priv fn parse_quoted_literal(mut p: P) -> Lit fails { SyntaxFail } {
+    p.pos += 1
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+    while p.pos < p.src.len() {
+        let b = p.src.byte(p.pos)
+        if b == '|' {
+            p.pos += 1
+            return Lit { kind: .Quoted, value: out.to_str() ?? "" }
+        }
+        if b == '\\' {
+            p.pos += 1
+            if p.pos >= p.src.len() {
+                fail SyntaxFail { at: p.pos }
+            }
+            let e = p.src.byte(p.pos)
+            if e != '\\' && e != '{' && e != '|' && e != '}' {
+                fail SyntaxFail { at: p.pos }
+            }
+            out.push_byte(e)
+            p.pos += 1
+        } else {
+            out.push_byte(b)
+            p.pos += 1
+        }
+    }
+    fail SyntaxFail { at: p.pos }
+}
+
+priv fn parse_unquoted_literal(mut p: P) -> Lit fails { SyntaxFail } {
+    let start = p.pos
+    let (cp0, n0) = cp_of(p)
+    if n0 == 0 {
+        fail SyntaxFail { at: p.pos }
+    }
+    let ok_start = if cp0 < 0x80 {
+        !is_reserved_start(cp0.to_u8()) && cp0 != '.' && (is_name_start_cp(cp0) || (cp0 >= '0' && cp0 <= '9') || cp0 == '+' || cp0 == '-')
+    } else {
+        is_name_start_cp(cp0)
+    }
+    if !ok_start {
+        fail SyntaxFail { at: p.pos }
+    }
+    p.pos += n0
+    while p.pos < p.src.len() {
+        let (cp, n) = cp_of(p)
+        if cp < 0x80 {
+            let b = cp.to_u8()
+            if is_space(cp) || is_bidi(cp) || is_lit_stop_byte(b) {
+                break
+            }
+            if is_reserved_start(b) {
+                break
+            }
+            p.pos += n
+        } else {
+            if is_space(cp) || is_bidi(cp) || is_nonchar(cp) {
+                break
+            }
+            p.pos += n
+        }
+    }
+    let raw = p.src[start..p.pos].clone()
+    if is_number_token(raw) {
+        Lit { kind: .Number, value: raw }
+    } else {
+        Lit { kind: .Bare, value: nfc(raw) }
+    }
+}
+
+priv fn parse_literal(mut p: P) -> Lit fails { SyntaxFail } {
+    if peek_byte(p) == '|' {
+        parse_quoted_literal(mut p)?
+    } else {
+        parse_unquoted_literal(mut p)?
+    }
+}
+
+priv fn parse_variable_name(mut p: P) -> str fails { SyntaxFail } {
+    if peek_byte(p) != '$' {
+        fail SyntaxFail { at: p.pos }
+    }
+    p.pos += 1
+    parse_name_raw(mut p)?
+}
+
+priv fn parse_opt_value(mut p: P) -> OptValue fails { SyntaxFail } {
+    if peek_byte(p) == '$' {
+        OptValue.Variable(parse_variable_name(mut p)?)
+    } else {
+        OptValue.Literal(parse_literal(mut p)?)
+    }
+}
+
+priv fn parse_attr(mut p: P) -> Attr fails { SyntaxFail } {
+    p.pos += 1
+    let name = parse_identifier(mut p)?
+    let save = p.pos
+    skip_o(mut p)
+    if peek_byte(p) == '=' {
+        p.pos += 1
+        skip_o(mut p)
+        let v = parse_literal(mut p)?
+        return Attr { name: name, value: .Some(OptValue.Literal(v)) }
+    }
+    p.pos = save
+    Attr { name: name, value: .None }
+}
+
+priv fn parse_option(mut p: P) -> Opt fails { SyntaxFail } {
+    let name = parse_identifier(mut p)?
+    skip_o(mut p)
+    if peek_byte(p) != '=' {
+        fail SyntaxFail { at: p.pos }
+    }
+    p.pos += 1
+    skip_o(mut p)
+    let v = parse_opt_value(mut p)?
+    Opt { name: name, value: v }
+}
+
+/// Parse the tail of a function expression (after the function identifier).
+priv fn parse_annotations(mut p: P, mut options: Vec<Opt>, mut attrs: Vec<Attr>, allow_options: bool) fails { SyntaxFail } {
+    while p.pos < p.src.len() {
+        let save = p.pos
+        if !skip_s(mut p) {
+            p.pos = save
+            break
+        }
+        let b = peek_byte(p)
+        if b == '}' {
+            p.pos = save
+            break
+        }
+        if b == '@' {
+            attrs.push(parse_attr(mut p)?)
+        } else if allow_options && b != ':' && b != '@' {
+            options.push(parse_option(mut p)?)
+        } else {
+            fail SyntaxFail { at: p.pos }
+        }
+    }
+}
+
+priv fn parse_expr_rest(mut p: P) -> Expr fails { SyntaxFail } {
+    if peek_byte(p) == ':' {
+        p.pos += 1
+        let f = parse_identifier(mut p)?
+        let options: Vec<Opt> = []
+        let attrs: Vec<Attr> = []
+        parse_annotations(mut p, mut options, mut attrs, true)?
+        skip_o(mut p)
+        if peek_byte(p) != '}' {
+            fail SyntaxFail { at: p.pos }
+        }
+        p.pos += 1
+        return Expr { operand: .None, func: .Some(f), options: options, attrs: attrs }
+    }
+    let operand = if peek_byte(p) == '$' {
+        Operand.Variable(parse_variable_name(mut p)?)
+    } else {
+        Operand.Literal(parse_literal(mut p)?)
+    }
+    let save = p.pos
+    let had_s = skip_s(mut p)
+    let options: Vec<Opt> = []
+    let attrs: Vec<Attr> = []
+    let func_opt: Option<str> = .None
+    if peek_byte(p) == ':' {
+        if !had_s {
+            fail SyntaxFail { at: p.pos }
+        }
+        p.pos += 1
+        func_opt = .Some(parse_identifier(mut p)?)
+        parse_annotations(mut p, mut options, mut attrs, true)?
+        skip_o(mut p)
+    } else if peek_byte(p) == '@' {
+        if !had_s {
+            fail SyntaxFail { at: p.pos }
+        }
+        attrs.push(parse_attr(mut p)?)
+        parse_annotations(mut p, mut options, mut attrs, false)?
+        skip_o(mut p)
+    } else {
+        p.pos = save
+        skip_o(mut p)
+    }
+    if peek_byte(p) != '}' {
+        fail SyntaxFail { at: p.pos }
+    }
+    p.pos += 1
+    Expr { operand: .Some(operand), func: func_opt, options: options, attrs: attrs }
+}
+
+priv fn parse_markup(mut p: P) -> Markup fails { SyntaxFail } {
+    let kind = if peek_byte(p) == '#' {
+        p.pos += 1
+        MarkupKind.Open
+    } else {
+        p.pos += 1
+        MarkupKind.Close
+    }
+    let name = parse_identifier(mut p)?
+    let options: Vec<Opt> = []
+    let attrs: Vec<Attr> = []
+    let standalone = false
+    loop {
+        let save = p.pos
+        skip_o(mut p)
+        let b = peek_byte(p)
+        if b == '}' {
+            p.pos += 1
+            break
+        }
+        if b == '/' && kind != .Close {
+            p.pos += 1
+            if peek_byte(p) != '}' {
+                fail SyntaxFail { at: p.pos }
+            }
+            p.pos += 1
+            standalone = true
+            break
+        }
+        p.pos = save
+        if !skip_s(mut p) {
+            fail SyntaxFail { at: p.pos }
+        }
+        if peek_byte(p) == '@' {
+            attrs.push(parse_attr(mut p)?)
+        } else {
+            options.push(parse_option(mut p)?)
+        }
+    }
+    let out_kind = if kind == .Close { MarkupKind.Close } else if standalone { MarkupKind.Standalone } else { MarkupKind.Open }
+    Markup { kind: out_kind, name: name, options: options, attrs: attrs }
+}
+
+/// Parse a `{...}` placeholder (expression or markup).
+priv fn parse_placeholder(mut p: P) -> Item fails { SyntaxFail } {
+    if peek_byte(p) != '{' {
+        fail SyntaxFail { at: p.pos }
+    }
+    p.pos += 1
+    skip_o(mut p)
+    if peek_byte(p) == '#' || peek_byte(p) == '/' {
+        return Item.Markup(parse_markup(mut p)?)
+    }
+    if peek_byte(p) == '}' || peek_byte(p) == '{' || peek_byte(p) == 0 {
+        fail SyntaxFail { at: p.pos }
+    }
+    Item.Expr(parse_expr_rest(mut p)?)
+}
+
+/// Parse an expression `{...}` (used by declarations).
+priv fn parse_expr(mut p: P) -> Expr fails { SyntaxFail } {
+    if peek_byte(p) != '{' {
+        fail SyntaxFail { at: p.pos }
+    }
+    p.pos += 1
+    skip_o(mut p)
+    if peek_byte(p) == '#' || peek_byte(p) == '/' || peek_byte(p) == '}' {
+        fail SyntaxFail { at: p.pos }
+    }
+    parse_expr_rest(mut p)?
+}
+
+priv fn parse_pattern(mut p: P, quoted: bool) -> Vec<Item> fails { SyntaxFail } {
+    let items: Vec<Item> = []
+    let txt: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    loop {
+        if p.pos >= p.src.len() {
+            if quoted {
+                fail SyntaxFail { at: p.pos }
+            }
+            break
+        }
+        let b = p.src.byte(p.pos)
+        if b == '{' {
+            if txt.len() > 0 {
+                items.push(Item.Text(txt.to_str() ?? ""))
+                txt = std.bytes.Bytes.with_capacity(64)
+            }
+            items.push(parse_placeholder(mut p)?)
+        } else if b == '\\' {
+            p.pos += 1
+            if p.pos >= p.src.len() {
+                fail SyntaxFail { at: p.pos }
+            }
+            let e = p.src.byte(p.pos)
+            if e != '\\' && e != '{' && e != '|' && e != '}' {
+                fail SyntaxFail { at: p.pos }
+            }
+            txt.push_byte(e)
+            p.pos += 1
+        } else if b == '}' {
+            if quoted && p.pos + 1 < p.src.len() && p.src.byte(p.pos + 1) == '}' {
+                p.pos += 2
+                break
+            }
+            fail SyntaxFail { at: p.pos }
+        } else {
+            txt.push_byte(b)
+            p.pos += 1
+        }
+    }
+    if txt.len() > 0 {
+        items.push(Item.Text(txt.to_str() ?? ""))
+    }
+    items
+}
+
+priv fn starts_word(p: P, word: str) -> bool {
+    if p.pos + word.len() > p.src.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < word.len() {
+        if p.src.byte(p.pos + i) != word.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    let after = p.pos + word.len()
+    if after >= p.src.len() {
+        return true
+    }
+    let (cp, n) = utf8_at(p.src, after)
+    if n == 0 {
+        return true
+    }
+    !is_name_char_cp(cp)
+}
+
+priv fn parse_declaration(mut p: P) -> Decl fails { SyntaxFail } {
+    if starts_word(p, ".input") {
+        p.pos += 6
+        skip_o(mut p)
+        let e = parse_expr(mut p)?
+        let name: str = ""
+        if e.operand is .Some(.Variable(n)) {
+            name = n.clone()
+        } else {
+            fail SyntaxFail { at: p.pos }
+        }
+        return Decl { kind: .Input, name: name, expr: e }
+    }
+    if starts_word(p, ".local") {
+        p.pos += 6
+        skip_o(mut p)
+        let name = parse_variable_name(mut p)?
+        skip_o(mut p)
+        if peek_byte(p) != '=' {
+            fail SyntaxFail { at: p.pos }
+        }
+        p.pos += 1
+        skip_o(mut p)
+        let e = parse_expr(mut p)?
+        return Decl { kind: .Local, name: name, expr: e }
+    }
+    fail SyntaxFail { at: p.pos }
+}
+
+pub fn parse(src: str) -> (Option<Message>, Option<MsgError>) {
+    return parse_inner(src)
+}
+
+priv fn parse_inner(src: str) -> (Option<Message>, Option<MsgError>) {
+    let p = P { src: src.clone(), pos: 0 }
+    let res = try_parse(mut p)
+    match res {
+        .Ok(m) => (.Some(m), .None)
+        .Err(f) => (.None, .Some(MsgError { kind: .SyntaxError, start: f.at, end: f.at + 1 }))
+    }
+}
+
+priv fn try_parse(mut p: P) -> Result<Message, SyntaxFail> {
+    let save0 = p.pos
+    skip_o(mut p)
+    let complex = (p.pos + 1 < p.src.len() && p.src.byte(p.pos) == '{' && p.src.byte(p.pos + 1) == '{') || starts_word(p, ".input") || starts_word(p, ".local") || starts_word(p, ".match") || peek_byte(p) == '.'
+    if !complex {
+        p.pos = save0
+        let items = parse_pattern(mut p, false) catch { e => { return .Err(e) } }
+        return .Ok(Message { decls: [], body: .Pattern(items) })
+    }
+    skip_o(mut p)
+    let decls: Vec<Decl> = []
+    loop {
+        if starts_word(p, ".input") || starts_word(p, ".local") {
+            let d = parse_declaration(mut p) catch { e => { return .Err(e) } }
+            decls.push(d)
+            skip_o(mut p)
+        } else {
+            break
+        }
+    }
+    if p.pos + 1 < p.src.len() && p.src.byte(p.pos) == '{' && p.src.byte(p.pos + 1) == '{' {
+        p.pos += 2
+        let items = parse_pattern(mut p, true) catch { e => { return .Err(e) } }
+        skip_o(mut p)
+        if p.pos != p.src.len() {
+            return .Err(SyntaxFail { at: p.pos })
+        }
+        return .Ok(Message { decls: decls, body: .Pattern(items) })
+    }
+    if starts_word(p, ".match") {
+        p.pos += 6
+        let selectors: Vec<str> = []
+        if !skip_s(mut p) {
+            return .Err(SyntaxFail { at: p.pos })
+        }
+        let first = parse_variable_name(mut p) catch { e => { return .Err(e) } }
+        selectors.push(first)
+        loop {
+            let save = p.pos
+            if !skip_s(mut p) {
+                p.pos = save
+                break
+            }
+            if peek_byte(p) == '$' {
+                let v = parse_variable_name(mut p) catch { e => { return .Err(e) } }
+                selectors.push(v)
+            } else {
+                p.pos = save
+                break
+            }
+        }
+        if !skip_s(mut p) {
+            return .Err(SyntaxFail { at: p.pos })
+        }
+        let variants: Vec<Variant> = []
+        let first_variant = true
+        loop {
+            if first_variant {
+                if p.pos >= p.src.len() {
+                    break
+                }
+                first_variant = false
+            } else {
+                skip_o(mut p)
+                if p.pos >= p.src.len() {
+                    break
+                }
+            }
+            let keys: Vec<Key> = []
+            if p.pos + 1 < p.src.len() && p.src.byte(p.pos) == '{' && p.src.byte(p.pos + 1) == '{' {
+                return .Err(SyntaxFail { at: p.pos })
+            }
+            if peek_byte(p) == '*' {
+                p.pos += 1
+                keys.push(Key.Wildcard)
+            } else {
+                let l = parse_literal(mut p) catch { e => { return .Err(e) } }
+                keys.push(Key.Literal(normalize_lit(l)))
+            }
+            loop {
+                let had_s = skip_s(mut p)
+                if p.pos + 1 < p.src.len() && p.src.byte(p.pos) == '{' && p.src.byte(p.pos + 1) == '{' {
+                    break
+                }
+                if !had_s {
+                    return .Err(SyntaxFail { at: p.pos })
+                }
+                if peek_byte(p) == '*' {
+                    p.pos += 1
+                    keys.push(Key.Wildcard)
+                } else {
+                    let l = parse_literal(mut p) catch { e => { return .Err(e) } }
+                    keys.push(Key.Literal(normalize_lit(l)))
+                }
+            }
+            if !(p.pos + 1 < p.src.len() && p.src.byte(p.pos) == '{' && p.src.byte(p.pos + 1) == '{') {
+                return .Err(SyntaxFail { at: p.pos })
+            }
+            p.pos += 2
+            let pat = parse_pattern(mut p, true) catch { e => { return .Err(e) } }
+            variants.push(Variant { keys: keys, pattern: pat })
+        }
+        if variants.len() == 0 {
+            return .Err(SyntaxFail { at: p.pos })
+        }
+        skip_o(mut p)
+        if p.pos != p.src.len() {
+            return .Err(SyntaxFail { at: p.pos })
+        }
+        return .Ok(Message { decls: decls, body: .Matcher(Matcher { selectors: selectors, variants: variants }) })
+    }
+    .Err(SyntaxFail { at: p.pos })
+}

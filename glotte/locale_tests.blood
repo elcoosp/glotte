@@ -1,13 +1,170 @@
 namespace glotte.locale
 
+priv fn fixture_text(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch { _ => "" }
+}
+
+priv fn fixture_locale_string(c: std.json.Cursor) -> str {
+    let k = c.kind() catch { _ => return "" }
+    if k is .Str {
+        return c.as_str() catch { _ => "" }
+    }
+    let id = c.field("identifier") catch { _ => return "" }
+    id.as_str() catch { _ => "" }
+}
+
 test "parses a simple tag" {
     let l = parse("fr") ?? root()
     assert to_str(l) == "fr"
 }
 
+test "parses and normalizes case" {
+    let l = parse("EN-latn-us") ?? root()
+    assert to_str(l) == "en-Latn-US"
+    assert language(l) == "en"
+    assert script(l) == "Latn"
+    assert r#region(l) == "US"
+}
+
 test "rejects empty" {
     let r = try parse("")
     assert r.is_err()
+}
+
+test "rejects malformed tags" {
+    assert (try parse("en_us")).is_err()
+    assert (try parse("en-")).is_err()
+    assert (try parse("-en")).is_err()
+    assert (try parse("en--US")).is_err()
+    assert (try parse("a1a")).is_err()
+    assert (try parse("Arab-US")).is_err()
+    let long = "en-abcdefgh-abcdefgh-abcdefgh-abcdefgh-abcdefgh-x-abcdefgh"
+    let r = try parse(long)
+    assert r.is_err()
+    if r is .Err(e) {
+        assert e == .TooLong
+    }
+}
+
+test "canonicalize fixture corpus" {
+  provide { std.sys.Host } {
+    let text = fixture_text("fixtures/locale/canonicalize.json")
+    assert !text.is_empty()
+    let bytes = std.bytes.of_str(text)
+    let src = bytes.view_of()
+    let arr = std.json.Cursor.new(src)
+    let checked: u64 = 0
+    loop {
+        let ne = arr.next_elem() catch { _ => .None }
+        let .Some(elem) = ne else { break }
+        let in_c = elem.field("input") catch { _ => continue }
+        let out_c = elem.field("output") catch { _ => continue }
+        let input = fixture_locale_string(in_c)
+        let expected = fixture_locale_string(out_c)
+        if input.is_empty() || expected.is_empty() {
+            continue
+        }
+        let parsed = try parse(input)
+        assert parsed.is_ok()
+        let .Ok(loc) = parsed else { break }
+        let canon = canonicalize(loc)
+        assert to_str(canon) == expected
+        checked += 1
+    }
+    assert checked >= 8
+  }
+}
+
+test "invalid tag fixtures are rejected" {
+  provide { std.sys.Host } {
+    let paths: Vec<str> = ["fixtures/locale/invalid.json", "fixtures/locale/invalid-extensions.json"]
+    let checked: u64 = 0
+    for path in paths {
+        let text = fixture_text(path)
+        assert !text.is_empty()
+        let bytes = std.bytes.of_str(text)
+        let src = bytes.view_of()
+        let arr = std.json.Cursor.new(src)
+        loop {
+            let ne = arr.next_elem() catch { _ => .None }
+            let .Some(elem) = ne else { break }
+            let in_c = elem.field("input") catch { _ => continue }
+            let input = fixture_locale_string(in_c)
+            if input.is_empty() {
+                continue
+            }
+            let r = try parse(input)
+            assert r.is_err()
+            checked += 1
+        }
+    }
+    assert checked >= 20
+  }
+}
+
+test "canonicalize applies CLDR aliases" {
+    assert to_str(canonicalize(parse("iw") ?? root())) == "he"
+    assert to_str(canonicalize(parse("eng") ?? root())) == "en"
+    assert to_str(canonicalize(parse("en-BU") ?? root())) == "en-MM"
+    assert to_str(canonicalize(parse("sh") ?? root())) == "sr-Latn"
+    assert to_str(canonicalize(parse("el-polytoni") ?? root())) == "el-polyton"
+    assert to_str(canonicalize(parse("en-Qaai") ?? root())) == "en-Zinh"
+}
+
+test "likely subtags maximize and minimize" {
+    assert to_str(maximize(parse("en") ?? root())) == "en-Latn-US"
+    assert to_str(maximize(parse("sr") ?? root())) == "sr-Cyrl-RS"
+    assert to_str(maximize(parse("zh-TW") ?? root())) == "zh-Hant-TW"
+    assert to_str(maximize(parse("fr-CA") ?? root())) == "fr-Latn-CA"
+    assert to_str(minimize(parse("en-Latn-US") ?? root())) == "en"
+    assert to_str(minimize(parse("sr-Latn-RS") ?? root())) == "sr-Latn"
+    assert to_str(minimize(parse("en-Latn-GB") ?? root())) == "en-GB"
+    assert to_str(minimize(parse("es-Latn-419") ?? root())) == "es-419"
+}
+
+test "vertical fallback chains are script aware" {
+    let fr = chain(parse("fr-CA") ?? root())
+    assert fr.len() == 3
+    assert to_str(fr[0]) == "fr-CA"
+    assert to_str(fr[1]) == "fr"
+    assert to_str(fr[2]) == ""
+
+    let es = chain(parse("es-AR") ?? root())
+    assert es.len() == 4
+    assert to_str(es[0]) == "es-AR"
+    assert to_str(es[1]) == "es-419"
+    assert to_str(es[2]) == "es"
+    assert to_str(es[3]) == ""
+
+    let sr = chain(parse("sr-Latn-RS") ?? root())
+    assert sr.len() == 4
+    assert to_str(sr[0]) == "sr-Latn-RS"
+    assert to_str(sr[1]) == "sr-Latn"
+    assert to_str(sr[2]) == "sr"
+    assert to_str(sr[3]) == ""
+
+    let zh = chain(parse("zh-Hant-TW") ?? root())
+    assert zh.len() == 4
+    assert to_str(zh[0]) == "zh-Hant-TW"
+    assert to_str(zh[1]) == "zh-Hant"
+    assert to_str(zh[2]) == "zh"
+    assert to_str(zh[3]) == ""
+
+    let ar = chain(parse("ar-EG") ?? root())
+    assert ar.len() == 3
+    assert to_str(ar[0]) == "ar-EG"
+    assert to_str(ar[1]) == "ar"
+    assert to_str(ar[2]) == ""
+}
+
+test "unicode extension accessors" {
+    let l = canonicalize(parse("en-US-u-hc-h12-ca-buddhist") ?? root())
+    assert to_str(l) == "en-US-u-ca-buddhist-hc-h12"
+    assert extension(l, "hc") == "h12"
+    assert extension(l, "ca") == "buddhist"
+    assert extension(l, "nu") == ""
+    assert has_extension(l, "ca")
+    assert !has_extension(l, "nu")
 }
 
 test "matches exact locale" {
@@ -17,8 +174,73 @@ test "matches exact locale" {
     assert to_str(m.locale) == "fr"
 }
 
+test "best_match confidence levels" {
+    let sup: [Locale] = [parse("en-GB") ?? root()]
+    let m = best_match([parse("en-US") ?? root()], sup)
+    assert m.confidence == .Moderate
+    assert to_str(m.locale) == "en-GB"
+
+    let zh_sup: [Locale] = [parse("zh-Hant-TW") ?? root()]
+    let z = best_match([parse("zh-Hans-CN") ?? root()], zh_sup)
+    assert z.confidence == .Low
+
+    let none_sup: [Locale] = [parse("fr") ?? root()]
+    let n = best_match([parse("ja") ?? root()], none_sup)
+    assert n.confidence == .None
+}
+
+test "prefer same script behavior" {
+    let sup: [Locale] = [parse("zh-Hant-CN") ?? root(), parse("zh-Hans-TW") ?? root()]
+    let want: [Locale] = [parse("zh-Hans-CN") ?? root()]
+    let yes = best_match_prefer(want, sup, true)
+    assert to_str(yes.locale) == "zh-Hans-TW"
+    let no = best_match_prefer(want, sup, false)
+    assert to_str(no.locale) == "zh-Hant-CN"
+}
+
 test "accept-language picks highest q" {
     let supported: [Locale] = [parse("en") ?? root(), parse("ja") ?? root()]
     let picked = match_accept("en;q=0.4, ja;q=0.9", supported)
     assert to_str(picked) == "ja"
+}
+
+test "accept-language handles ordering, q zero and malformed entries" {
+    let supported: [Locale] = [parse("en") ?? root(), parse("fr") ?? root(), parse("ja") ?? root()]
+    let picked = match_accept("en;q=0.8, fr;q=0.8, ja;q=0", supported)
+    assert to_str(picked) == "en"
+    let malformed = match_accept("bad_tag;q=0.9, en;q=0.2", supported)
+    assert to_str(malformed) == "en"
+    let invalid_q = match_accept("ja;q=2.0, fr;q=0.5", supported)
+    assert to_str(invalid_q) == "fr"
+}
+
+test "accept-language wildcard" {
+    let supported: [Locale] = [parse("fr") ?? root(), parse("en") ?? root()]
+    let picked = match_accept("*;q=0.5, fr;q=0.3", supported)
+    assert to_str(picked) == "fr"
+    let wild = match_accept("ja, *;q=0.7", supported)
+    assert to_str(wild) == "fr"
+}
+
+test "calendar guard accepts gregory and absent" {
+    let g = parse("fr-FR-u-ca-gregory") ?? root()
+    assert to_str(g) == "fr-FR-u-ca-gregory"
+    assert check_calendar(g)
+    let rg = require_calendar(g)
+    assert rg is .None
+    let iso = parse("fr-FR-u-ca-iso8601") ?? root()
+    assert check_calendar(iso)
+    let ri = require_calendar(iso)
+    assert ri is .None
+    let plain = parse("fr-FR") ?? root()
+    assert check_calendar(plain)
+    let rp = require_calendar(plain)
+    assert rp is .None
+}
+
+test "calendar guard rejects non-gregorian calendars" {
+    let h = parse("fr-FR-u-ca-hebrew") ?? root()
+    assert !check_calendar(h)
+    let rh = require_calendar(h)
+    assert rh is .Some(.UnsupportedCalendar)
 }

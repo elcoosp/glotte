@@ -1,7 +1,87 @@
 namespace glotte.cli.fmt
 
+// Canonical catalogue printer: parse each catalogue, re-serialize every message
+// through the single canonical MF2 serializer, and emit a stable layout
+// (frontmatter locale, one key per line, comments dropped).
+
+priv fn canonical_catalogue(text: str, fallback: glotte.locale.Locale) -> (str, u64) {
+    let cat = glotte.msg.compile_catalogue(text, fallback)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len() + 64)
+    out.push_str("---\nlocale: ")
+    if cat.locale_tag.is_empty() {
+        out.push_str(glotte.locale.to_str(fallback))
+    } else {
+        out.push_str(cat.locale_tag)
+    }
+    out.push_str("\n---\n")
+    for entry in cat.entries {
+        out.push_str(entry.key)
+        out.push_str(" = ")
+        out.push_str(glotte.msg.serialize_message(entry.plan.message))
+        out.push_str("\n")
+    }
+    let rendered = out.to_str() catch {
+        _ => ""
+    }
+    (rendered, cat.errors.len())
+}
+
 pub fn run(args: glotte.cli.FmtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let _ = args
-    std.sys.Stdio.eprintln("glotte fmt: not wired yet")
-    1
+    if args.files.len() == 0 {
+        std.sys.Stdio.eprintln("glotte fmt: no catalogue files given")
+        return 2
+    }
+    let fallback = glotte.locale.parse("en") ?? glotte.locale.root()
+    let bad: u64 = 0
+    for file in args.files {
+        let text = std.sys.Fs.read_text(file) catch {
+            _ => {
+                std.sys.Stdio.eprintln("${file}: GLT-0301: cannot read catalogue")
+                bad += 1
+                continue
+            }
+        }
+        let (rendered, errs) = canonical_catalogue(text, fallback)
+        if errs > 0 {
+            std.sys.Stdio.eprintln("${file}: GLT-0302: catalogue has ${errs} message error(s); refusing to format")
+            bad += 1
+            continue
+        }
+        if args.write {
+            std.sys.write_text(file, rendered) catch {
+                _ => {
+                    bad += 1
+                    continue
+                }
+            }
+        } else {
+            std.sys.Stdio.write_out(rendered) catch {
+                _ => return 1
+            }
+        }
+    }
+    if bad > 0 { return 1 }
+    0
+}
+
+test "fmt canonicalizes spacing and keeps messages parseable" {
+    provide { std.sys.Stdio.Capture } {
+        provide { std.sys.MemFs } {
+            let input = "---\nlocale: fr\n---\n\n# comment\ngreet =   Hello,    {$$name}!\n"
+            std.sys.write_text("fr.mf2", input) catch {
+                _ => ()
+            }
+            let args = glotte.cli.FmtArgs { write: true, files: ["fr.mf2"] }
+            let code = run(args)
+            assert code == 0
+            let out = std.sys.Fs.read_text("fr.mf2") catch {
+                _ => ""
+            }
+            assert out.starts_with("---\nlocale: fr\n---\n")
+            assert out.contains("greet = ")
+            let cat = glotte.msg.compile_catalogue(out, glotte.locale.parse("fr") ?? glotte.locale.root())
+            assert cat.errors.len() == 0
+            assert cat.entries.len() == 1
+        }
+    }
 }

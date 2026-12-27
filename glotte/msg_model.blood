@@ -1,0 +1,367 @@
+namespace glotte.msg
+
+/// Closed error taxonomy of MessageFormat 2.
+@derive(Copy, std.Eq)
+pub enum ErrorType {
+    SyntaxError,
+    BadOperand,
+    BadOption,
+    BadSelector,
+    UnknownFunction,
+    UnresolvedVariable,
+    DuplicateDeclaration,
+    DuplicateOptionName,
+    DuplicateVariant,
+    VariantKeyMismatch,
+    MissingFallbackVariant,
+    MissingSelectorAnnotation,
+}
+
+/// One diagnostic with a byte span in the message source.
+@derive(Copy)
+pub struct MsgError {
+    pub kind: ErrorType,
+    pub start: u64,
+    pub end: u64,
+}
+
+/// The wire/name spelling of an error type.
+pub fn error_name(k: ErrorType) -> str {
+    match k {
+        .SyntaxError => "syntax-error"
+        .BadOperand => "bad-operand"
+        .BadOption => "bad-option"
+        .BadSelector => "bad-selector"
+        .UnknownFunction => "unknown-function"
+        .UnresolvedVariable => "unresolved-variable"
+        .DuplicateDeclaration => "duplicate-declaration"
+        .DuplicateOptionName => "duplicate-option-name"
+        .DuplicateVariant => "duplicate-variant"
+        .VariantKeyMismatch => "variant-key-mismatch"
+        .MissingFallbackVariant => "missing-fallback-variant"
+        .MissingSelectorAnnotation => "missing-selector-annotation"
+    }
+}
+
+/// Literal kinds: quoted `|...|`, numeric token, or bare unquoted literal.
+@derive(Copy, std.Eq)
+pub enum LitKind {
+    Quoted,
+    Number,
+    Bare,
+}
+
+pub struct Lit {
+    pub kind: LitKind,
+    pub value: str,
+}
+
+/// Expression operand: a literal or a variable reference.
+pub enum Operand {
+    Literal(Lit),
+    Variable(str),
+}
+
+/// The value of an option or attribute: literal or variable reference.
+pub enum OptValue {
+    Literal(Lit),
+    Variable(str),
+}
+
+pub struct Opt {
+    pub name: str,
+    pub value: OptValue,
+}
+
+pub struct Attr {
+    pub name: str,
+    pub value: Option<OptValue>,
+}
+
+/// A placeholder expression: `{operand :function options attrs}`.
+pub struct Expr {
+    pub operand: Option<Operand>,
+    pub func: Option<str>,
+    pub options: Vec<Opt>,
+    pub attrs: Vec<Attr>,
+}
+
+/// Markup placeholder `{#name ...}`, `{/name}`, or `{#name /}`.
+@derive(Copy, std.Eq)
+pub enum MarkupKind {
+    Open,
+    Close,
+    Standalone,
+}
+
+pub struct Markup {
+    pub kind: MarkupKind,
+    pub name: str,
+    pub options: Vec<Opt>,
+    pub attrs: Vec<Attr>,
+}
+
+/// One piece of a pattern.
+pub enum Item {
+    Text(str),
+    Expr(Expr),
+    Markup(Markup),
+}
+
+/// Declaration kind.
+@derive(Copy, std.Eq)
+pub enum DeclKind {
+    Input,
+    Local,
+}
+
+pub struct Decl {
+    pub kind: DeclKind,
+    pub name: str,
+    pub expr: Expr,
+}
+
+/// A matcher variant key: wildcard or a literal.
+pub enum Key {
+    Wildcard,
+    Literal(Lit),
+}
+
+pub struct Variant {
+    pub keys: Vec<Key>,
+    pub pattern: Vec<Item>,
+}
+
+pub struct Matcher {
+    pub selectors: Vec<str>,
+    pub variants: Vec<Variant>,
+}
+
+/// Message body: a pattern or a matcher.
+pub enum Body {
+    Pattern(Vec<Item>),
+    Matcher(Matcher),
+}
+
+/// A parsed MessageFormat 2 message.
+pub struct Message {
+    pub decls: Vec<Decl>,
+    pub body: Body,
+}
+
+/// Push a byte slice-like escape-free text, escaping pattern syntax.
+priv fn push_pattern_text(mut out: str, s: str) {
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\\' || c == '{' || c == '}' {
+            out.push("\\")
+        }
+        let (_, n) = utf8_at(s, i)
+        out.push(s[i..i + n])
+        i += n
+    }
+}
+
+/// Push a quoted literal body, escaping `\`, `{`, `}`, and `|`.
+priv fn push_quoted_body(mut out: str, s: str) {
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\\' || c == '{' || c == '}' || c == '|' {
+            out.push("\\")
+        }
+        let (_, n) = utf8_at(s, i)
+        out.push(s[i..i + n])
+        i += n
+    }
+}
+
+/// Serialize a literal back to source.
+pub fn serialize_lit(l: Lit) -> str {
+    if l.kind == .Quoted {
+        let out: str = "|"
+        push_quoted_body(mut out, l.value)
+        out.push("|")
+        return out
+    }
+    l.value.clone()
+}
+
+/// Serialize an operand value.
+pub fn serialize_opt_value(v: OptValue) -> str {
+    match v {
+        .Literal(l) => serialize_lit(l)
+        .Variable(n) => {
+            let out: str = "$"
+            out.push(n)
+            out
+        }
+    }
+}
+
+fn push_options(mut out: str, options: Vec<Opt>, attrs: Vec<Attr>) {
+    for o in options {
+        out.push(" ")
+        out.push(o.name)
+        out.push("=")
+        out.push(serialize_opt_value(o.value))
+    }
+    for a in attrs {
+        out.push(" @")
+        out.push(a.name)
+        if a.value is .Some(v) {
+            out.push("=")
+            out.push(serialize_opt_value(v))
+        }
+    }
+}
+
+/// Serialize an expression back to source.
+pub fn serialize_expr(e: Expr) -> str {
+    let out: str = "{"
+    if e.operand is .Some(op) {
+        match op {
+            .Literal(l) => out.push(serialize_lit(l))
+            .Variable(n) => {
+                out.push("$")
+                out.push(n)
+            }
+        }
+    }
+    if e.func is .Some(f) {
+        if e.operand is .Some(_) {
+            out.push(" ")
+        }
+        out.push(":")
+        out.push(f)
+        push_options(mut out, e.options, e.attrs)
+    } else {
+        push_options(mut out, [], e.attrs)
+    }
+    out.push("}")
+    out
+}
+
+fn serialize_markup(m: Markup) -> str {
+    let out: str = if m.kind == .Close { "{/" } else { "{#" }
+    out.push(m.name)
+    push_options(mut out, m.options, m.attrs)
+    if m.kind == .Standalone {
+        out.push("/")
+    }
+    out.push("}")
+    out
+}
+
+/// Serialize one pattern item.
+pub fn serialize_item(i: Item) -> str {
+    match i {
+        .Text(t) => {
+            let out: str = ""
+            push_pattern_text(mut out, t)
+            out
+        }
+        .Expr(e) => serialize_expr(e)
+        .Markup(m) => serialize_markup(m)
+    }
+}
+
+/// Serialize a pattern to source.
+pub fn serialize_pattern(items: Vec<Item>) -> str {
+    let out: str = ""
+    for it in items {
+        out.push(serialize_item(it))
+    }
+    out
+}
+
+fn serialize_decl(d: Decl) -> str {
+    let out: str = ""
+    if d.kind == .Input {
+        out.push(".input ")
+        out.push(serialize_expr(d.expr))
+    } else {
+        out.push(".local $")
+        out.push(d.name)
+        out.push(" = ")
+        out.push(serialize_expr(d.expr))
+    }
+    out
+}
+
+fn serialize_variant(v: Variant) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < v.keys.len() {
+        if i > 0 {
+            out.push(" ")
+        }
+        match v.keys[i] {
+            .Wildcard => out.push("*")
+            .Literal(l) => out.push(serialize_lit(l))
+        }
+        i += 1
+    }
+    out.push(" {{")
+    out.push(serialize_pattern(v.pattern))
+    out.push("}}")
+    out
+}
+
+priv fn looks_complex_text(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            i += 1
+        } else {
+            break
+        }
+    }
+    if i >= s.len() {
+        return false
+    }
+    if s.byte(i) == '.' {
+        return true
+    }
+    if i + 1 < s.len() && s.byte(i) == '{' && s.byte(i + 1) == '{' {
+        return true
+    }
+    false
+}
+
+/// Serialize a parsed message back to canonical MF2 source.
+pub fn serialize_message(m: Message) -> str {
+    let out: str = ""
+    let has_decl = false
+    for d in m.decls {
+        has_decl = true
+        out.push(serialize_decl(d))
+        out.push(" ")
+    }
+    match m.body {
+        .Pattern(items) => {
+            let pat = serialize_pattern(items)
+            if has_decl || looks_complex_text(pat) {
+                out.push("{{")
+                out.push(pat)
+                out.push("}}")
+            } else {
+                out.push(pat)
+            }
+        }
+        .Matcher(mt) => {
+            out.push(".match")
+            for s in mt.selectors {
+                out.push(" $")
+                out.push(s)
+            }
+            for v in mt.variants {
+                out.push(" ")
+                out.push(serialize_variant(v))
+            }
+        }
+    }
+    out
+}

@@ -15,19 +15,34 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     let cmd = args[0]
     let rest = args.slice(1, args.len())
     if cmd == "check" {
-        return aorte.run<CheckArgs>(ext("glotte check")) { a => glotte.cli.check.run(a) }
+        let a = aorte.parse<CheckArgs>(ext("glotte check"), rest) catch {
+            _ => return 2
+        }
+        return glotte.cli.check.run(a)
     }
     if cmd == "extract" {
-        return aorte.run<ExtractArgs>(ext("glotte extract")) { a => glotte.cli.extract.run(a) }
+        let a = aorte.parse<ExtractArgs>(ext("glotte extract"), rest) catch {
+            _ => return 2
+        }
+        return glotte.cli.extract.run(a)
     }
     if cmd == "fmt" {
-        return aorte.run<FmtArgs>(ext("glotte fmt")) { a => glotte.cli.fmt.run(a) }
+        let a = aorte.parse<FmtArgs>(ext("glotte fmt"), rest) catch {
+            _ => return 2
+        }
+        return glotte.cli.fmt.run(a)
     }
     if cmd == "debug" {
-        return aorte.run<DebugArgs>(ext("glotte debug")) { a => glotte.cli.debug.run(a) }
+        let a = aorte.parse<DebugArgs>(ext("glotte debug"), rest) catch {
+            _ => return 2
+        }
+        return glotte.cli.debug.run(a)
     }
     if cmd == "pseudo" {
-        return aorte.run<PseudoArgs>(ext("glotte pseudo")) { a => glotte.cli.pseudo.run(a) }
+        let a = aorte.parse<PseudoArgs>(ext("glotte pseudo"), rest) catch {
+            _ => return 2
+        }
+        return glotte.cli.pseudo.run(a)
     }
     if cmd == "--version" || cmd == "-V" {
         std.sys.Stdio.write_out("glotte 0.1.0\n") catch {

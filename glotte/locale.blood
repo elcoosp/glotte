@@ -4,7 +4,7 @@ namespace glotte.locale
 pub const MAX_TAG: u64 = 48
 
 /// Errors raised while parsing or negotiating locales.
-pub enum Error {
+@derive(Copy, std.Eq) pub enum Error {
     Malformed,
     TooLong,
     UnsupportedCalendar,
@@ -36,29 +36,384 @@ pub fn root() -> Locale {
     Locale { buf: [0u8; 48], len: 0 }
 }
 
-/// Parse a locale tag into its canonical form.
-pub fn parse(s: str) -> Locale fails { Error } {
-    if s.is_empty() || s.len() > MAX_TAG {
-        fail .Malformed
-    }
-    let buf: [u8; 48] = [0u8; 48]
-    let n = s.len()
+priv struct Base {
+    lang: str,
+    script: str,
+    reg: str,
+    variants: Vec<str>,
+}
+
+priv struct Split {
+    base: Vec<str>,
+    ext: Vec<str>,
+}
+
+priv struct KV {
+    key: str,
+    text: str,
+}
+
+priv struct Two {
+    first: str,
+    second: str,
+}
+
+priv fn is_alpha(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn is_alnum(c: u8) -> bool {
+    is_alpha(c) || is_digit(c)
+}
+
+priv fn all_alpha(s: str) -> bool {
     let i: u64 = 0
-    while i < n {
-        let c = s.byte(i)
-        if c == 45 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) {
-            buf[i] = c
-        } else {
-            fail .Malformed
+    while i < s.len() {
+        if !is_alpha(s.byte(i)) {
+            return false
         }
         i += 1
     }
-    Locale { buf: buf, len: n.to_u8() }
+    true
 }
 
-/// Canonicalize a parsed locale (aliases, likely subtags, extension ordering).
-pub fn canonicalize(l: Locale) -> Locale {
-    l
+priv fn all_digits(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if !is_digit(s.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn all_alnum(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if !is_alnum(s.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn to_lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' {
+        c + 32
+    } else {
+        c
+    }
+}
+
+priv fn to_upper_byte(c: u8) -> u8 {
+    if c >= 'a' && c <= 'z' {
+        c - 32
+    } else {
+        c
+    }
+}
+
+priv fn lower_str(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        out.push_byte(to_lower_byte(s.byte(i)))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn upper_str(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        out.push_byte(to_upper_byte(s.byte(i)))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn title_str(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if i == 0 {
+            out.push_byte(to_upper_byte(c))
+        } else {
+            out.push_byte(to_lower_byte(c))
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn join_parts(parts: Vec<str>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48)
+    let i: u64 = 0
+    while i < parts.len() {
+        if i > 0 {
+            out.push_byte('-')
+        }
+        out.push_str(parts[i])
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn singleton_rank(s: str) -> u64 {
+    if s.len() == 0 {
+        return 0
+    }
+    let c = s.byte(0)
+    if c == 'x' {
+        200
+    } else {
+        c.to_u64()
+    }
+}
+
+priv fn ext_order(a: str, b: str) -> std.Ordering {
+    let ra = singleton_rank(a)
+    let rb = singleton_rank(b)
+    if ra < rb {
+        .Less
+    } else if ra > rb {
+        .Greater
+    } else {
+        std.text.cmp(a, b)
+    }
+}
+
+priv fn is_tfield_key(s: str) -> bool {
+    s.len() == 2 && is_digit(s.byte(1))
+}
+
+priv fn validate_u(content: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < content.len() {
+        let len = content[i].len()
+        if len < 2 || len > 8 || !all_alnum(content[i]) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn validate_t(content: Vec<str>) -> bool {
+    if content.len() == 0 {
+        return false
+    }
+    let i: u64 = 0
+    while i < content.len() {
+        if is_tfield_key(content[i]) {
+            if i + 1 >= content.len() {
+                return false
+            }
+            let v = content[i + 1]
+            if is_tfield_key(v) || v.len() < 3 || v.len() > 8 || !all_alnum(v) {
+                return false
+            }
+            i += 2
+        } else {
+            let t = content[i]
+            if t.len() == 1 || t.len() > 8 || !all_alnum(t) {
+                return false
+            }
+            i += 1
+        }
+    }
+    true
+}
+
+/// Parse a locale tag into its canonical form.
+pub fn parse(s: str) -> Locale fails { Error } {
+    if s.is_empty() {
+        fail .Malformed
+    }
+    if s.len() > MAX_TAG {
+        fail .TooLong
+    }
+    let n = s.len()
+    let starts: [u64; 32] = [0u64; 32]
+    let lens: [u64; 32] = [0u64; 32]
+    let count: u64 = 0
+    let pos: u64 = 0
+    while pos < n {
+        if s.byte(pos) == '-' {
+            fail .Malformed
+        }
+        let start = pos
+        while pos < n && s.byte(pos) != '-' {
+            let c = s.byte(pos)
+            if !is_alnum(c) {
+                fail .Malformed
+            }
+            pos += 1
+        }
+        let len = pos - start
+        if len == 0 || len > 8 || count >= 32 {
+            fail .Malformed
+        }
+        starts[count] = start
+        lens[count] = len
+        count += 1
+        if pos < n {
+            pos += 1
+            if pos == n {
+                fail .Malformed
+            }
+        }
+    }
+
+    let llen = lens[0]
+    if !((llen >= 2 && llen <= 3) || (llen >= 5 && llen <= 8)) {
+        fail .Malformed
+    }
+    let lang_tok = s[starts[0]..starts[0] + llen]
+    if !all_alpha(lang_tok) {
+        fail .Malformed
+    }
+
+    let idx: u64 = 1
+    let script_idx: u64 = 999
+    let region_idx: u64 = 999
+    if idx < count && lens[idx] == 4 && all_alpha(s[starts[idx]..starts[idx] + lens[idx]]) {
+        script_idx = idx
+        idx += 1
+    }
+    if idx < count {
+        let rl = lens[idx]
+        let rt = s[starts[idx]..starts[idx] + rl]
+        if (rl == 2 && all_alpha(rt)) || (rl == 3 && all_digits(rt)) {
+            region_idx = idx
+            idx += 1
+        }
+    }
+    let seen_variants: Vec<str> = []
+    while idx < count {
+        let l = lens[idx]
+        if l == 1 {
+            break
+        }
+        let tok = s[starts[idx]..starts[idx] + l]
+        let is_variant = (l >= 5 && l <= 8 && all_alnum(tok)) || (l == 4 && is_digit(tok.byte(0)) && all_alnum(tok))
+        if !is_variant {
+            fail .Malformed
+        }
+        let vk = lower_str(tok)
+        for sv in seen_variants {
+            if sv == vk {
+                fail .Malformed
+            }
+        }
+        seen_variants.push(vk)
+        idx += 1
+    }
+
+    let seen: u64 = 0
+    while idx < count {
+        if lens[idx] != 1 {
+            fail .Malformed
+        }
+        let sc = s.byte(starts[idx])
+        if !is_alnum(sc) {
+            fail .Malformed
+        }
+        let sc_l = to_lower_byte(sc)
+        idx += 1
+        if sc_l == 'x' {
+            if (seen & (1u64 << 35)) != 0 {
+                fail .Malformed
+            }
+            if idx >= count {
+                fail .Malformed
+            }
+            while idx < count {
+                let l = lens[idx]
+                if l < 1 || l > 8 {
+                    fail .Malformed
+                }
+                if !all_alnum(s[starts[idx]..starts[idx] + l]) {
+                    fail .Malformed
+                }
+                idx += 1
+            }
+            seen = seen | (1u64 << 35)
+            break
+        }
+        let bit: u64 = if is_digit(sc_l) {
+            sc_l.to_u64() - 48
+        } else {
+            sc_l.to_u64() - 97 + 10
+        }
+        if (seen & (1u64 << bit)) != 0 {
+            fail .Malformed
+        }
+        seen = seen | (1u64 << bit)
+        let cstart = idx
+        let min_len: u64 = if sc_l == 'u' || sc_l == 't' { 2 } else { 3 }
+        while idx < count && lens[idx] >= 2 {
+            let l = lens[idx]
+            if l > 8 || l < min_len || !all_alnum(s[starts[idx]..starts[idx] + l]) {
+                fail .Malformed
+            }
+            idx += 1
+        }
+        if idx == cstart {
+            fail .Malformed
+        }
+        let content: Vec<str> = []
+        let k = cstart
+        while k < idx {
+            content.push(s[starts[k]..starts[k] + lens[k]].clone())
+            k += 1
+        }
+        if sc_l == 'u' {
+            if !validate_u(content) {
+                fail .Malformed
+            }
+        } else if sc_l == 't' {
+            if !validate_t(content) {
+                fail .Malformed
+            }
+        }
+    }
+
+    let out: [u8; 48] = [0u8; 48]
+    let o: u64 = 0
+    let i: u64 = 0
+    while i < count {
+        let st = starts[i]
+        let l = lens[i]
+        let k: u64 = 0
+        while k < l {
+            let c = s.byte(st + k)
+            let nc = if i == script_idx && k == 0 {
+                to_upper_byte(c)
+            } else if i == region_idx {
+                to_upper_byte(c)
+            } else {
+                to_lower_byte(c)
+            }
+            out[o] = nc
+            o += 1
+            k += 1
+        }
+        if i + 1 < count {
+            out[o] = '-'
+            o += 1
+        }
+        i += 1
+    }
+    Locale { buf: out, len: n.to_u8() }
 }
 
 /// Return a rendered string of the canonical tag.
@@ -73,60 +428,862 @@ pub fn to_str(l: Locale) -> str {
     out.to_str() ?? ""
 }
 
+pub fn language(l: Locale) -> str {
+    let s = to_str(l)
+    if s.is_empty() {
+        return ""
+    }
+    let toks = s.split("-")
+    if toks.len() == 0 {
+        return ""
+    }
+    toks[0].clone()
+}
+
+pub fn script(l: Locale) -> str {
+    let s = to_str(l)
+    if s.is_empty() {
+        return ""
+    }
+    let toks = s.split("-")
+    if toks.len() > 1 && toks[1].len() == 4 && all_alpha(toks[1]) {
+        return toks[1].clone()
+    }
+    ""
+}
+
+pub fn r#region(l: Locale) -> str {
+    let s = to_str(l)
+    if s.is_empty() {
+        return ""
+    }
+    let toks = s.split("-")
+    let i: u64 = 1
+    if i < toks.len() && toks[i].len() == 4 && all_alpha(toks[i]) {
+        i += 1
+    }
+    if i < toks.len() {
+        let t = toks[i]
+        if (t.len() == 2 && all_alpha(t)) || (t.len() == 3 && all_digits(t)) {
+            return t.clone()
+        }
+    }
+    ""
+}
+
+priv fn unicode_key_index(toks: [str], key: str) -> u64 {
+    let i: u64 = 1
+    while i < toks.len() {
+        if toks[i].len() == 1 {
+            if toks[i] == "u" {
+                let j: u64 = i + 1
+                while j < toks.len() {
+                    if toks[j].len() == 1 {
+                        return 999
+                    }
+                    if toks[j].len() == 2 && toks[j] == key {
+                        return j
+                    }
+                    j += 1
+                }
+                return 999
+            }
+            if toks[i] == "x" {
+                return 999
+            }
+        }
+        i += 1
+    }
+    999
+}
+
+pub fn extension(l: Locale, key: str) -> str {
+    let s = to_str(l)
+    if s.is_empty() {
+        return ""
+    }
+    let toks = s.split("-")
+    let at = unicode_key_index(toks, key)
+    if at == 999 {
+        return ""
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24)
+    let j: u64 = at + 1
+    let first = true
+    while j < toks.len() {
+        if toks[j].len() >= 3 {
+            if !first {
+                out.push_byte('-')
+            }
+            out.push_str(toks[j])
+            first = false
+            j += 1
+        } else {
+            break
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn has_extension(l: Locale, key: str) -> bool {
+    let s = to_str(l)
+    if s.is_empty() {
+        return false
+    }
+    let toks = s.split("-")
+    unicode_key_index(toks, key) != 999
+}
+
+/// True when the locale's `-u-ca-` calendar is supported (or absent).
+/// ISO/Gregorian calendars (`gregory`, `iso8601`, `iso`) are accepted.
+pub fn check_calendar(l: Locale) -> bool {
+    let ca = extension(l, "ca")
+    ca.is_empty() || ca == "gregory" || ca == "iso8601" || ca == "iso"
+}
+
+/// Return `.Some(.UnsupportedCalendar)` when `-u-ca-` names a non-Gregorian calendar.
+pub fn require_calendar(l: Locale) -> Option<Error> {
+    if check_calendar(l) {
+        .None
+    } else {
+        .Some(.UnsupportedCalendar)
+    }
+}
+
+priv fn sorted_unique(mut xs: Vec<str>) -> Vec<str> {
+    xs.sort_by { a, b => std.text.cmp(a, b) }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < xs.len() {
+        if out.len() == 0 || out[out.len() - 1] != xs[i] {
+            out.push(xs[i].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn has_kv(items: [KV], key: str) -> bool {
+    for e in items {
+        if e.key == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn canonicalize_u(content: Vec<str>) -> Vec<str> {
+    let attrs: Vec<str> = []
+    let entries: Vec<KV> = []
+    let i: u64 = 0
+    while i < content.len() && content[i].len() >= 3 {
+        attrs.push(content[i].clone())
+        i += 1
+    }
+    while i < content.len() {
+        if content[i].len() != 2 {
+            i += 1
+            continue
+        }
+        let key = content[i].clone()
+        i += 1
+        let vals: Vec<str> = []
+        while i < content.len() && content[i].len() >= 3 {
+            vals.push(content[i].clone())
+            i += 1
+        }
+        if !has_kv(entries, key) {
+            let text: str = if vals.len() == 0 {
+                key.clone()
+            } else {
+                let pieces: Vec<str> = [key.clone()]
+                for v in vals {
+                    pieces.push(v.clone())
+                }
+                join_parts(pieces)
+            }
+            entries.push(KV { key: key, text: text })
+        }
+    }
+    let attrs_sorted = sorted_unique(mut attrs)
+    let out: Vec<str> = ["u"]
+    for a in attrs_sorted {
+        out.push(a.clone())
+    }
+    entries.sort_by { a, b => std.text.cmp(a.key, b.key) }
+    for e in entries {
+        out.push(e.text.clone())
+    }
+    out
+}
+
+priv fn canonicalize_t(content: Vec<str>) -> Vec<str> {
+    let tlang: Vec<str> = []
+    let entries: Vec<KV> = []
+    let i: u64 = 0
+    while i < content.len() && !is_tfield_key(content[i]) {
+        tlang.push(lower_str(content[i]))
+        i += 1
+    }
+    while i + 1 < content.len() {
+        let key = lower_str(content[i])
+        let val = lower_str(content[i + 1])
+        if !has_kv(entries, key) {
+            entries.push(KV { key: key.clone(), text: "${key}-${val}" })
+        }
+        i += 2
+    }
+    entries.sort_by { a, b => std.text.cmp(a.key, b.key) }
+    let out: Vec<str> = ["t"]
+    for t in tlang {
+        out.push(t.clone())
+    }
+    for e in entries {
+        out.push(e.text.clone())
+    }
+    out
+}
+
+priv fn parse_replacement(rep: str) -> Base {
+    let toks = rep.split("-")
+    if toks.len() == 0 {
+        return Base { lang: "und", script: "", reg: "", variants: [] }
+    }
+    let lang = lower_str(toks[0])
+    let script = ""
+    let reg = ""
+    let variants: Vec<str> = []
+    let i: u64 = 1
+    if i < toks.len() && toks[i].len() == 4 && all_alpha(toks[i]) {
+        script = title_str(toks[i])
+        i += 1
+    }
+    if i < toks.len() {
+        let t = toks[i]
+        if (t.len() == 2 && all_alpha(t)) || (t.len() == 3 && all_digits(t)) {
+            reg = upper_str(t)
+            i += 1
+        }
+    }
+    while i < toks.len() {
+        variants.push(lower_str(toks[i]))
+        i += 1
+    }
+    Base { lang: lang, script: script, reg: reg, variants: variants }
+}
+
+/// Canonicalize a parsed locale (aliases, canonical extension ordering).
+pub fn canonicalize(l: Locale) -> Locale {
+    if l.len == 0 {
+        return l
+    }
+    let s = to_str(l)
+    let toks = s.split("-")
+    if toks.len() == 0 {
+        return l
+    }
+    let base_end: u64 = toks.len()
+    let bi: u64 = 1
+    while bi < toks.len() {
+        if toks[bi].len() == 1 {
+            base_end = bi
+            break
+        }
+        bi += 1
+    }
+
+    let base_key = join_parts_lower(toks, base_end)
+    let mut_base = base_from_tokens(toks, base_end)
+    let full_alias = glotte.data.locale.language_alias(base_key)
+    if full_alias is .Some(rep) {
+        mut_base = parse_replacement(rep)
+    } else {
+        let guard: u64 = 0
+        while guard < 4 {
+            let al = glotte.data.locale.language_alias(lower_str(mut_base.lang))
+            let .Some(rep) = al else { break }
+            let rb = parse_replacement(rep)
+            let merged: Vec<str> = []
+            for v in rb.variants {
+                merged.push(v.clone())
+            }
+            for v in mut_base.variants {
+                merged.push(v.clone())
+            }
+            let nscript = if mut_base.script.is_empty() { rb.script } else { mut_base.script.clone() }
+            let nregion = if mut_base.reg.is_empty() { rb.reg } else { mut_base.reg.clone() }
+            mut_base = Base { lang: rb.lang, script: nscript, reg: nregion, variants: merged }
+        }
+    }
+
+    if !mut_base.script.is_empty() {
+        let sk = lower_str(mut_base.script)
+        if glotte.data.locale.script_alias(sk) is .Some(r) {
+            mut_base.script = title_str(r)
+        }
+    }
+    let rguard: u64 = 0
+    while rguard < 4 && !mut_base.reg.is_empty() {
+        let rk = upper_str(mut_base.reg)
+        if glotte.data.locale.territory_alias(rk) is .Some(r) {
+            let nr = upper_str(r)
+            if nr == rk {
+                break
+            }
+            mut_base.reg = nr
+        } else {
+            break
+        }
+    }
+    let mapped_vars: Vec<str> = []
+    for v in mut_base.variants {
+        let vl = lower_str(v)
+        let mapped = glotte.data.locale.variant_alias(vl) ?? vl
+        mapped_vars.push(lower_str(mapped))
+    }
+    mut_base.variants = sorted_unique(mut mapped_vars)
+
+    let parts: Vec<str> = []
+    if !mut_base.lang.is_empty() {
+        parts.push(mut_base.lang.clone())
+    }
+    if !mut_base.script.is_empty() {
+        parts.push(mut_base.script.clone())
+    }
+    if !mut_base.reg.is_empty() {
+        parts.push(mut_base.reg.clone())
+    }
+    for v in mut_base.variants {
+        parts.push(v.clone())
+    }
+
+    let exts: Vec<str> = []
+    let ei: u64 = base_end
+    while ei < toks.len() {
+        let singleton = lower_str(toks[ei])
+        if singleton == "x" {
+            let xtoks: Vec<str> = ["x"]
+            let k: u64 = ei + 1
+            while k < toks.len() {
+                xtoks.push(lower_str(toks[k]))
+                k += 1
+            }
+            exts.push(join_parts(xtoks))
+            break
+        }
+        let content: Vec<str> = []
+        let k: u64 = ei + 1
+        while k < toks.len() && toks[k].len() >= 2 {
+            content.push(lower_str(toks[k]))
+            k += 1
+        }
+        let etoks: Vec<str> = if singleton == "u" {
+            canonicalize_u(content)
+        } else if singleton == "t" {
+            canonicalize_t(content)
+        } else {
+            let g: Vec<str> = [singleton.clone()]
+            for c in content {
+                g.push(c.clone())
+            }
+            g
+        }
+        exts.push(join_parts(etoks))
+        ei = k
+    }
+    exts.sort_by { a, b => ext_order(a, b) }
+    for e in exts {
+        parts.push(e.clone())
+    }
+    let full = join_parts(parts)
+    if full.len() > MAX_TAG {
+        return l
+    }
+    let r = try parse(full)
+    let .Ok(out) = r else { return l }
+    out
+}
+
+priv fn join_parts_lower(toks: Vec<str>, end: u64) -> str {
+    let parts: Vec<str> = []
+    let i: u64 = 0
+    while i < end {
+        parts.push(lower_str(toks[i]))
+        i += 1
+    }
+    join_parts(parts)
+}
+
+priv fn base_from_tokens(toks: Vec<str>, end: u64) -> Base {
+    let lang = ""
+    let script = ""
+    let reg = ""
+    let variants: Vec<str> = []
+    if end == 0 {
+        return Base { lang: "und", script: "", reg: "", variants: variants }
+    }
+    lang = toks[0].clone()
+    let i: u64 = 1
+    if i < end && toks[i].len() == 4 && all_alpha(toks[i]) {
+        script = toks[i].clone()
+        i += 1
+    }
+    if i < end {
+        let t = toks[i]
+        if (t.len() == 2 && all_alpha(t)) || (t.len() == 3 && all_digits(t)) {
+            reg = t.clone()
+            i += 1
+        }
+    }
+    while i < end {
+        variants.push(toks[i].clone())
+        i += 1
+    }
+    Base { lang: lang, script: script, reg: reg, variants: variants }
+}
+
+priv fn split_locale(l: Locale) -> Split {
+    let s = to_str(l)
+    let toks = s.split("-")
+    let base_end: u64 = toks.len()
+    let i: u64 = 1
+    while i < toks.len() {
+        if toks[i].len() == 1 {
+            base_end = i
+            break
+        }
+        i += 1
+    }
+    let base: Vec<str> = []
+    let ext: Vec<str> = []
+    let k: u64 = 0
+    while k < toks.len() {
+        if k < base_end {
+            base.push(toks[k].clone())
+        } else {
+            ext.push(toks[k].clone())
+        }
+        k += 1
+    }
+    Split { base: base, ext: ext }
+}
+
+priv fn to_locale(b: Base, ext: Vec<str>) -> Locale {
+    let parts: Vec<str> = []
+    if !b.lang.is_empty() {
+        parts.push(b.lang.clone())
+    }
+    if !b.script.is_empty() {
+        parts.push(b.script.clone())
+    }
+    if !b.reg.is_empty() {
+        parts.push(b.reg.clone())
+    }
+    for v in b.variants {
+        parts.push(v.clone())
+    }
+    for e in ext {
+        parts.push(e.clone())
+    }
+    let full = join_parts(parts)
+    if full.is_empty() {
+        return root()
+    }
+    parse(full) catch {
+        _ => root()
+    }
+}
+
+/// Add likely script and region subtags.
+pub fn maximize(l: Locale) -> Locale {
+    if l.len == 0 {
+        return l
+    }
+    let sp = split_locale(l)
+    let b = base_from_tokens(sp.base, sp.base.len())
+    if b.lang.is_empty() {
+        return l
+    }
+    let lk = lookup_likely(b.lang, b.script, b.reg)
+    if b.script.is_empty() && !lk.first.is_empty() {
+        b.script = lk.first.clone()
+    }
+    if b.reg.is_empty() && !lk.second.is_empty() {
+        b.reg = lk.second.clone()
+    }
+    to_locale(b, sp.ext)
+}
+
+priv fn lookup_likely(lang: str, script: str, reg: str) -> Two {
+    let r: Option<str> = .None
+    if !script.is_empty() && !reg.is_empty() {
+        r = glotte.data.locale.likely("${lang}-${script}-${reg}")
+    }
+    if r is .None && !script.is_empty() {
+        r = glotte.data.locale.likely("${lang}-${script}")
+        if r is .None {
+            r = glotte.data.locale.likely("und-${script}")
+        }
+    }
+    if r is .None && !reg.is_empty() {
+        r = glotte.data.locale.likely("${lang}-${reg}")
+        if r is .None {
+            r = glotte.data.locale.likely("und-${reg}")
+        }
+    }
+    if r is .None && !lang.is_empty() {
+        r = glotte.data.locale.likely(lang)
+    }
+    if r is .None {
+        r = glotte.data.locale.likely("und")
+    }
+    let .Some(val) = r else { return Two { first: "", second: "" } }
+    let toks = val.split("-")
+    let ls = ""
+    let lr = ""
+    let i: u64 = 1
+    while i < toks.len() {
+        let t = toks[i]
+        if ls.is_empty() && t.len() == 4 && all_alpha(t) {
+            ls = t.clone()
+        } else if lr.is_empty() && ((t.len() == 2 && all_alpha(t)) || (t.len() == 3 && all_digits(t))) {
+            lr = t.clone()
+        }
+        i += 1
+    }
+    Two { first: ls, second: lr }
+}
+
+priv fn max_pair(lang: str, scr: str, reg: str) -> Two {
+    let parts: Vec<str> = [lang.clone()]
+    if !scr.is_empty() {
+        parts.push(scr.clone())
+    }
+    if !reg.is_empty() {
+        parts.push(reg.clone())
+    }
+    let tag = join_parts(parts)
+    let r = try parse(tag)
+    let .Ok(loc) = r else { return Two { first: "", second: "" } }
+    let m = maximize(loc)
+    let s1 = script(m)
+    let r1 = r#region(m)
+    Two { first: s1, second: r1 }
+}
+
+/// Remove redundant likely script and region subtags.
+pub fn minimize(l: Locale) -> Locale {
+    if l.len == 0 {
+        return l
+    }
+    let max = maximize(l)
+    let sp = split_locale(max)
+    let b = base_from_tokens(sp.base, sp.base.len())
+    if b.script.is_empty() {
+        return max
+    }
+    let ms = b.script.clone()
+    let mr = b.reg.clone()
+    let cur_script = b.script.clone()
+    let cur_region = b.reg.clone()
+    let t1 = max_pair(b.lang, cur_script, "")
+    if t1.first == ms && t1.second == mr {
+        cur_region = ""
+    }
+    let t2 = max_pair(b.lang, "", cur_region)
+    if t2.first == ms && t2.second == mr {
+        cur_script = ""
+    }
+    b.script = cur_script
+    b.reg = cur_region
+    to_locale(b, sp.ext)
+}
+
+priv fn parent_of(cur: Locale) -> Locale {
+    let s = to_str(cur)
+    if s.is_empty() {
+        return root()
+    }
+    let sp = split_locale(cur)
+    let base = sp.base
+    if base.len() == 0 {
+        return root()
+    }
+    if glotte.data.locale.parent(s) is .Some(par) {
+        if par == "und" {
+            return drop_script_or_last(base)
+        }
+        let r = try parse(par)
+        let .Ok(pl) = r else { return root() }
+        return pl
+    }
+    return drop_one(base)
+}
+
+priv fn drop_one(base: Vec<str>) -> Locale {
+    if base.len() <= 1 {
+        return root()
+    }
+    let cut: Vec<str> = []
+    let i: u64 = 0
+    while i + 1 < base.len() {
+        cut.push(base[i].clone())
+        i += 1
+    }
+    to_locale(base_from_tokens(cut, cut.len()), [])
+}
+
+priv fn drop_script_or_last(base: Vec<str>) -> Locale {
+    if base.len() <= 1 {
+        return root()
+    }
+    let cut: Vec<str> = [base[0].clone()]
+    let start: u64 = if base.len() > 1 && base[1].len() == 4 && all_alpha(base[1]) {
+        2
+    } else {
+        2
+    }
+    let i: u64 = start
+    while i < base.len() {
+        cut.push(base[i].clone())
+        i += 1
+    }
+    to_locale(base_from_tokens(cut, cut.len()), [])
+}
+
 /// Pre-resolved vertical fallback chain for a locale.
 pub fn chain(l: Locale) -> Vec<Locale> {
     let out: Vec<Locale> = []
-    out.push(l)
+    if l.len == 0 {
+        out.push(root())
+        return out
+    }
+    let c = canonicalize(l)
+    let sp = split_locale(c)
+    let start = to_locale(base_from_tokens(sp.base, sp.base.len()), [])
+    out.push(start)
+    let cur = start
+    let guard: u64 = 0
+    while guard < 16 {
+        if cur.len == 0 {
+            break
+        }
+        let par = parent_of(cur)
+        if equal(par, cur) {
+            break
+        }
+        out.push(par)
+        if par.len == 0 {
+            break
+        }
+        cur = par
+    }
     out
+}
+
+priv fn confidence_rank(c: Confidence) -> u64 {
+    match c {
+        .Exact => 4,
+        .High => 3,
+        .Moderate => 2,
+        .Low => 1,
+        .None => 0,
+    }
+}
+
+priv fn effective_script(l: Locale) -> str {
+    let sc = script(l)
+    if !sc.is_empty() {
+        return sc
+    }
+    let m = maximize(l)
+    script(m)
+}
+
+priv fn match_confidence(w: Locale, s: Locale, prefer_same_script: bool) -> Confidence {
+    let cw = canonicalize(w)
+    let cs = canonicalize(s)
+    if equal(cw, cs) {
+        return .Exact
+    }
+    let wl = language(cw)
+    let sl = language(cs)
+    if wl != sl {
+        return .None
+    }
+    let wsc = effective_script(cw)
+    let ssc = effective_script(cs)
+    let wr = r#region(cw)
+    let sr = r#region(cs)
+    let script_same = wsc == ssc
+    if script_same {
+        if wr == sr {
+            return .High
+        }
+        if wr.is_empty() || sr.is_empty() {
+            return .High
+        }
+        return .Moderate
+    }
+    if !prefer_same_script {
+        if wr == sr || wr.is_empty() || sr.is_empty() {
+            return .High
+        }
+        return .Moderate
+    }
+    .Low
+}
+
+/// Best match of desired locales against supported locales, honoring script preference.
+pub fn best_match_prefer(want: [Locale], supported: [Locale], prefer_same_script: bool) -> Match {
+    let best = root()
+    let best_c: Confidence = .None
+    let best_rank: u64 = 0
+    let wi: u64 = 0
+    while wi < want.len() {
+        let si: u64 = 0
+        while si < supported.len() {
+            let c = match_confidence(want[wi], supported[si], prefer_same_script)
+            let r = confidence_rank(c)
+            if r > best_rank {
+                best = supported[si]
+                best_c = c
+                best_rank = r
+            }
+            si += 1
+        }
+        wi += 1
+    }
+    Match { locale: best, confidence: best_c }
+}
+
+/// Best match of desired locales against supported locales.
+pub fn best_match(want: [Locale], supported: [Locale]) -> Match {
+    best_match_prefer(want, supported, true)
+}
+
+priv fn parse_q_value(param: str) -> Option<u64> {
+    let n = param.len()
+    if n == 0 {
+        return .None
+    }
+    let c0 = param.byte(0)
+    if c0 == '0' {
+        if n == 1 {
+            return .Some(0)
+        }
+        if param.byte(1) != '.' {
+            return .None
+        }
+        let digits = n - 2
+        if digits == 0 || digits > 3 {
+            return .None
+        }
+        let val: u64 = 0
+        let k: u64 = 0
+        while k < digits {
+            let c = param.byte(2 + k)
+            if !is_digit(c) {
+                return .None
+            }
+            val = val * 10 + (c - '0').to_u64()
+            k += 1
+        }
+        let scaled = if digits == 1 {
+            val * 100
+        } else if digits == 2 {
+            val * 10
+        } else {
+            val
+        }
+        return .Some(scaled)
+    }
+    if c0 == '1' {
+        if n == 1 {
+            return .Some(1000)
+        }
+        if param.byte(1) != '.' {
+            return .None
+        }
+        let digits = n - 2
+        if digits == 0 || digits > 3 {
+            return .None
+        }
+        let k: u64 = 0
+        while k < digits {
+            if param.byte(2 + k) != '0' {
+                return .None
+            }
+            k += 1
+        }
+        return .Some(1000)
+    }
+    .None
 }
 
 /// Pick the best supported locale for an Accept-Language header.
 pub fn match_accept(header: str, supported: [Locale]) -> Locale {
-    let best: Locale = root()
+    let best = root()
     let best_q: u64 = 0
-    let best_i: u64 = supported.len()
+    let found = false
     for part in header.split(",") {
         let pieces = part.split(";")
         if pieces.len() == 0 {
             continue
         }
         let tag = pieces[0].trim()
+        if tag.is_empty() {
+            continue
+        }
         let q: u64 = 1000
+        let valid = true
         let j: u64 = 1
         while j < pieces.len() {
             let p = pieces[j].trim()
-            if p.starts_with("q=") {
-                let v = p[2..p.len()]
-                let parsed = std.num.parse_u64(v) ?? 1000
-                q = if parsed > 1000 { 1000 } else { parsed }
+            if p.len() >= 2 && (p.byte(0) == 'q' || p.byte(0) == 'Q') && p.byte(1) == '=' {
+                let qv = parse_q_value(p[2..p.len()].trim())
+                if qv is .Some(v) {
+                    q = v
+                } else {
+                    valid = false
+                }
             }
             j += 1
         }
-        let loc = parse(tag) ?? root()
+        if !valid || q == 0 {
+            continue
+        }
+        if tag == "*" {
+            if supported.len() == 0 {
+                continue
+            }
+            if q > best_q {
+                best = supported[0]
+                best_q = q
+                found = true
+            }
+            continue
+        }
+        let parsed = try parse(tag)
+        if parsed.is_err() {
+            continue
+        }
+        let .Ok(loc) = parsed else { continue }
         let m = best_match([loc], supported)
-        if m.confidence != .None && q > best_q {
+        if m.confidence == .None {
+            continue
+        }
+        if q > best_q {
             best = m.locale
             best_q = q
+            found = true
         }
     }
-    best
-}
-
-/// Best match of desired locales against supported locales.
-pub fn best_match(want: [Locale], supported: [Locale]) -> Match {
-    let i: u64 = 0
-    while i < want.len() {
-        let w = want[i]
-        let j: u64 = 0
-        while j < supported.len() {
-            if supported[j].len == w.len && equal(supported[j], w) {
-                return Match { locale: supported[j], confidence: .Exact }
-            }
-            j += 1
-        }
-        i += 1
+    if found {
+        best
+    } else {
+        root()
     }
-    Match { locale: root(), confidence: .None }
 }
 
 /// Compare two locales byte-for-byte.

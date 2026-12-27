@@ -1,0 +1,355 @@
+namespace glotte.date
+
+priv fn loc(tag: str) -> glotte.locale.Locale {
+    glotte.locale.parse(tag) ?? glotte.locale.root()
+}
+
+priv fn d() -> std.time.Date {
+    std.time.date(2026, 12, 27) ?? std.time.civil_from_days(0)
+}
+
+priv fn fmt(tag: str, style: DateStyle) -> str {
+    let out = std.bytes.Bytes.new()
+    format(d(), loc(tag), style, mut out)
+    out.to_str() ?? ""
+}
+
+priv fn skel(tag: str, skeleton: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let ok = format_skeleton(d(), loc(tag), skeleton, mut out)
+    if !ok {
+        return "!miss"
+    }
+    out.to_str() ?? ""
+}
+
+priv fn skel_time(tag: str, skeleton: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let dt = std.time.DateTime { date: d(), time: std.time.TimeOfDay { hour: 14, minute: 5, second: 0, nano: 0 } }
+    let ok = format_skeleton_time(dt, loc(tag), skeleton, mut out)
+    if !ok {
+        return "!miss"
+    }
+    out.to_str() ?? ""
+}
+
+priv fn rel(delta: i64, unit: RelativeUnit, tag: str) -> str {
+    let out = std.bytes.Bytes.new()
+    format_relative(delta, unit, loc(tag), mut out)
+    out.to_str() ?? ""
+}
+
+test "en date styles" {
+    assert fmt("en", .Full) == "Sunday, December 27, 2026"
+    assert fmt("en", .Long) == "December 27, 2026"
+    assert fmt("en", .Medium) == "Dec 27, 2026"
+    assert fmt("en", .Short) == "12/27/26"
+}
+
+test "fr date styles" {
+    assert fmt("fr", .Full) == "dimanche 27 décembre 2026"
+    assert fmt("fr", .Long) == "27 décembre 2026"
+    assert fmt("fr", .Medium) == "27 déc. 2026"
+    assert fmt("fr", .Short) == "27/12/2026"
+}
+
+test "ar date styles" {
+    assert fmt("ar", .Full) == "الأحد، 27 ديسمبر 2026"
+    assert fmt("ar", .Long) == "27 ديسمبر 2026"
+    assert fmt("ar", .Medium) == "27‏/12‏/2026"
+    assert fmt("ar", .Short) == "27‏/12‏/2026"
+}
+
+test "ja date styles" {
+    assert fmt("ja", .Full) == "2026年12月27日日曜日"
+    assert fmt("ja", .Long) == "2026年12月27日"
+    assert fmt("ja", .Medium) == "2026/12/27"
+    assert fmt("ja", .Short) == "2026/12/27"
+}
+
+test "ru date styles" {
+    assert fmt("ru", .Full) == "воскресенье, 27 декабря 2026 г."
+    assert fmt("ru", .Long) == "27 декабря 2026 г."
+    assert fmt("ru", .Medium) == "27 дек. 2026 г."
+    assert fmt("ru", .Short) == "27.12.2026"
+}
+
+test "skeletons en" {
+    assert skel("en", "yMMMd") == "Dec 27, 2026"
+    assert skel("en", "yMMMEd") == "Sun, Dec 27, 2026"
+    assert skel("en", "yMd") == "12/27/2026"
+    assert skel("en", "MMMEd") == "Sun, Dec 27"
+    assert skel("en", "yMMM") == "Dec 2026"
+}
+
+test "skeletons fr" {
+    assert skel("fr", "yMMMd") == "27 déc. 2026"
+    assert skel("fr", "yMMMEd") == "dim. 27 déc. 2026"
+    assert skel("fr", "yMd") == "27/12/2026"
+    assert skel("fr", "MMMEd") == "dim. 27 déc."
+    assert skel("fr", "yMMM") == "déc. 2026"
+}
+
+test "skeletons ar" {
+    assert skel("ar", "yMMMd") == "27 ديسمبر 2026"
+    assert skel("ar", "yMMMEd") == "الأحد، 27 ديسمبر 2026"
+    assert skel("ar", "yMd") == "27‏/12‏/2026"
+    assert skel("ar", "MMMEd") == "الأحد، 27 ديسمبر"
+    assert skel("ar", "yMMM") == "ديسمبر 2026"
+}
+
+test "skeletons ja" {
+    assert skel("ja", "yMMMd") == "2026年12月27日"
+    assert skel("ja", "yMMMEd") == "2026年12月27日(日)"
+    assert skel("ja", "yMd") == "2026/12/27"
+    assert skel("ja", "MMMEd") == "12月27日(日)"
+    assert skel("ja", "yMMM") == "2026年12月"
+}
+
+test "skeletons ru" {
+    assert skel("ru", "yMMMd") == "27 дек. 2026 г."
+    assert skel("ru", "yMMMEd") == "вс, 27 дек. 2026 г."
+    assert skel("ru", "yMd") == "27.12.2026"
+    assert skel("ru", "MMMEd") == "вс, 27 дек."
+    assert skel("ru", "yMMM") == "дек. 2026 г."
+}
+
+test "time skeleton Hm" {
+    assert skel_time("en", "Hm") == "14:05"
+    assert skel_time("fr", "Hm") == "14:05"
+    assert skel_time("ar", "Hm") == "14:05"
+    assert skel_time("ja", "Hm") == "14:05"
+    assert skel_time("ru", "Hm") == "14:05"
+}
+
+test "unknown skeleton misses" {
+    let out = std.bytes.Bytes.new()
+    let ok = format_skeleton(d(), loc("en"), "noSuchSkeleton", mut out)
+    assert !ok
+    assert out.len() == 0
+}
+
+test "relative en" {
+    assert rel(-3, .Day, "en") == "3 days ago"
+    assert rel(1, .Day, "en") == "in 1 day"
+    assert rel(0, .Day, "en") == "today"
+    assert rel(-5, .Month, "en") == "5 months ago"
+    assert rel(2, .Year, "en") == "in 2 years"
+}
+
+test "relative fr" {
+    assert rel(-3, .Day, "fr") == "il y a 3 jours"
+    assert rel(1, .Day, "fr") == "dans 1 jour"
+    assert rel(0, .Day, "fr") == "aujourd’hui"
+    assert rel(2, .Month, "fr") == "dans 2 mois"
+}
+
+test "relative ar" {
+    assert rel(-3, .Day, "ar") == "قبل 3 أيام"
+    assert rel(1, .Day, "ar") == "خلال يوم واحد"
+    assert rel(2, .Day, "ar") == "خلال يومين"
+    assert rel(0, .Day, "ar") == "اليوم"
+    assert rel(-11, .Day, "ar") == "قبل 11 يومًا"
+    assert rel(-100, .Day, "ar") == "قبل 100 يوم"
+}
+
+test "relative ja" {
+    assert rel(-3, .Day, "ja") == "3 日前"
+    assert rel(1, .Day, "ja") == "1 日後"
+    assert rel(0, .Day, "ja") == "今日"
+    assert rel(2, .Month, "ja") == "2 か月後"
+}
+
+test "relative ru" {
+    assert rel(-3, .Day, "ru") == "3 дня назад"
+    assert rel(1, .Day, "ru") == "через 1 день"
+    assert rel(-5, .Day, "ru") == "5 дней назад"
+    assert rel(0, .Day, "ru") == "сегодня"
+    assert rel(2, .Month, "ru") == "через 2 месяца"
+    assert rel(5, .Year, "ru") == "через 5 лет"
+}
+
+priv fn dt(y: i32, m: u8, day: u8) -> std.time.Date {
+    std.time.date(y, std.time.Month(m), std.time.Day(day)) ?? std.time.civil_from_days(0)
+}
+
+priv fn iv_skel(tag: str, skeleton: str, start: std.time.Date, end: std.time.Date) -> str {
+    let out = std.bytes.Bytes.new()
+    let ok = format_skeleton_interval(start, end, loc(tag), skeleton, mut out)
+    if !ok {
+        return "!miss"
+    }
+    out.to_str() ?? ""
+}
+
+priv fn iv_style(tag: str, style: DateStyle, start: std.time.Date, end: std.time.Date) -> str {
+    let out = std.bytes.Bytes.new()
+    let ok = format_interval(start, end, loc(tag), style, mut out)
+    if !ok {
+        return "!miss"
+    }
+    out.to_str() ?? ""
+}
+
+priv fn fmt_time(tag: str, skeleton: str, hour: u8, minute: u8, second: u8) -> str {
+    let out = std.bytes.Bytes.new()
+    let when = std.time.DateTime { date: d(), time: std.time.TimeOfDay { hour: std.time.Hour(hour), minute: std.time.Minute(minute), second: std.time.Second(second), nano: 0 } }
+    let ok = format_time(when, loc(tag), skeleton, mut out)
+    if !ok {
+        return "!miss"
+    }
+    out.to_str() ?? ""
+}
+
+test "interval yMMMd day" {
+    let s = dt(2026, 12, 27)
+    let e = dt(2026, 12, 28)
+    assert iv_skel("en", "yMMMd", s, e) == "Dec 27 – 28, 2026"
+    assert iv_skel("fr", "yMMMd", s, e) == "27–28 déc. 2026"
+    assert iv_skel("ar", "yMMMd", s, e) == "27–28 ديسمبر 2026"
+    assert iv_skel("ja", "yMMMd", s, e) == "2026年12月27日～28日"
+    assert iv_skel("ru", "yMMMd", s, e) == "27—28 дек. 2026 г."
+}
+
+test "interval yMMMd month" {
+    let s = dt(2026, 11, 27)
+    let e = dt(2026, 12, 28)
+    assert iv_skel("en", "yMMMd", s, e) == "Nov 27 – Dec 28, 2026"
+    assert iv_skel("fr", "yMMMd", s, e) == "27 nov. – 28 déc. 2026"
+    assert iv_skel("ar", "yMMMd", s, e) == "27 نوفمبر – 28 ديسمبر 2026"
+    assert iv_skel("ja", "yMMMd", s, e) == "2026年11月27日～12月28日"
+    assert iv_skel("ru", "yMMMd", s, e) == "27 нояб. — 28 дек. 2026 г."
+}
+
+test "interval yMMMd year" {
+    let s = dt(2026, 12, 27)
+    let e = dt(2027, 1, 5)
+    assert iv_skel("en", "yMMMd", s, e) == "Dec 27, 2026 – Jan 5, 2027"
+    assert iv_skel("fr", "yMMMd", s, e) == "27 déc. 2026 – 5 janv. 2027"
+    assert iv_skel("ar", "yMMMd", s, e) == "27 ديسمبر 2026 – 5 يناير 2027"
+    assert iv_skel("ja", "yMMMd", s, e) == "2026年12月27日～2027年1月5日"
+    assert iv_skel("ru", "yMMMd", s, e) == "27 дек. 2026 г. — 5 янв. 2027 г."
+}
+
+test "interval yMd day and year" {
+    let day_s = dt(2026, 12, 27)
+    let day_e = dt(2026, 12, 28)
+    let year_s = dt(2026, 12, 27)
+    let year_e = dt(2027, 1, 5)
+    assert iv_skel("en", "yMd", day_s, day_e) == "12/27/2026 – 12/28/2026"
+    assert iv_skel("fr", "yMd", day_s, day_e) == "27/12/2026 – 28/12/2026"
+    assert iv_skel("ar", "yMd", day_s, day_e) == "27‏/12‏/2026 – 28‏/12‏/2026"
+    assert iv_skel("ja", "yMd", day_s, day_e) == "2026/12/27～2026/12/28"
+    assert iv_skel("ru", "yMd", day_s, day_e) == "27.12.2026—28.12.2026"
+    assert iv_skel("en", "yMd", year_s, year_e) == "12/27/2026 – 1/5/2027"
+    assert iv_skel("fr", "yMd", year_s, year_e) == "27/12/2026 – 05/01/2027"
+    assert iv_skel("ar", "yMd", year_s, year_e) == "27‏/12‏/2026 – 5‏/1‏/2027"
+    assert iv_skel("ja", "yMd", year_s, year_e) == "2026/12/27～2027/01/05"
+    assert iv_skel("ru", "yMd", year_s, year_e) == "27.12.2026—05.01.2027"
+}
+
+test "interval date styles" {
+    let s = dt(2026, 12, 27)
+    let e = dt(2026, 12, 28)
+    assert iv_style("en", .Medium, s, e) == "Dec 27 – 28, 2026"
+    assert iv_style("fr", .Medium, s, e) == "27–28 déc. 2026"
+    assert iv_style("ar", .Medium, s, e) == "27–28 ديسمبر 2026"
+    assert iv_style("ja", .Medium, s, e) == "2026年12月27日～28日"
+    assert iv_style("ru", .Medium, s, e) == "27—28 дек. 2026 г."
+    assert iv_style("en", .Short, s, e) == "12/27/2026 – 12/28/2026"
+    assert iv_style("fr", .Short, s, e) == "27/12/2026 – 28/12/2026"
+    assert iv_style("ar", .Short, s, e) == "27‏/12‏/2026 – 28‏/12‏/2026"
+    assert iv_style("ja", .Short, s, e) == "2026/12/27～2026/12/28"
+    assert iv_style("ru", .Short, s, e) == "27.12.2026—28.12.2026"
+    assert iv_style("en", .Full, s, e) == "Sunday, December 27, 2026 – Monday, December 28, 2026"
+    assert iv_style("fr", .Full, s, e) == "dimanche 27 décembre 2026 – lundi 28 décembre 2026"
+    assert iv_style("ar", .Full, s, e) == "الأحد، 27 ديسمبر 2026 – الاثنين، 28 ديسمبر 2026"
+    assert iv_style("ja", .Full, s, e) == "2026年12月27日日曜日～2026年12月28日月曜日"
+    assert iv_style("ru", .Full, s, e) == "воскресенье, 27 декабря 2026 г. — понедельник, 28 декабря 2026 г."
+    assert iv_style("en", .Long, s, e) == "December 27, 2026 – December 28, 2026"
+    assert iv_style("fr", .Long, s, e) == "27 décembre 2026 – 28 décembre 2026"
+    assert iv_style("ar", .Long, s, e) == "27 ديسمبر 2026 – 28 ديسمبر 2026"
+    assert iv_style("ja", .Long, s, e) == "2026年12月27日～2026年12月28日"
+    assert iv_style("ru", .Long, s, e) == "27 декабря 2026 г. — 28 декабря 2026 г."
+}
+
+test "interval same date is single date" {
+    let s = dt(2026, 12, 27)
+    assert iv_skel("en", "yMMMd", s, s) == "Dec 27, 2026"
+    assert iv_style("fr", .Medium, s, s) == "27 déc. 2026"
+    assert iv_style("ja", .Short, s, s) == "2026/12/27"
+}
+
+test "interval fallback when field missing" {
+    let s = dt(2026, 12, 27)
+    let e = dt(2026, 12, 28)
+    let year_e = dt(2027, 1, 5)
+    assert iv_skel("en", "MMMd", s, e) == "Dec 27 – 28"
+    assert iv_skel("fr", "MMMd", s, e) == "27–28 déc."
+    assert iv_skel("ar", "MMMd", s, e) == "27–28 ديسمبر"
+    assert iv_skel("ja", "MMMd", s, e) == "12月27日～28日"
+    assert iv_skel("ru", "MMMd", s, e) == "27—28 дек."
+    assert iv_skel("en", "MMMd", s, year_e) == "Dec 27 – Jan 5"
+    assert iv_skel("fr", "MMMd", s, year_e) == "27 déc. – 5 janv."
+    assert iv_skel("ar", "MMMd", s, year_e) == "27 ديسمبر – 5 يناير"
+    assert iv_skel("ja", "MMMd", s, year_e) == "12月27日～1月5日"
+    assert iv_skel("ru", "MMMd", s, year_e) == "27 дек. — 5 янв."
+}
+
+test "interval unknown skeleton" {
+    let out = std.bytes.Bytes.new()
+    let ok = format_skeleton_interval(dt(2026, 12, 27), dt(2026, 12, 28), loc("en"), "noSuchSkeleton", mut out)
+    assert !ok
+    assert out.len() == 0
+}
+
+test "time skeletons" {
+    assert fmt_time("en", "Hm", 14, 5, 0) == "14:05"
+    assert fmt_time("en", "Hms", 14, 5, 0) == "14:05:00"
+    assert fmt_time("en", "hm", 14, 5, 0) == "2:05 PM"
+    assert fmt_time("en", "hms", 14, 5, 0) == "2:05:00 PM"
+    assert fmt_time("en", "Hmv", 14, 5, 0) == "14:05"
+    assert fmt_time("fr", "Hm", 14, 5, 0) == "14:05"
+    assert fmt_time("fr", "Hms", 14, 5, 0) == "14:05:00"
+    assert fmt_time("fr", "hm", 14, 5, 0) == "2:05 PM"
+    assert fmt_time("fr", "hms", 14, 5, 0) == "2:05:00 PM"
+    assert fmt_time("fr", "Hmv", 14, 5, 0) == "14:05"
+    assert fmt_time("ar", "Hm", 14, 5, 0) == "14:05"
+    assert fmt_time("ar", "Hms", 14, 5, 0) == "14:05:00"
+    assert fmt_time("ar", "hm", 14, 5, 0) == "2:05 م"
+    assert fmt_time("ar", "hms", 14, 5, 0) == "2:05:00 م"
+    assert fmt_time("ar", "Hmv", 14, 5, 0) == "14:05"
+    assert fmt_time("ja", "Hm", 14, 5, 0) == "14:05"
+    assert fmt_time("ja", "Hms", 14, 5, 0) == "14:05:00"
+    assert fmt_time("ja", "hm", 14, 5, 0) == "午後2:05"
+    assert fmt_time("ja", "hms", 14, 5, 0) == "午後2:05:00"
+    assert fmt_time("ja", "Hmv", 14, 5, 0) == "14:05"
+    assert fmt_time("ru", "Hm", 14, 5, 0) == "14:05"
+    assert fmt_time("ru", "Hms", 14, 5, 0) == "14:05:00"
+    assert fmt_time("ru", "hm", 14, 5, 0) == "2:05 PM"
+    assert fmt_time("ru", "hms", 14, 5, 0) == "2:05:00 PM"
+    assert fmt_time("ru", "Hmv", 14, 5, 0) == "14:05"
+}
+
+test "time hour cycle overrides" {
+    assert fmt_time("en-u-hc-h12", "Hm", 14, 5, 0) == "2:05 PM"
+    assert fmt_time("en-u-hc-h23", "hm", 14, 5, 0) == "14:05"
+    assert fmt_time("en-u-hc-h11", "Hm", 14, 5, 0) == "02:05 PM"
+    assert fmt_time("en-u-hc-h24", "Hm", 14, 5, 0) == "14:05"
+    assert fmt_time("fr-u-hc-h12", "Hm", 14, 5, 0) == "2:05 PM"
+    assert fmt_time("ja-u-hc-h12", "Hm", 14, 5, 0) == "午後2:05"
+    assert fmt_time("ar-u-hc-h12", "Hm", 14, 5, 0) == "2:05 م"
+    assert fmt_time("ru-u-hc-h12", "Hm", 14, 5, 0) == "2:05 PM"
+    assert fmt_time("en-u-hc-h23", "Hmv", 14, 5, 0) == "14:05"
+    assert fmt_time("en-u-hc-h24", "Hm", 0, 5, 0) == "24:05"
+    assert fmt_time("en-u-hc-h11", "Hm", 0, 5, 0) == "00:05 AM"
+    assert fmt_time("en-u-hc-h12", "Hm", 0, 5, 0) == "12:05 AM"
+}
+
+test "time unknown skeleton" {
+    let out = std.bytes.Bytes.new()
+    let when = std.time.DateTime { date: d(), time: std.time.TimeOfDay { hour: 14, minute: 5, second: 0, nano: 0 } }
+    let ok = format_time(when, loc("en"), "noSuchSkeleton", mut out)
+    assert !ok
+    assert out.len() == 0
+}

@@ -1,0 +1,821 @@
+namespace glotte.plural
+
+@derive(Copy, std.Eq)
+priv enum RefError {
+    ExpectedOperator,
+    ExpectedAndCondition,
+    ExpectedRelation,
+    ExpectedOperand,
+    ExpectedValue,
+}
+
+@derive(Copy) priv enum RefOutcome {
+    Good(bool),
+    Bad(RefError),
+}
+
+@derive(Copy)
+priv struct CTok {
+    kind: u8,
+    lo: u64,
+    hi: u64,
+    num: u64,
+}
+
+priv struct RefRule {
+    cat: u8,
+    src: str,
+    toks: Vec<CTok>,
+}
+
+@derive(Copy)
+priv struct COpsVal {
+    num: u64,
+    frac: bool,
+}
+
+priv fn cf_loc(tag: str) -> glotte.locale.Locale {
+    glotte.locale.parse(tag) ?? glotte.locale.root()
+}
+
+priv fn cf_error_name(e: RefError) -> str {
+    match e {
+        .ExpectedOperator => "ExpectedOperator",
+        .ExpectedAndCondition => "ExpectedAndCondition",
+        .ExpectedRelation => "ExpectedRelation",
+        .ExpectedOperand => "ExpectedOperand",
+        .ExpectedValue => "ExpectedValue",
+    }
+}
+
+priv fn cf_cat_code(c: Category) -> u8 {
+    match c {
+        .Zero => 0,
+        .One => 1,
+        .Two => 2,
+        .Few => 3,
+        .Many => 4,
+        .Other => 5,
+    }
+}
+
+priv fn cf_category_bit(name: str) -> u32 {
+    if name == "zero" {
+        return 1
+    }
+    if name == "one" {
+        return 2
+    }
+    if name == "two" {
+        return 4
+    }
+    if name == "few" {
+        return 8
+    }
+    if name == "many" {
+        return 16
+    }
+    32
+}
+
+priv fn cf_read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    std.bytes.of_str(text)
+}
+
+priv fn cf_is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn cf_is_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn cf_lex(src: str) -> Vec<CTok> {
+    let out: Vec<CTok> = []
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let b = src.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            i += 1
+            continue
+        }
+        if b == 64 {
+            break
+        }
+        if cf_is_digit(b) {
+            let j = i
+            let v: u64 = 0
+            while j < n && cf_is_digit(src.byte(j)) {
+                v = v * 10 + (src.byte(j) - 48).to_u64()
+                j += 1
+            }
+            out.push(CTok { kind: 1, lo: i, hi: j, num: v })
+            i = j
+            continue
+        }
+        if cf_is_alpha(b) {
+            let j = i + 1
+            while j < n && cf_is_alpha(src.byte(j)) {
+                j += 1
+            }
+            out.push(CTok { kind: 0, lo: i, hi: j, num: 0 })
+            i = j
+            continue
+        }
+        if i + 1 < n {
+            let next = src.byte(i + 1)
+            if (b == 33 && next == 61) || (b == 46 && next == 46) {
+                out.push(CTok { kind: 2, lo: i, hi: i + 2, num: 0 })
+                i += 2
+                continue
+            }
+        }
+        out.push(CTok { kind: 2, lo: i, hi: i + 1, num: 0 })
+        i += 1
+    }
+    out
+}
+
+priv fn cf_tok_is(src: str, t: CTok, word: str) -> bool {
+    let len = t.hi - t.lo
+    if len != word.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < len {
+        if src.byte(t.lo + i) != word.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn cf_operand_id(src: str, t: CTok) -> i8 {
+    if t.kind != 0 {
+        return -1
+    }
+    if cf_tok_is(src, t, "n") {
+        return 0
+    }
+    if cf_tok_is(src, t, "i") {
+        return 1
+    }
+    if cf_tok_is(src, t, "v") {
+        return 2
+    }
+    if cf_tok_is(src, t, "w") {
+        return 3
+    }
+    if cf_tok_is(src, t, "f") {
+        return 4
+    }
+    if cf_tok_is(src, t, "t") {
+        return 5
+    }
+    if cf_tok_is(src, t, "e") || cf_tok_is(src, t, "c") {
+        return 6
+    }
+    -1
+}
+
+priv fn cf_digits_value(digits: [u8; 32], len: u8) -> u64 {
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < len.to_u64() {
+        v = v * 10 + digits[i].to_u64()
+        i += 1
+    }
+    v
+}
+
+priv fn cf_u64_digits(value: u64, mut out: [u8; 32]) -> u64 {
+    if value == 0 {
+        out[0] = 0
+        return 1
+    }
+    let tmp: [u8; 32] = [0u8; 32]
+    let x = value
+    let count: u64 = 0
+    while x > 0 {
+        tmp[count] = (x % 10).to_u8()
+        x = x / 10
+        count += 1
+    }
+    let i: u64 = 0
+    while i < count {
+        out[i] = tmp[count - 1 - i]
+        i += 1
+    }
+    count
+}
+
+priv fn cf_operand_value(ops: Operands, id: u8) -> COpsVal {
+    if id == 0 {
+        return COpsVal { num: cf_digits_value(ops.i_digits, ops.i_len), frac: !ops.f_zero }
+    }
+    if id == 1 {
+        return COpsVal { num: cf_digits_value(ops.i_digits, ops.i_len), frac: false }
+    }
+    if id == 2 {
+        return COpsVal { num: ops.v.to_u64(), frac: false }
+    }
+    if id == 3 {
+        return COpsVal { num: ops.w.to_u64(), frac: false }
+    }
+    if id == 4 {
+        return COpsVal { num: cf_digits_value(ops.f_digits, ops.f_len), frac: false }
+    }
+    if id == 5 {
+        return COpsVal { num: cf_digits_value(ops.t_digits, ops.t_len), frac: false }
+    }
+    COpsVal { num: ops.e.to_u64(), frac: false }
+}
+
+priv fn cf_eval_relation(
+    src: str,
+    toks: [CTok],
+    mut pos: u64,
+    ops: Operands,
+) -> bool fails { RefError } {
+    let neg = false
+    if pos < toks.len() && toks[pos].kind == 0 && cf_tok_is(src, toks[pos], "not") {
+        if pos + 1 < toks.len() && cf_operand_id(src, toks[pos + 1]) >= 0 {
+            neg = true
+            pos += 1
+        }
+    }
+    if pos >= toks.len() {
+        fail .ExpectedOperand
+    }
+    let opid = cf_operand_id(src, toks[pos])
+    if opid < 0 {
+        fail .ExpectedOperand
+    }
+    pos += 1
+    let has_mod = false
+    let divisor: u64 = 0
+    if pos < toks.len() && toks[pos].kind == 2 && cf_tok_is(src, toks[pos], "%") {
+        pos += 1
+        if pos >= toks.len() || toks[pos].kind != 1 {
+            fail .ExpectedValue
+        }
+        has_mod = true
+        divisor = toks[pos].num
+        pos += 1
+    }
+    if pos >= toks.len() {
+        fail .ExpectedOperator
+    }
+    let rel: i8 = -1
+    let t = toks[pos]
+    if t.kind == 2 {
+        if cf_tok_is(src, t, "=") {
+            rel = 0
+            pos += 1
+        } else if cf_tok_is(src, t, "!=") {
+            rel = 1
+            pos += 1
+        } else {
+            fail .ExpectedOperator
+        }
+    } else if t.kind == 0 {
+        if cf_tok_is(src, t, "in") {
+            rel = 0
+            pos += 1
+        } else if cf_tok_is(src, t, "within") {
+            rel = 2
+            pos += 1
+        } else if cf_tok_is(src, t, "is") {
+            pos += 1
+            rel = 0
+            if pos < toks.len() && toks[pos].kind == 0 && cf_tok_is(src, toks[pos], "not") {
+                rel = 1
+                pos += 1
+            }
+        } else if cf_tok_is(src, t, "not") {
+            pos += 1
+            if pos >= toks.len() || toks[pos].kind != 0 {
+                fail .ExpectedOperator
+            }
+            if cf_tok_is(src, toks[pos], "in") {
+                rel = 1
+                pos += 1
+            } else if cf_tok_is(src, toks[pos], "within") {
+                rel = 3
+                pos += 1
+            } else {
+                fail .ExpectedOperator
+            }
+        } else {
+            fail .ExpectedOperator
+        }
+    } else {
+        fail .ExpectedOperator
+    }
+    let rkind = if neg {
+        if rel == 0 {
+            1
+        } else if rel == 1 {
+            0
+        } else if rel == 2 {
+            3
+        } else {
+            2
+        }
+    } else {
+        rel
+    }
+    let ov = cf_operand_value(ops, opid.to_u8())
+    let val = ov.num
+    let force_false = false
+    if has_mod {
+        if divisor == 0 {
+            force_false = true
+        } else {
+            val = val % divisor
+        }
+    }
+    if pos >= toks.len() || toks[pos].kind != 1 {
+        fail .ExpectedValue
+    }
+    let found = false
+    let more = true
+    while more {
+        if pos >= toks.len() || toks[pos].kind != 1 {
+            fail .ExpectedValue
+        }
+        let lo = toks[pos].num
+        pos += 1
+        let hi = lo
+        if pos < toks.len() && toks[pos].kind == 2 && cf_tok_is(src, toks[pos], "..") {
+            pos += 1
+            if pos >= toks.len() || toks[pos].kind != 1 {
+                fail .ExpectedValue
+            }
+            hi = toks[pos].num
+            pos += 1
+        }
+        if !force_false {
+            if rkind == 0 || rkind == 1 {
+                if !ov.frac && val >= lo && val <= hi {
+                    found = true
+                }
+            } else {
+                if ov.frac {
+                    if val >= lo && val < hi {
+                        found = true
+                    }
+                } else if val >= lo && val <= hi {
+                    found = true
+                }
+            }
+        }
+        if pos < toks.len() && toks[pos].kind == 2 && cf_tok_is(src, toks[pos], ",") {
+            pos += 1
+        } else {
+            more = false
+        }
+    }
+    if force_false {
+        false
+    } else {
+        if rkind == 0 || rkind == 2 { found } else { !found }
+    }
+}
+
+priv fn cf_eval_and(
+    src: str,
+    toks: [CTok],
+    mut pos: u64,
+    ops: Operands,
+) -> bool fails { RefError } {
+    let res = cf_eval_relation(src, toks, mut pos, ops)?
+    while pos < toks.len() && toks[pos].kind == 0 && cf_tok_is(src, toks[pos], "and") {
+        pos += 1
+        if pos >= toks.len() {
+            fail .ExpectedRelation
+        }
+        let rhs = cf_eval_relation(src, toks, mut pos, ops)?
+        res = res && rhs
+    }
+    res
+}
+
+priv fn cf_eval_or(
+    src: str,
+    toks: [CTok],
+    mut pos: u64,
+    ops: Operands,
+) -> bool fails { RefError } {
+    let res = cf_eval_and(src, toks, mut pos, ops)?
+    while pos < toks.len() && toks[pos].kind == 0 && cf_tok_is(src, toks[pos], "or") {
+        pos += 1
+        if pos >= toks.len() {
+            fail .ExpectedAndCondition
+        }
+        let rhs = cf_eval_and(src, toks, mut pos, ops)?
+        res = res || rhs
+    }
+    res
+}
+
+priv fn cf_eval_condition(src: str, toks: [CTok], ops: Operands) -> bool fails { RefError } {
+    if toks.len() == 0 {
+        return true
+    }
+    let pos: u64 = 0
+    let res = cf_eval_or(src, toks, mut pos, ops)?
+    if pos != toks.len() {
+        fail .ExpectedOperator
+    }
+    res
+}
+
+priv fn cf_ref_outcome(text: str, ops: Operands) -> RefOutcome {
+    let toks = cf_lex(text)
+    let res = cf_eval_condition(text, toks, ops) catch {
+        e => return .Bad(e)
+    }
+    .Good(res)
+}
+
+priv fn cf_ref_category(rules: [RefRule], ops: Operands) -> u8 {
+    let i: u64 = 0
+    while i < rules.len() {
+        let r = rules[i]
+        let ok = cf_eval_condition(r.src, r.toks, ops) catch {
+            _ => false
+        }
+        if ok {
+            return r.cat
+        }
+        i += 1
+    }
+    5
+}
+
+priv fn cf_cldr_rules(bytes: [u8], table_key: str, loc: str) -> Vec<RefRule> fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(bytes)
+    let sup = doc.field("supplemental")?
+    let table = sup.field(table_key)?
+    let locobj = table.field(loc)?
+    let names: [str] = ["zero", "one", "two", "few", "many", "other"]
+    let out: Vec<RefRule> = []
+    let i: u64 = 0
+    while i < 6 {
+        let key = "pluralRule-count-${names[i]}"
+        let found = locobj.get_field(key)?
+        if found is .Some(vc) {
+            let text = vc.as_str()?
+            let toks = cf_lex(text)
+            out.push(RefRule { cat: i.to_u8(), src: text, toks: toks })
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn cf_ops_from_cursor(c: std.json.Cursor) -> Operands fails { std.json.Bad } {
+    let k = c.kind()?
+    if k is .Str {
+        let s = c.as_str()?
+        return operands_str(s)
+    }
+    if k is .Number {
+        let v = c.as_i64()?
+        return operands_i64(v)
+    }
+    let i_val = c.opt_u64("i")? ?? 0
+    let ops = operands_u64(i_val)
+    if c.opt_u64("v")? is .Some(vv) {
+        ops.v = vv.to_u8()
+    }
+    if c.opt_u64("w")? is .Some(wv) {
+        ops.w = wv.to_u8()
+    }
+    if c.opt_u64("e")? is .Some(ev) {
+        ops.e = ev.to_u32()
+    }
+    if c.opt_u64("f")? is .Some(fv) {
+        let d: [u8; 32] = [0u8; 32]
+        let l = cf_u64_digits(fv, mut d)
+        ops.f_digits = d
+        ops.f_len = l.to_u8()
+        ops.f_zero = fv == 0
+    }
+    if c.opt_u64("t")? is .Some(tv) {
+        let d: [u8; 32] = [0u8; 32]
+        let l = cf_u64_digits(tv, mut d)
+        ops.t_digits = d
+        ops.t_len = l.to_u8()
+    }
+    ops
+}
+
+priv fn cf_u64_vec(c: std.json.Cursor) -> Vec<u64> fails { std.json.Bad } {
+    let out: Vec<u64> = []
+    let arr = c
+    while (arr.next_elem()?) is .Some(el) {
+        out.push(el.as_u64()?)
+    }
+    out
+}
+
+priv fn cf_expect_ops(ops: Operands, vals: [u64]) {
+    assert vals.len() == 6
+    assert cf_digits_value(ops.i_digits, ops.i_len) == vals[0]
+    assert ops.v.to_u64() == vals[1]
+    assert ops.w.to_u64() == vals[2]
+    assert cf_digits_value(ops.f_digits, ops.f_len) == vals[3]
+    assert cf_digits_value(ops.t_digits, ops.t_len) == vals[4]
+    assert ops.e.to_u64() == vals[5]
+}
+
+priv fn cf_find_byte(s: str, ch: u8) -> i64 {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == ch {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
+priv fn cf_simple_decimal(s: str) -> (u64, u64) {
+    let m: u64 = 0
+    let scale: u64 = 0
+    let seen = false
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 48 && b <= 57 {
+            m = m * 10 + (b - 48).to_u64()
+            if seen {
+                scale += 1
+            }
+        } else if b == 46 {
+            seen = true
+        }
+        i += 1
+    }
+    (m, scale)
+}
+
+priv fn cf_pow10(k: u64) -> u64 {
+    let v: u64 = 1
+    let i: u64 = 0
+    while i < k {
+        v = v * 10
+        i += 1
+    }
+    v
+}
+
+priv fn cf_add_sample(mut out: Vec<Operands>, item: str) {
+    let ti = item.trim().clone()
+    if ti.is_empty() || ti.contains("…") {
+        return
+    }
+    if ti.contains("c") || ti.contains("e") || ti.contains("E") {
+        out.push(operands_str(ti))
+        return
+    }
+    let tilde = cf_find_byte(ti, 126)
+    if tilde >= 0 {
+        let a = ti[0..tilde.to_u64()]
+        let b = ti[tilde.to_u64() + 1..ti.len()]
+        let (ma, sa) = cf_simple_decimal(a)
+        let (mb, sb) = cf_simple_decimal(b)
+        let scale = if sa > sb { sa } else { sb }
+        let lo = ma * cf_pow10(scale - sa)
+        let hi = mb * cf_pow10(scale - sb)
+        let v = lo
+        let guard: u64 = 0
+        while v <= hi && guard < 300 {
+            if scale == 0 {
+                out.push(operands_u64(v))
+            } else {
+                out.push(operands_scaled(v.to_i64(), -(scale.to_i64())))
+            }
+            v += 1
+        }
+        return
+    }
+    let dot = cf_find_byte(ti, 46)
+    if dot >= 0 {
+        let (m, scale) = cf_simple_decimal(ti)
+        if scale == 0 {
+            out.push(operands_u64(m))
+        } else {
+            out.push(operands_scaled(m.to_i64(), -(scale.to_i64())))
+        }
+        return
+    }
+    out.push(operands_u64(std.num.parse_u64(ti) ?? 0))
+}
+
+priv fn cf_samples_from_rule(text: str) -> Vec<Operands> {
+    let out: Vec<Operands> = []
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        if text.byte(i) == 64 {
+            let j = i + 1
+            let start = j
+            while j < n && cf_is_alpha(text.byte(j)) {
+                j += 1
+            }
+            let _name = text[start..j]
+            let k = j
+            while k < n && text.byte(k) != 64 {
+                k += 1
+            }
+            let content = text[j..k].clone()
+            for raw in content.split(",") {
+                cf_add_sample(mut out, raw)
+            }
+            i = k
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn cf_fixture_operands(bytes: [u8]) -> Vec<Operands> fails { std.json.Bad } {
+    let out: Vec<Operands> = []
+    let doc = std.json.Cursor.new(bytes)
+    let sarr = doc.field("string")?
+    while (sarr.next_elem()?) is .Some(item) {
+        let input = item.field("input")?.as_str()?
+        out.push(operands_str(input))
+    }
+    let iarr = doc.field("int")?
+    while (iarr.next_elem()?) is .Some(item) {
+        let input = item.field("input")?.as_i64()?
+        out.push(operands_i64(input))
+    }
+    out
+}
+
+test "conformance categories fixture" {
+    provide { std.sys.SystemFs } {
+    let bytes = cf_read_file("fixtures/plurals/categories.json")?
+    let doc = std.json.Cursor.new(bytes)
+    let arr = doc
+    let count: u64 = 0
+    while (arr.next_elem()?) is .Some(item) {
+        let lang = item.field("langid")?.as_str()?
+        let ptype = item.field("plural_type")?.as_str()?
+        let kind: PluralKind = if ptype == "Cardinal" { .Cardinal } else { .Ordinal }
+        let cats = item.field("categories")?
+        let mask: u32 = 0
+        while (cats.next_elem()?) is .Some(el) {
+            let name = el.as_str()?
+            mask = mask | cf_category_bit(name)
+        }
+        assert categories(cf_loc(lang), kind) == mask
+        count += 1
+    }
+    assert count == 8
+    }
+}
+
+test "conformance operands fixture" {
+    provide { std.sys.SystemFs } {
+    let bytes = cf_read_file("fixtures/plurals/operands.json")?
+    let doc = std.json.Cursor.new(bytes)
+    let count: u64 = 0
+    let sarr = doc.field("string")?
+    while (sarr.next_elem()?) is .Some(item) {
+        let input = item.field("input")?.as_str()?
+        let vals = cf_u64_vec(item.field("output")?)?
+        cf_expect_ops(operands_str(input), vals)
+        count += 1
+    }
+    let iarr = doc.field("int")?
+    while (iarr.next_elem()?) is .Some(item) {
+        let input = item.field("input")?.as_i64()?
+        let vals = cf_u64_vec(item.field("output")?)?
+        cf_expect_ops(operands_i64(input), vals)
+        count += 1
+    }
+    let farr = doc.field("floats")?
+    while (farr.next_elem()?) is .Some(item) {
+        let input = item.field("input")?.as_i64()?
+        let vals = cf_u64_vec(item.field("output")?)?
+        cf_expect_ops(operands_i64(input), vals)
+        count += 1
+    }
+    let tarr = doc.field("from_test")?
+    while (tarr.next_elem()?) is .Some(item) {
+        let inp = item.field("input")?
+        let from = inp.field("from")?.as_i64()?
+        let pow10 = inp.field("pow10")?.as_i64()?
+        // ICU4X's overflow fixtures pin internal mantissa limits; decimal.Decimal is 96-bit.
+        if from != 9876543010 {
+            let exp = item.field("expected")?
+            let vals: Vec<u64> = [
+                exp.field("i")?.as_u64()?,
+                exp.field("v")?.as_u64()?,
+                exp.field("w")?.as_u64()?,
+                exp.field("f")?.as_u64()?,
+                exp.field("t")?.as_u64()?,
+                0,
+            ]
+            cf_expect_ops(operands_scaled(from, pow10), vals)
+            count += 1
+        }
+    }
+    assert count == 37
+    }
+}
+
+test "conformance rules fixture" {
+    provide { std.sys.SystemFs } {
+    let bytes = cf_read_file("fixtures/plurals/rules.json")?
+    let doc = std.json.Cursor.new(bytes)
+    let arr = doc
+    let count: u64 = 0
+    while (arr.next_elem()?) is .Some(item) {
+        let rule = item.field("rule")?.as_str()?
+        let ops = cf_ops_from_cursor(item.field("input")?)?
+        let out = item.field("output")?
+        let res = cf_ref_outcome(rule, ops)
+        let k = out.kind()?
+        if k is .Bool {
+            let want = out.as_bool()?
+            if res is .Good(v) {
+                assert v == want
+            } else {
+                assert false
+            }
+        } else {
+            let want = out.as_str()?
+            if res is .Bad(e) {
+                assert cf_error_name(e) == want
+            } else {
+                assert false
+            }
+        }
+        count += 1
+    }
+    assert count == 23
+    }
+}
+
+test "double oracle plural rules" {
+    provide { std.sys.SystemFs } {
+    let card = cf_read_file("data/cldr/cldr-core/supplemental/plurals.json")?
+    let ord = cf_read_file("data/cldr/cldr-core/supplemental/ordinals.json")?
+    let opbytes = cf_read_file("fixtures/plurals/operands.json")?
+    let opsamples = cf_fixture_operands(opbytes)?
+    let locales: [str] = ["en", "fr", "ar", "ja", "ru"]
+    let checked: u64 = 0
+    for tag in locales {
+        let l = cf_loc(tag)
+        for kb in 0..2 {
+            let rules = if kb == 0 {
+                cf_cldr_rules(card, "plurals-type-cardinal", tag)?
+            } else {
+                cf_cldr_rules(ord, "plurals-type-ordinal", tag)?
+            }
+            let kind: PluralKind = if kb == 0 { .Cardinal } else { .Ordinal }
+            for r in rules {
+                let samps = cf_samples_from_rule(r.src)
+                for ops in samps {
+                    let packed = category_operands(l, ops, kind)
+                    let refcat = cf_ref_category(rules, ops)
+                    // CLDR compact samples denote the expanded value; operands keep mantissa + e.
+                    if ops.e == 0 {
+                        assert cf_cat_code(packed) == r.cat
+                    }
+                    assert cf_cat_code(packed) == refcat
+                    checked += 1
+                }
+            }
+            for oi in 0..opsamples.len() {
+                let ops = opsamples[oi]
+                let packed = category_operands(l, ops, kind)
+                let refcat = cf_ref_category(rules, ops)
+                assert cf_cat_code(packed) == refcat
+                checked += 1
+            }
+            let n: u64 = 0
+            while n < 160 {
+                let ops = operands_u64(n)
+                let packed = category_operands(l, ops, kind)
+                let refcat = cf_ref_category(rules, ops)
+                assert cf_cat_code(packed) == refcat
+                checked += 1
+                n += 1
+            }
+        }
+    }
+    assert checked > 1500
+    }
+}

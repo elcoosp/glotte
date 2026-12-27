@@ -8,7 +8,7 @@ pub struct Context {
 }
 
 /// Closed error set for the generator.
-pub enum Error {
+@derive(Copy) pub enum Error {
     Io,
     Bad,
     Write,

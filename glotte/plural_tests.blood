@@ -1,0 +1,206 @@
+namespace glotte.plural
+
+priv fn loc(tag: str) -> glotte.locale.Locale {
+    glotte.locale.parse(tag) ?? glotte.locale.root()
+}
+
+priv fn dec(s: str) -> decimal.Decimal {
+    decimal.Decimal.parse(s) ?? decimal.Decimal.ZERO
+}
+
+priv fn digits_value(digits: [u8; 32], len: u8) -> u64 {
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < len.to_u64() {
+        v = v * 10 + digits[i].to_u64()
+        i += 1
+    }
+    v
+}
+
+test "category names" {
+    assert category_name(.Zero) == "zero"
+    assert category_name(.One) == "one"
+    assert category_name(.Two) == "two"
+    assert category_name(.Few) == "few"
+    assert category_name(.Many) == "many"
+    assert category_name(.Other) == "other"
+}
+
+test "category masks" {
+    assert categories(loc("en"), .Cardinal) == 34
+    assert categories(loc("fr"), .Cardinal) == 50
+    assert categories(loc("ar"), .Cardinal) == 63
+    assert categories(loc("ja"), .Cardinal) == 32
+    assert categories(loc("ru"), .Cardinal) == 58
+    assert categories(loc("en"), .Ordinal) == 46
+    assert categories(loc("fr"), .Ordinal) == 34
+    assert categories(loc("ar"), .Ordinal) == 32
+    assert categories(loc("ja"), .Ordinal) == 32
+    assert categories(loc("ru"), .Ordinal) == 32
+}
+
+test "english cardinal" {
+    let l = loc("en")
+    assert category_i64(l, 0, .Cardinal) == .Other
+    assert category_i64(l, 1, .Cardinal) == .One
+    assert category_i64(l, 2, .Cardinal) == .Other
+    assert category(l, dec("1.0"), .Cardinal) == .Other
+    assert category(l, dec("1.00"), .Cardinal) == .Other
+    assert category_u64(l, 1, .Cardinal) == .One
+}
+
+test "english ordinal" {
+    let l = loc("en")
+    assert category_u64(l, 1, .Ordinal) == .One
+    assert category_u64(l, 2, .Ordinal) == .Two
+    assert category_u64(l, 3, .Ordinal) == .Few
+    assert category_u64(l, 4, .Ordinal) == .Other
+    assert category_u64(l, 11, .Ordinal) == .Other
+    assert category_u64(l, 21, .Ordinal) == .One
+    assert category_u64(l, 22, .Ordinal) == .Two
+    assert category_u64(l, 103, .Ordinal) == .Few
+}
+
+test "french cardinal and ordinal" {
+    let l = loc("fr")
+    assert category_u64(l, 0, .Cardinal) == .One
+    assert category_u64(l, 1, .Cardinal) == .One
+    assert category_u64(l, 2, .Cardinal) == .Other
+    assert category(l, dec("1.5"), .Cardinal) == .One
+    assert category(l, dec("2.0"), .Cardinal) == .Other
+    assert category_u64(l, 1000000, .Cardinal) == .Many
+    assert category_u64(l, 2000000, .Cardinal) == .Many
+    assert category_u64(l, 1000001, .Cardinal) == .Other
+    assert category_u64(l, 1, .Ordinal) == .One
+    assert category_u64(l, 2, .Ordinal) == .Other
+}
+
+test "arabic cardinal" {
+    let l = loc("ar")
+    assert category_u64(l, 0, .Cardinal) == .Zero
+    assert category_u64(l, 1, .Cardinal) == .One
+    assert category_u64(l, 2, .Cardinal) == .Two
+    assert category_u64(l, 3, .Cardinal) == .Few
+    assert category_u64(l, 10, .Cardinal) == .Few
+    assert category_u64(l, 11, .Cardinal) == .Many
+    assert category_u64(l, 99, .Cardinal) == .Many
+    assert category_u64(l, 100, .Cardinal) == .Other
+    assert category_u64(l, 101, .Cardinal) == .Other
+    assert category_u64(l, 103, .Cardinal) == .Few
+    assert category(l, dec("3.0"), .Cardinal) == .Few
+    assert category(l, dec("0.1"), .Cardinal) == .Other
+}
+
+test "japanese and russian" {
+    let ja = loc("ja")
+    assert category_u64(ja, 0, .Cardinal) == .Other
+    assert category_u64(ja, 1, .Cardinal) == .Other
+    assert category_u64(ja, 1, .Ordinal) == .Other
+    let ru = loc("ru")
+    assert category_u64(ru, 0, .Cardinal) == .Many
+    assert category_u64(ru, 1, .Cardinal) == .One
+    assert category_u64(ru, 2, .Cardinal) == .Few
+    assert category_u64(ru, 5, .Cardinal) == .Many
+    assert category_u64(ru, 11, .Cardinal) == .Many
+    assert category_u64(ru, 21, .Cardinal) == .One
+    assert category_u64(ru, 22, .Cardinal) == .Few
+    assert category_u64(ru, 25, .Cardinal) == .Many
+    assert category_u64(ru, 100, .Cardinal) == .Many
+    assert category_u64(ru, 101, .Cardinal) == .One
+    assert category_u64(ru, 102, .Cardinal) == .Few
+    assert category(ru, dec("1.0"), .Cardinal) == .Other
+    assert category(ru, dec("2.5"), .Cardinal) == .Other
+}
+
+test "region subtag uses language rules" {
+    assert category_u64(loc("en-US"), 1, .Cardinal) == .One
+    assert category_u64(loc("fr-CA"), 0, .Cardinal) == .One
+    assert category_u64(loc("RU"), 21, .Cardinal) == .One
+}
+
+test "unknown locale falls back to other" {
+    assert category_u64(loc("xx"), 1, .Cardinal) == .Other
+    assert categories(loc("xx"), .Cardinal) == 32
+}
+
+test "operands from decimal digits" {
+    let a = operands(dec("0.230"))
+    assert a.i_len == 1
+    assert digits_value(a.i_digits, a.i_len) == 0
+    assert a.v == 3
+    assert a.w == 2
+    assert digits_value(a.f_digits, a.f_len) == 230
+    assert digits_value(a.t_digits, a.t_len) == 23
+    assert a.e == 0
+
+    let b = operands(dec("23.00"))
+    assert digits_value(b.i_digits, b.i_len) == 23
+    assert b.v == 2
+    assert b.w == 0
+    assert b.f_zero
+    assert digits_value(b.f_digits, b.f_len) == 0
+
+    let c = operands(dec("123.45"))
+    assert digits_value(c.i_digits, c.i_len) == 123
+    assert c.v == 2
+    assert c.w == 2
+    assert digits_value(c.f_digits, c.f_len) == 45
+    assert digits_value(c.t_digits, c.t_len) == 45
+}
+
+test "operands from string with exponent and sign" {
+    let a = operands_str("2e3")
+    assert digits_value(a.i_digits, a.i_len) == 2
+    assert a.v == 0
+    assert a.w == 0
+    assert a.e == 3
+
+    let b = operands_str("2.0e12")
+    assert digits_value(b.i_digits, b.i_len) == 2
+    assert b.v == 1
+    assert b.w == 0
+    assert b.e == 12
+
+    let c = operands_str("-1234.567")
+    assert digits_value(c.i_digits, c.i_len) == 1234
+    assert c.v == 3
+    assert c.w == 3
+    assert digits_value(c.f_digits, c.f_len) == 567
+    assert digits_value(c.t_digits, c.t_len) == 567
+
+    let d = operands_str("0.0203000")
+    assert d.v == 7
+    assert d.w == 4
+    assert digits_value(d.f_digits, d.f_len) == 203000
+    assert digits_value(d.t_digits, d.t_len) == 203
+}
+
+test "operands from integers ignore sign" {
+    let a = operands_i64(-1000000)
+    assert digits_value(a.i_digits, a.i_len) == 1000000
+    assert a.v == 0
+    assert a.f_zero
+    let b = operands_u64(0)
+    assert digits_value(b.i_digits, b.i_len) == 0
+    assert b.i_len == 1
+}
+
+test "operands scaled fixture" {
+    let a = operands_scaled(2500, -2)
+    assert digits_value(a.i_digits, a.i_len) == 25
+    assert a.v == 2
+    assert a.w == 0
+    let b = operands_scaled(-123450, -4)
+    assert digits_value(b.i_digits, b.i_len) == 12
+    assert b.v == 4
+    assert b.w == 3
+    assert digits_value(b.f_digits, b.f_len) == 3450
+    assert digits_value(b.t_digits, b.t_len) == 345
+    let c = operands_scaled(123450, -7)
+    assert digits_value(c.i_digits, c.i_len) == 0
+    assert c.v == 7
+    assert c.w == 6
+    assert digits_value(c.f_digits, c.f_len) == 123450
+    assert digits_value(c.t_digits, c.t_len) == 12345
+}

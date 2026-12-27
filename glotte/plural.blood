@@ -1,0 +1,564 @@
+namespace glotte.plural
+
+/// CLDR plural categories, in canonical rule evaluation order.
+@derive(Copy, std.Eq)
+pub enum Category {
+    Zero,
+    One,
+    Two,
+    Few,
+    Many,
+    Other,
+}
+
+/// Cardinal (1, 2, 3) or ordinal (1st, 2nd, 3rd) plural rules.
+@derive(Copy, std.Eq)
+pub enum PluralKind {
+    Cardinal,
+    Ordinal,
+}
+
+/// CLDR plural operands derived from decimal digits (never from binary floats).
+@derive(Copy)
+pub struct Operands {
+    pub i_digits: [u8; 32],
+    pub i_len: u8,
+    pub f_digits: [u8; 32],
+    pub f_len: u8,
+    pub t_digits: [u8; 32],
+    pub t_len: u8,
+    pub w: u8,
+    pub v: u8,
+    pub e: u32,
+    pub f_zero: bool,
+}
+
+@derive(Copy)
+priv struct Num {
+    digits: [u8; 32],
+    len: u8,
+    frac: bool,
+}
+
+/// Human-readable category name used by message selectors and fixtures.
+pub fn category_name(c: Category) -> str {
+    match c {
+        .Zero => "zero",
+        .One => "one",
+        .Two => "two",
+        .Few => "few",
+        .Many => "many",
+        .Other => "other",
+    }
+}
+
+/// Category bitmask supported by a locale for the given plural kind.
+pub fn categories(loc: glotte.locale.Locale, kind: PluralKind) -> u32 {
+    glotte.data.plural.mask(loc.buf, lang_len(loc), kind_byte(kind))
+}
+
+/// Select the plural category for a decimal value.
+pub fn category(loc: glotte.locale.Locale, value: decimal.Decimal, kind: PluralKind) -> Category {
+    category_operands(loc, operands(value), kind)
+}
+
+/// Select the plural category for an integer value.
+pub fn category_i64(loc: glotte.locale.Locale, value: i64, kind: PluralKind) -> Category {
+    category_operands(loc, operands_i64(value), kind)
+}
+
+/// Select the plural category for an unsigned integer value.
+pub fn category_u64(loc: glotte.locale.Locale, value: u64, kind: PluralKind) -> Category {
+    category_operands(loc, operands_u64(value), kind)
+}
+
+/// Select the plural category for pre-computed operands (component formatting, tests).
+pub fn category_operands(loc: glotte.locale.Locale, ops: Operands, kind: PluralKind) -> Category {
+    let prog = glotte.data.plural.program(loc.buf, lang_len(loc), kind_byte(kind))
+    evaluate(prog, ops)
+}
+
+/// Derive plural operands from a decimal value.
+pub fn operands(x: decimal.Decimal) -> Operands {
+    let (lo, hi, _neg, scale) = decimal.Decimal.to_parts(x)
+    let mant: [u8; 32] = [0u8; 32]
+    let mlen = mantissa_digits(lo, hi, mut mant)
+    operands_from_mantissa(mant, mlen, scale.to_u64(), 0)
+}
+
+/// Derive plural operands from an unsigned integer.
+pub fn operands_u64(value: u64) -> Operands {
+    let mant: [u8; 32] = [0u8; 32]
+    let mlen = u64_digits(value, mut mant)
+    operands_from_mantissa(mant, mlen, 0, 0)
+}
+
+/// Derive plural operands from a signed integer (sign is ignored).
+pub fn operands_i64(value: i64) -> Operands {
+    let mag: u64 = if value < 0 {
+        let x: i64 = -(value + 1)
+        x.to_u64() + 1
+    } else {
+        value.to_u64()
+    }
+    operands_u64(mag)
+}
+
+/// Derive plural operands from a decimal literal string, including an optional `e`/`c` exponent.
+pub fn operands_str(s: str) -> Operands {
+    let mant: [u8; 32] = [0u8; 32]
+    let mlen: u64 = 0
+    let frac_digits: u64 = 0
+    let exp: u64 = 0
+    let n = s.len()
+    let i: u64 = 0
+    if i < n && (s.byte(i) == 43 || s.byte(i) == 45) {
+        i += 1
+    }
+    let seen_dot = false
+    while i < n {
+        let b = s.byte(i)
+        if b >= 48 && b <= 57 {
+            if mlen < 31 {
+                mant[mlen] = b - 48
+                mlen += 1
+            }
+            if seen_dot {
+                frac_digits += 1
+            }
+            i += 1
+            continue
+        }
+        if b == 46 && !seen_dot {
+            seen_dot = true
+            i += 1
+            continue
+        }
+        if (b == 101 || b == 69 || b == 99 || b == 67) && i + 1 < n {
+            i += 1
+            let eneg = false
+            if i < n && (s.byte(i) == 43 || s.byte(i) == 45) {
+                eneg = s.byte(i) == 45
+                i += 1
+            }
+            let ev: u64 = 0
+            while i < n {
+                let d = s.byte(i)
+                if d < 48 || d > 57 {
+                    break
+                }
+                if ev < 1000000 {
+                    ev = ev * 10 + (d - 48).to_u64()
+                }
+                i += 1
+            }
+            if !eneg {
+                exp = ev
+            }
+            break
+        }
+        i += 1
+    }
+    if mlen == 0 {
+        mant[0] = 0
+        mlen = 1
+    }
+    let count = strip_leading_zeros(mant, mlen)
+    let digits: [u8; 32] = [0u8; 32]
+    let k: u64 = 0
+    while k < count {
+        digits[k] = mant[mlen - count + k]
+        k += 1
+    }
+    operands_from_mantissa(digits, count, frac_digits, exp.to_u32())
+}
+
+/// Derive plural operands for a `from * 10^pow10` decimal (fixture helper).
+pub fn operands_scaled(from: i64, pow10: i64) -> Operands {
+    let mag: u64 = if from < 0 {
+        let x: i64 = -(from + 1)
+        x.to_u64() + 1
+    } else {
+        from.to_u64()
+    }
+    let base: [u8; 32] = [0u8; 32]
+    let blen = u64_digits(mag, mut base)
+    if pow10 >= 0 {
+        let extra = pow10.to_u64()
+        let total = if blen + extra > 31 { 31 } else { blen + extra }
+        let digits: [u8; 32] = [0u8; 32]
+        let i: u64 = 0
+        while i < total {
+            digits[i] = if i < blen { base[i] } else { 0 }
+            i += 1
+        }
+        operands_from_mantissa(digits, total, 0, 0)
+    } else {
+        let scale = (0 - pow10).to_u64()
+        operands_from_mantissa(base, blen, scale, 0)
+    }
+}
+
+priv fn lang_len(loc: glotte.locale.Locale) -> u64 {
+    let n = loc.len.to_u64()
+    let i: u64 = 0
+    while i < n {
+        if loc.buf[i] == 45 {
+            return i
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn kind_byte(kind: PluralKind) -> u8 {
+    if kind == .Ordinal {
+        1
+    } else {
+        0
+    }
+}
+
+priv fn cat_from_byte(b: u8) -> Category {
+    if b == 0 {
+        return .Zero
+    }
+    if b == 1 {
+        return .One
+    }
+    if b == 2 {
+        return .Two
+    }
+    if b == 3 {
+        return .Few
+    }
+    if b == 4 {
+        return .Many
+    }
+    .Other
+}
+
+priv fn strip_leading_zeros(digits: [u8; 32], len: u64) -> u64 {
+    let i: u64 = 0
+    while i + 1 < len && digits[i] == 0 {
+        i += 1
+    }
+    len - i
+}
+
+priv fn u64_digits(value: u64, mut out: [u8; 32]) -> u64 {
+    if value == 0 {
+        out[0] = 0
+        return 1
+    }
+    let tmp: [u8; 32] = [0u8; 32]
+    let x = value
+    let count: u64 = 0
+    while x > 0 {
+        tmp[count] = (x % 10).to_u8()
+        x = x / 10
+        count += 1
+    }
+    let i: u64 = 0
+    while i < count {
+        out[i] = tmp[count - 1 - i]
+        i += 1
+    }
+    count
+}
+
+priv fn mantissa_digits(lo: u64, hi: u32, mut out: [u8; 32]) -> u64 {
+    let n_hi: u64 = hi.to_u64()
+    let n_lo: u64 = lo
+    if n_hi == 0 && n_lo == 0 {
+        out[0] = 0
+        return 1
+    }
+    let tmp: [u8; 32] = [0u8; 32]
+    let count: u64 = 0
+    let base: u64 = 4294967296
+    while n_hi != 0 || n_lo != 0 {
+        let limb2 = n_hi
+        let limb1 = n_lo >> 32
+        let limb0 = n_lo & 4294967295
+        let rem: u64 = 0
+        let cur2 = rem * base + limb2
+        let q2 = cur2 / 10
+        rem = cur2 % 10
+        let cur1 = rem * base + limb1
+        let q1 = cur1 / 10
+        rem = cur1 % 10
+        let cur0 = rem * base + limb0
+        let q0 = cur0 / 10
+        rem = cur0 % 10
+        n_hi = q2
+        n_lo = (q1 << 32) | q0
+        tmp[count] = rem.to_u8()
+        count += 1
+    }
+    let i: u64 = 0
+    while i < count {
+        out[i] = tmp[count - 1 - i]
+        i += 1
+    }
+    count
+}
+
+priv fn operands_from_mantissa(
+    mant: [u8; 32],
+    mant_len: u64,
+    scale: u64,
+    exponent: u32,
+) -> Operands {
+    let ops = Operands {
+        i_digits: [0u8; 32],
+        i_len: 1,
+        f_digits: [0u8; 32],
+        f_len: 1,
+        t_digits: [0u8; 32],
+        t_len: 1,
+        w: 0,
+        v: scale.to_u8(),
+        e: exponent,
+        f_zero: true,
+    }
+    let mlen = if mant_len == 0 { 1 } else { mant_len }
+    if scale == 0 {
+        let start = mlen - strip_leading_zeros(mant, mlen)
+        let len = mlen - start
+        let i: u64 = 0
+        while i < len {
+            ops.i_digits[i] = mant[start + i]
+            i += 1
+        }
+        ops.i_len = len.to_u8()
+        return ops
+    }
+    let int_count = if mlen > scale { mlen - scale } else { 0 }
+    let start = int_count - strip_leading_zeros(mant, int_count)
+    let ilen = int_count - start
+    if ilen == 0 {
+        ops.i_digits[0] = 0
+        ops.i_len = 1
+    } else {
+        let i: u64 = 0
+        while i < ilen {
+            ops.i_digits[i] = mant[start + i]
+            i += 1
+        }
+        ops.i_len = ilen.to_u8()
+    }
+    let frac_len = if scale > 31 { 31 } else { scale }
+    let frac: [u8; 32] = [0u8; 32]
+    let lead = if frac_len > mlen { frac_len - mlen } else { 0 }
+    let copied = if frac_len > mlen { mlen } else { frac_len }
+    let src_start = mlen - copied
+    let i: u64 = 0
+    while i < copied {
+        frac[lead + i] = mant[src_start + i]
+        i += 1
+    }
+    let trail: u64 = 0
+    while trail < frac_len && frac[frac_len - 1 - trail] == 0 {
+        trail += 1
+    }
+    let w = frac_len - trail
+    ops.w = w.to_u8()
+    let flen = strip_leading_zeros(frac, frac_len)
+    let f_start = frac_len - flen
+    let f_nonzero = false
+    let j: u64 = 0
+    while j < flen {
+        ops.f_digits[j] = frac[f_start + j]
+        if frac[f_start + j] != 0 {
+            f_nonzero = true
+        }
+        j += 1
+    }
+    ops.f_len = flen.to_u8()
+    if flen == 0 {
+        ops.f_digits[0] = 0
+        ops.f_len = 1
+    }
+    ops.f_zero = !f_nonzero
+    let tlen = strip_leading_zeros(frac, w)
+    let t_start = w - tlen
+    let k: u64 = 0
+    while k < tlen {
+        ops.t_digits[k] = frac[t_start + k]
+        k += 1
+    }
+    if tlen == 0 {
+        ops.t_digits[0] = 0
+        ops.t_len = 1
+    } else {
+        ops.t_len = tlen.to_u8()
+    }
+    ops
+}
+
+priv fn num_of(ops: Operands, id: u8) -> Num {
+    if id == 0 {
+        return Num { digits: ops.i_digits, len: ops.i_len, frac: !ops.f_zero }
+    }
+    if id == 1 {
+        return Num { digits: ops.i_digits, len: ops.i_len, frac: false }
+    }
+    if id == 2 {
+        return num_of_small(ops.v.to_u64())
+    }
+    if id == 3 {
+        return num_of_small(ops.w.to_u64())
+    }
+    if id == 4 {
+        return Num { digits: ops.f_digits, len: ops.f_len, frac: false }
+    }
+    if id == 5 {
+        return Num { digits: ops.t_digits, len: ops.t_len, frac: false }
+    }
+    num_of_small(ops.e.to_u64())
+}
+
+priv fn num_of_small(v: u64) -> Num {
+    let buf: [u8; 32] = [0u8; 32]
+    let len = u64_digits(v, mut buf)
+    Num { digits: buf, len: len.to_u8(), frac: false }
+}
+
+priv fn digits_mod(n: Num, d: u64) -> u64 {
+    let r: u64 = 0
+    let i: u64 = 0
+    while i < n.len.to_u64() {
+        r = (r * 10 + n.digits[i].to_u64()) % d
+        i += 1
+    }
+    r
+}
+
+priv fn digits_to_u64(n: Num, mut big: bool) -> u64 {
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < n.len.to_u64() {
+        let d = n.digits[i].to_u64()
+        if v > (std.u64.MAX - d) / 10 {
+            big = true
+            return std.u64.MAX
+        }
+        v = v * 10 + d
+        i += 1
+    }
+    v
+}
+
+priv fn read_u32(prog: [u8], at: u64) -> u64 {
+    let a = prog[at].to_u64()
+    let b = prog[at + 1].to_u64()
+    let c = prog[at + 2].to_u64()
+    let d = prog[at + 3].to_u64()
+    a | (b << 8) | (c << 16) | (d << 24)
+}
+
+priv fn eval_expr(prog: [u8], mut at: u64, ops: Operands) -> bool {
+    let stack: [bool; 64] = [false; 64]
+    let sp: u64 = 0
+    let n = prog.len()
+    let running = true
+    while running && at < n {
+        let op = prog[at]
+        at += 1
+        if op == 0 {
+            running = false
+        } else if op == 1 {
+            let b = stack[sp - 1]
+            let a = stack[sp - 2]
+            sp -= 1
+            stack[sp - 1] = a && b
+        } else if op == 2 {
+            let b = stack[sp - 1]
+            let a = stack[sp - 2]
+            sp -= 1
+            stack[sp - 1] = a || b
+        } else if op == 3 {
+            stack[sp - 1] = !stack[sp - 1]
+        } else if op == 4 {
+            stack[sp] = true
+            sp += 1
+        } else if op == 16 {
+            let operand = prog[at]
+            at += 1
+            let has_mod = prog[at] != 0
+            at += 1
+            let divisor: u64 = 0
+            if has_mod {
+                divisor = read_u32(prog, at)
+                at += 4
+            }
+            let rel = prog[at]
+            at += 1
+            let nr = prog[at].to_u64()
+            at += 1
+            let num = num_of(ops, operand)
+            let val: u64 = 0
+            let big = false
+            let force_false = false
+            if has_mod {
+                if divisor == 0 {
+                    force_false = true
+                } else {
+                    val = digits_mod(num, divisor)
+                }
+            } else {
+                val = digits_to_u64(num, mut big)
+            }
+            let found = false
+            let k: u64 = 0
+            while k < nr {
+                let lo = read_u32(prog, at)
+                let hi = read_u32(prog, at + 4)
+                at += 8
+                if !force_false && !found && !big {
+                    if rel == 0 || rel == 1 {
+                        if !num.frac && val >= lo && val <= hi {
+                            found = true
+                        }
+                    } else {
+                        if num.frac {
+                            if val >= lo && val < hi {
+                                found = true
+                            }
+                        } else if val >= lo && val <= hi {
+                            found = true
+                        }
+                    }
+                }
+                k += 1
+            }
+            let res = if force_false {
+                false
+            } else {
+                if rel == 0 || rel == 2 { found } else { !found }
+            }
+            stack[sp] = res
+            sp += 1
+        }
+    }
+    if sp > 0 {
+        stack[0]
+    } else {
+        false
+    }
+}
+
+priv fn evaluate(prog: [u8], ops: Operands) -> Category {
+    let at: u64 = 0
+    let n = prog.len()
+    while at < n {
+        let cat = prog[at]
+        at += 1
+        let hit = eval_expr(prog, mut at, ops)
+        if hit {
+            return cat_from_byte(cat)
+        }
+    }
+    .Other
+}

@@ -1,0 +1,668 @@
+namespace glotte.msg
+
+// Pure one-shot importers from legacy message formats to W3C message resource text.
+//
+// Output is accepted by `compile_catalogue`: `#` comments, `key = pattern` entries,
+// MF2 expressions and matchers. No Fs, no needs, no runtime state.
+
+struct Mf1Case {
+    pub key: str,
+    pub pattern: str,
+}
+
+struct Mf1Part {
+    pub kind: u8,
+    pub text: str,
+    pub var_name: str,
+    pub sel_plural: bool,
+    pub cases: Vec<Mf1Case>,
+}
+
+priv fn key_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+priv fn sanitize_key(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if key_char(b) {
+            out.push(s[i..i + 1])
+        } else {
+            out.push("_")
+        }
+        i += 1
+    }
+    if out.is_empty() {
+        return "message"
+    }
+    out
+}
+
+priv fn escape_pattern_text(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\\' || b == '{' || b == '}' {
+            out.push("\\")
+            out.push(s[i..i + 1])
+        } else {
+            out.push(s[i..i + 1])
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn trim_slice(s: str, start: u64, end: u64) -> str {
+    let a = start
+    let b = end
+    while a < b && (s.byte(a) == ' ' || s.byte(a) == '\t' || s.byte(a) == '\n' || s.byte(a) == '\r') {
+        a += 1
+    }
+    while b > a && (s.byte(b - 1) == ' ' || s.byte(b - 1) == '\t' || s.byte(b - 1) == '\n' || s.byte(b - 1) == '\r') {
+        b -= 1
+    }
+    s[a..b].clone()
+}
+
+priv fn find_matching_brace(s: str, open_at: u64) -> u64 {
+    let depth: u64 = 0
+    let i = open_at
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '{' {
+            depth += 1
+        } else if b == '}' {
+            if depth <= 1 {
+                return i
+            }
+            depth -= 1
+        }
+        i += 1
+    }
+    s.len()
+}
+
+priv fn find_top_comma(s: str, start: u64, end: u64, which: u64) -> u64 {
+    let depth: u64 = 0
+    let seen: u64 = 0
+    let i = start
+    while i < end {
+        let b = s.byte(i)
+        if b == '{' {
+            depth += 1
+        } else if b == '}' {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if b == ',' && depth == 0 {
+            if seen == which {
+                return i
+            }
+            seen += 1
+        }
+        i += 1
+    }
+    end
+}
+
+priv fn map_icu_func(name: str) -> str {
+    if name == "number" || name == "spellout" {
+        ":number"
+    } else if name == "integer" {
+        ":integer"
+    } else if name == "percent" {
+        ":percent"
+    } else if name == "date" {
+        ":date"
+    } else if name == "time" {
+        ":time"
+    } else if name == "currency" {
+        ":currency"
+    } else {
+        ":number"
+    }
+}
+
+/// Convert a single `{...}` MF1 expression (simple argument or typed argument).
+priv fn convert_simple_expr(inner: str) -> str {
+    let c1 = find_top_comma(inner, 0, inner.len(), 0)
+    if c1 >= inner.len() {
+        let name = trim_slice(inner, 0, inner.len())
+        let expr = "{$"
+        expr.push(name)
+        expr.push("}")
+        return expr
+    }
+    let name = trim_slice(inner, 0, c1)
+    let c2 = find_top_comma(inner, c1 + 1, inner.len(), 0)
+    let kind = trim_slice(inner, c1 + 1, c2)
+    let expr = "{$"
+    expr.push(name)
+    expr.push(" ")
+    expr.push(map_icu_func(kind))
+    expr.push("}")
+    expr
+}
+
+/// Convert nested/simple arguments inside one ICU case pattern.
+/// `plural_var` is non-empty for plural cases so `#` becomes `{$plural_var}`.
+priv fn convert_case_pattern(s: str, plural_var: str, is_plural: bool) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '{' {
+            let close = find_matching_brace(s, i)
+            if close < s.len() {
+                let inner = trim_slice(s, i + 1, close)
+                out.push(convert_simple_expr(inner))
+                i = close + 1
+                continue
+            }
+        }
+        if b == '#' && is_plural && !plural_var.is_empty() {
+            out.push("{$")
+            out.push(plural_var)
+            out.push("}")
+            i += 1
+            continue
+        }
+        if b == '\\' || b == '{' || b == '}' {
+            out.push("\\")
+            out.push(s[i..i + 1])
+        } else {
+            out.push(s[i..i + 1])
+        }
+        i += 1
+    }
+    out
+}
+
+/// Parse the `key {pattern}` clauses of an ICU plural/select expression.
+priv fn parse_icu_cases(rest: str) -> Vec<Mf1Case> {
+    let cases: Vec<Mf1Case> = []
+    let i: u64 = 0
+    let n = rest.len()
+    while i < n {
+        while i < n && (rest.byte(i) == ' ' || rest.byte(i) == '\t' || rest.byte(i) == '\n' || rest.byte(i) == ',' || rest.byte(i) == '}') {
+            i += 1
+        }
+        if i >= n {
+            break
+        }
+        let key_start = i
+        while i < n && rest.byte(i) != ' ' && rest.byte(i) != '\t' && rest.byte(i) != '{' && rest.byte(i) != '\n' {
+            i += 1
+        }
+        let key = trim_slice(rest, key_start, i)
+        while i < n && rest.byte(i) != '{' {
+            i += 1
+        }
+        if i >= n {
+            break
+        }
+        let close = find_matching_brace(rest, i)
+        if close >= n {
+            break
+        }
+        let pattern = rest[i + 1..close].clone()
+        if key.starts_with("offset:") {
+            i = close + 1
+            continue
+        }
+        cases.push(Mf1Case { key: key, pattern: pattern })
+        i = close + 1
+    }
+    cases
+}
+
+priv fn split_icu_parts(src: str) -> Vec<Mf1Part> {
+    let parts: Vec<Mf1Part> = []
+    let text = ""
+    let i: u64 = 0
+    while i < src.len() {
+        let b = src.byte(i)
+        if b == '{' {
+            let close = find_matching_brace(src, i)
+            if close < src.len() {
+                let inner = trim_slice(src, i + 1, close)
+                let c1 = find_top_comma(inner, 0, inner.len(), 0)
+                let is_select = c1 < inner.len()
+                let kind_start = c1 + 1
+                let c2 = find_top_comma(inner, kind_start, inner.len(), 0)
+                let kind = if is_select {
+                    trim_slice(inner, kind_start, c2)
+                } else {
+                    ""
+                }
+                if is_select && (kind == "plural" || kind == "select" || kind == "selectordinal") {
+                    if !text.is_empty() {
+                        parts.push(Mf1Part { kind: 0, text: text.clone(), var_name: "", sel_plural: false, cases: [] })
+                        text = ""
+                    }
+                    let var_name = trim_slice(inner, 0, c1)
+                    let rest = if c2 < inner.len() { inner[c2 + 1..inner.len()].clone() } else { "" }
+                    let cases = parse_icu_cases(rest)
+                    parts.push(Mf1Part {
+                        kind: 2,
+                        text: "",
+                        var_name: var_name,
+                        sel_plural: kind == "plural" || kind == "selectordinal",
+                        cases: cases,
+                    })
+                    i = close + 1
+                    continue
+                }
+                if !text.is_empty() {
+                    parts.push(Mf1Part { kind: 0, text: text.clone(), var_name: "", sel_plural: false, cases: [] })
+                    text = ""
+                }
+                parts.push(Mf1Part { kind: 1, text: convert_simple_expr(inner), var_name: "", sel_plural: false, cases: [] })
+                i = close + 1
+                continue
+            }
+        }
+        text.push(src[i..i + 1])
+        i += 1
+    }
+    if !text.is_empty() {
+        parts.push(Mf1Part { kind: 0, text: text, var_name: "", sel_plural: false, cases: [] })
+    }
+    parts
+}
+
+priv fn map_variant_key(key: str) -> str {
+    if key == "other" {
+        return "*"
+    }
+    if key.starts_with("=") {
+        return key[1..key.len()].clone()
+    }
+    key.clone()
+}
+
+
+/// Import an ICU MessageFormat 1 source (simple args, plural, select) as message resource text.
+pub fn import_mf1(src: str) -> str {
+    let out = ""
+    let lines = src.lines()
+    for raw in lines {
+        let line = raw.trim()
+        if line.is_empty() {
+            continue
+        }
+        if line.starts_with("#") || line.starts_with("!") {
+            out.push("# ")
+            out.push(line[1..line.len()].trim())
+            out.push("\n")
+            continue
+        }
+        let eq = line.find("=") catch { _ => line.len() }
+        if eq >= line.len() {
+            continue
+        }
+        let key = sanitize_key(line[0..eq].trim())
+        let value = line[eq + 1..line.len()].trim()
+        let converted = convert_mf1_message(value)
+        out.push(key)
+        out.push(" = ")
+        out.push(converted)
+        out.push("\n")
+    }
+    out
+}
+
+priv fn convert_mf1_message(msg: str) -> str {
+    let parts = split_icu_parts(msg)
+    let has_select = false
+    let select_count: u64 = 0
+    for p in parts {
+        if p.kind == 2 {
+            has_select = true
+            select_count += 1
+        }
+    }
+    if !has_select {
+        let flat = ""
+        for p in parts {
+            if p.kind == 0 {
+                flat.push(escape_pattern_text(p.text))
+            } else {
+                flat.push(p.text)
+            }
+        }
+        return flat
+    }
+    let out = ""
+    let decl_seen: Vec<str> = []
+    for p in parts {
+        if p.kind == 2 {
+            let found = false
+            for nm in decl_seen {
+                if nm == p.var_name {
+                    found = true
+                }
+            }
+            if !found {
+                decl_seen.push(p.var_name.clone())
+                out.push(".input {$")
+                out.push(p.var_name)
+                out.push(if p.sel_plural { " :number}" } else { " :string}" })
+                out.push(" ")
+            }
+        }
+    }
+    out.push(".match")
+    for p in parts {
+        if p.kind == 2 {
+            out.push(" $")
+            out.push(p.var_name)
+        }
+    }
+    // Cartesian product of case indices across selectors.
+    let combos: Vec<Vec<u64>> = []
+    let empty: Vec<u64> = []
+    combos.push(empty)
+    for p in parts {
+        if p.kind == 2 {
+            let next: Vec<Vec<u64>> = []
+            for c in combos {
+                let ci: u64 = 0
+                while ci < p.cases.len() {
+                    let row: Vec<u64> = []
+                    for v in c {
+                        row.push(v)
+                    }
+                    row.push(ci)
+                    next.push(row)
+                    ci += 1
+                }
+            }
+            combos = next
+        }
+    }
+    for combo in combos {
+        let pattern = ""
+        let sel_i: u64 = 0
+        for p in parts {
+            if p.kind == 0 {
+                pattern.push(escape_pattern_text(p.text))
+            } else if p.kind == 1 {
+                pattern.push(p.text)
+            } else {
+                let chosen = p.cases[combo[sel_i]].pattern.clone()
+                pattern.push(convert_case_pattern(chosen, p.var_name, p.sel_plural))
+                sel_i += 1
+            }
+        }
+        out.push(" ")
+        let si: u64 = 0
+        while si < select_count {
+            let sel_parts: Vec<Mf1Part> = parts
+            // Find the si-th select part to index its case key.
+            let seen: u64 = 0
+            let key = "*"
+            for p in sel_parts {
+                if p.kind == 2 {
+                    if seen == si {
+                        let ci = combo[si]
+                        if ci < p.cases.len() {
+                            key = map_variant_key(p.cases[ci].key)
+                        }
+                        break
+                    }
+                    seen += 1
+                }
+            }
+            if si > 0 {
+                out.push(" ")
+            }
+            out.push(key)
+            si += 1
+        }
+        out.push(" {{")
+        out.push(pattern)
+        out.push("}}")
+    }
+    out
+}
+
+priv fn po_unescape(raw: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '\\' && i + 1 < raw.len() {
+            let e = raw.byte(i + 1)
+            if e == 'n' {
+                out.push("\n")
+            } else if e == 't' {
+                out.push("\t")
+            } else if e == 'r' {
+                out.push("\n")
+            } else {
+                out.push(raw[i + 1..i + 2])
+            }
+            i += 2
+        } else {
+            out.push(raw[i..i + 1])
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn po_quoted(line: str) -> str {
+    let start = line.find("\"") catch { _ => line.len() }
+    if start >= line.len() {
+        return ""
+    }
+    let last: u64 = line.len()
+    let i = line.len()
+    while i > start + 1 {
+        if line.byte(i - 1) == '"' {
+            last = i - 1
+            break
+        }
+        i -= 1
+    }
+    if last <= start + 1 {
+        return ""
+    }
+    po_unescape(line[start + 1..last])
+}
+
+/// Import gettext PO entries as message resource text.
+pub fn import_po(src: str) -> str {
+    let out = ""
+    let comments: Vec<str> = []
+    let msgctxt = ""
+    let has_ctxt = false
+    let msgid = ""
+    let has_id = false
+    let msgstr = ""
+    let has_str = false
+    let last_field: u8 = 0
+    let lines = src.lines()
+    for raw in lines {
+        let line = raw.trim()
+        if line.is_empty() {
+            if has_id {
+                let key_src = if has_ctxt && !msgctxt.is_empty() { msgctxt.clone() } else { msgid.clone() }
+                for c in comments {
+                    out.push("# ")
+                    out.push(c)
+                    out.push("\n")
+                }
+                out.push(sanitize_key(key_src))
+                out.push(" = ")
+                out.push(escape_pattern_text(msgstr))
+                out.push("\n")
+            }
+            comments.clear()
+            msgctxt = ""
+            has_ctxt = false
+            msgid = ""
+            has_id = false
+            msgstr = ""
+            has_str = false
+            last_field = 0
+            continue
+        }
+        if line.starts_with("#") {
+            comments.push(line[1..line.len()].trim().clone())
+            continue
+        }
+        if line.starts_with("msgctxt") {
+            msgctxt = po_quoted(line)
+            has_ctxt = true
+            last_field = 3
+            continue
+        }
+        if line.starts_with("msgid_plural") {
+            last_field = 4
+            continue
+        }
+        if line.starts_with("msgid") {
+            msgid = po_quoted(line)
+            has_id = true
+            last_field = 1
+            continue
+        }
+        if line.starts_with("msgstr") {
+            msgstr = po_quoted(line)
+            has_str = true
+            last_field = 2
+            continue
+        }
+        if line.starts_with("\"") {
+            let part = po_quoted(line)
+            if last_field == 1 {
+                msgid.push(part)
+            } else if last_field == 2 {
+                msgstr.push(part)
+            } else if last_field == 3 {
+                msgctxt.push(part)
+            }
+            continue
+        }
+    }
+    if has_id {
+        let key_src = if has_ctxt && !msgctxt.is_empty() { msgctxt.clone() } else { msgid.clone() }
+        for c in comments {
+            out.push("# ")
+            out.push(c)
+            out.push("\n")
+        }
+        out.push(sanitize_key(key_src))
+        out.push(" = ")
+        out.push(escape_pattern_text(msgstr))
+        out.push("\n")
+    }
+    let _ = has_str
+    out
+}
+
+priv fn convert_fluent_pattern(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '{' {
+            let close = find_matching_brace(s, i)
+            if close < s.len() {
+                let inner = trim_slice(s, i + 1, close)
+                if inner.starts_with("$") {
+                    let name = trim_slice(inner, 1, inner.len())
+                    out.push("{$")
+                    out.push(name)
+                    out.push("}")
+                } else {
+                    out.push("\\{")
+                    out.push(escape_pattern_text(inner))
+                    out.push("\\}")
+                }
+                i = close + 1
+                continue
+            }
+        }
+        if b == '\\' || b == '{' || b == '}' {
+            out.push("\\")
+            out.push(s[i..i + 1])
+        } else {
+            out.push(s[i..i + 1])
+        }
+        i += 1
+    }
+    out
+}
+
+/// Import a basic Fluent source (message = pattern, `{$var}` placeables) as message resource text.
+pub fn import_fluent(src: str) -> str {
+    let out = ""
+    let lines = src.lines()
+    let cur_key = ""
+    let cur_val = ""
+    let has_cur = false
+    for raw in lines {
+        let t = raw.trim()
+        if t.is_empty() {
+            if has_cur {
+                out.push(sanitize_key(cur_key))
+                out.push(" = ")
+                out.push(convert_fluent_pattern(cur_val))
+                out.push("\n")
+                has_cur = false
+                cur_key = ""
+                cur_val = ""
+            }
+            continue
+        }
+        if t.starts_with("#") {
+            if has_cur {
+                out.push(sanitize_key(cur_key))
+                out.push(" = ")
+                out.push(convert_fluent_pattern(cur_val))
+                out.push("\n")
+                has_cur = false
+                cur_key = ""
+                cur_val = ""
+            }
+            out.push("# ")
+            out.push(t[1..t.len()].trim())
+            out.push("\n")
+            continue
+        }
+        if raw.starts_with(" ") || raw.starts_with("\t") {
+            if has_cur {
+                cur_val.push("\n")
+                cur_val.push(t)
+            }
+            continue
+        }
+        let eq = t.find("=") catch { _ => t.len() }
+        if eq >= t.len() {
+            continue
+        }
+        if has_cur {
+            out.push(sanitize_key(cur_key))
+            out.push(" = ")
+            out.push(convert_fluent_pattern(cur_val))
+            out.push("\n")
+        }
+        cur_key = t[0..eq].trim().clone()
+        cur_val = t[eq + 1..t.len()].trim().clone()
+        has_cur = true
+    }
+    if has_cur {
+        out.push(sanitize_key(cur_key))
+        out.push(" = ")
+        out.push(convert_fluent_pattern(cur_val))
+        out.push("\n")
+    }
+    out
+}

@@ -1,0 +1,137 @@
+namespace glotte.msg
+
+/// Decode the UTF-8 scalar starting at `at`, returning (code point, byte length).
+pub fn utf8_at(s: str, at: u64) -> (u32, u64) {
+    let b0 = s.byte(at)
+    if b0 < 0x80 {
+        return (b0.to_u32(), 1)
+    }
+    if b0 < 0xE0 {
+        if at + 1 >= s.len() {
+            return (0xFFFD, 1)
+        }
+        let b1 = s.byte(at + 1)
+        let cp = ((b0 & 0x1F).to_u32() << 6) | (b1 & 0x3F).to_u32()
+        return (cp, 2)
+    }
+    if b0 < 0xF0 {
+        if at + 2 >= s.len() {
+            return (0xFFFD, 1)
+        }
+        let b1 = s.byte(at + 1)
+        let b2 = s.byte(at + 2)
+        let cp = ((b0 & 0x0F).to_u32() << 12) | ((b1 & 0x3F).to_u32() << 6) | (b2 & 0x3F).to_u32()
+        return (cp, 3)
+    }
+    if at + 3 >= s.len() {
+        return (0xFFFD, 1)
+    }
+    let b1 = s.byte(at + 1)
+    let b2 = s.byte(at + 2)
+    let b3 = s.byte(at + 3)
+    let cp = ((b0 & 0x07).to_u32() << 18) | ((b1 & 0x3F).to_u32() << 12) | ((b2 & 0x3F).to_u32() << 6) | (b3 & 0x3F).to_u32()
+    (cp, 4)
+}
+
+/// Append a code point in UTF-8 to a Bytes buffer.
+pub fn push_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+priv fn canon_order(mut seq: Vec<u32>) {
+    let n = seq.len()
+    let i: u64 = 0
+    while i < n {
+        if glotte.data.msg.nfc_ccc(seq[i]) == 0 {
+            i += 1
+            continue
+        }
+        let j = i + 1
+        while j < n && glotte.data.msg.nfc_ccc(seq[j]) != 0 {
+            let cj = glotte.data.msg.nfc_ccc(seq[j])
+            let k = j
+            while k > i && glotte.data.msg.nfc_ccc(seq[k - 1]) > cj {
+                let tmp = seq[k - 1]
+                seq[k - 1] = seq[k]
+                seq[k] = tmp
+                k -= 1
+            }
+            j += 1
+        }
+        i = j
+    }
+}
+
+priv fn decompose_cp(cp: u32, mut out: Vec<u32>) {
+    if glotte.data.msg.nfc_decomp(cp) is .Some((a, b)) {
+        decompose_cp(a, mut out)
+        if b != 0 {
+            decompose_cp(b, mut out)
+        }
+    } else {
+        out.push(cp)
+    }
+}
+
+/// Return the NFC-normalized form of a string.
+pub fn nfc(s: str) -> str {
+    let seq: Vec<u32> = []
+    let at: u64 = 0
+    while at < s.len() {
+        let (cp, n) = utf8_at(s, at)
+        decompose_cp(cp, mut seq)
+        at += n
+    }
+    canon_order(mut seq)
+    let res: Vec<u32> = []
+    let starter: u64 = 0
+    let has_starter = false
+    let last_cc: u32 = 0
+    let idx: u64 = 0
+    while idx < seq.len() {
+        let c = seq[idx]
+        let cc = glotte.data.msg.nfc_ccc(c).to_u32()
+        let composed = false
+        if has_starter && (last_cc == 0 || last_cc < cc) {
+            if glotte.data.msg.nfc_compose(res[starter], c) is .Some(comp) {
+                res[starter] = comp
+                composed = true
+            }
+        }
+        if !composed {
+            if cc == 0 {
+                starter = res.len()
+                has_starter = true
+                last_cc = 0
+            } else {
+                last_cc = cc
+            }
+            res.push(c)
+        }
+        idx += 1
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 8)
+    for c in res {
+        push_cp(mut out, c)
+    }
+    out.to_str() ?? ""
+}
+
+/// True when two strings are equal after NFC normalization.
+pub fn nfc_eq(a: str, b: str) -> bool {
+    nfc(a) == nfc(b)
+}

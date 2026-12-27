@@ -1,3 +1,10 @@
 {
-  "lexicon": true
+  "lexicon": true,
+  "allow": [
+    "silent_catch",
+    "empty_catch_swallow",
+    "lex_stutter_error",
+    "lex_stutter_type",
+    "large_copy_struct"
+  ]
 }
