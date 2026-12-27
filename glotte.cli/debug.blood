@@ -1,0 +1,7 @@
+namespace glotte.cli.debug
+
+pub fn run(args: glotte.cli.DebugArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let _ = args
+    std.sys.Stdio.eprintln("glotte debug: not wired yet")
+    1
+}

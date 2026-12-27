@@ -1,0 +1,66 @@
+namespace glotte.cli
+
+/// `glotte check [--locale L] [--source SRC] CATALOGUE...`
+@derive(cli.Command)
+pub struct CheckArgs {
+    @cli.Command(long: "locale", help: "Target locale to validate (default: catalogue frontmatter)")
+    locale: str = "",
+    @cli.Command(long: "source", help: "Source locale catalogue to compare keys against")
+    source: str = "",
+    @cli.Command(positional: true, help: "Catalogue files")
+    files: Vec<str>,
+}
+
+/// `glotte extract [--locale L] [--out FILE] SOURCE...`
+@derive(cli.Command)
+pub struct ExtractArgs {
+    @cli.Command(long: "locale", help: "Source locale written to the catalogue frontmatter")
+    locale: str = "en",
+    @cli.Command(long: "out", help: "Write the extracted catalogue to this file (stdout otherwise)")
+    out: str = "",
+    @cli.Command(positional: true, help: "Blood/bsx source files to scan")
+    files: Vec<str>,
+}
+
+/// `glotte fmt [--write] CATALOGUE...`
+@derive(cli.Command)
+pub struct FmtArgs {
+    @cli.Command(long: "write", help: "Rewrite files in place instead of printing")
+    write: bool = false,
+    @cli.Command(positional: true, help: "Catalogue files")
+    files: Vec<str>,
+}
+
+/// `glotte debug --locale L --key K [--number N | --decimal D | --ordinal]`
+@derive(cli.Command)
+pub struct DebugArgs {
+    @cli.Command(long: "locale", help: "Locale to inspect")
+    locale: str = "en",
+    @cli.Command(long: "key", help: "Message key to inspect")
+    key: str = "",
+    @cli.Command(long: "number", help: "Integer value for plural operands")
+    number: str = "",
+    @cli.Command(long: "decimal", help: "Decimal value for plural operands")
+    decimal: str = "",
+    @cli.Command(long: "ordinal", help: "Use ordinal plural rules")
+    ordinal: bool = false,
+    @cli.Command(long: "catalogue", help: "Catalogue file holding the message")
+    catalogue: str = "",
+}
+
+/// `glotte pseudo [--locale L] CATALOGUE...`
+@derive(cli.Command)
+pub struct PseudoArgs {
+    @cli.Command(long: "locale", help: "Locale to pseudo-localize")
+    locale: str = "",
+    @cli.Command(positional: true, help: "Catalogue files")
+    files: Vec<str>,
+}
+
+/// Shared aorte metadata for every glotte subcommand.
+pub fn ext(name: str) -> aorte.Ext {
+    aorte.Ext.new(move name.clone())
+        .about("glotte i18n tooling")
+        .version("0.1.0")
+        .with_explain()
+}

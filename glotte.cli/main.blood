@@ -1,5 +1,49 @@
 namespace glotte.cli
 
-pub fn main() -> u8 {
-    0
+priv fn usage() -> str {
+    "glotte <command> [options]\n\nCommands:\n  check     validate catalogues (missing keys, malformed MF2, plural categories)\n  extract   scan .blood/.bsx sources for t(\"key\") literals\n  fmt       print a catalogue in canonical form\n  debug     explain locale resolution, plural operands and resolved patterns\n  pseudo    pseudo-localize a catalogue\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let args = std.os.args()
+    if args.len() == 0 {
+        std.sys.Stdio.write_out(usage()) catch {
+            _ => return 1
+        }
+        return 2
+    }
+    let cmd = args[0]
+    let rest = args.slice(1, args.len())
+    if cmd == "check" {
+        return aorte.run<CheckArgs>(ext("glotte check")) { a => glotte.cli.check.run(a) }
+    }
+    if cmd == "extract" {
+        return aorte.run<ExtractArgs>(ext("glotte extract")) { a => glotte.cli.extract.run(a) }
+    }
+    if cmd == "fmt" {
+        return aorte.run<FmtArgs>(ext("glotte fmt")) { a => glotte.cli.fmt.run(a) }
+    }
+    if cmd == "debug" {
+        return aorte.run<DebugArgs>(ext("glotte debug")) { a => glotte.cli.debug.run(a) }
+    }
+    if cmd == "pseudo" {
+        return aorte.run<PseudoArgs>(ext("glotte pseudo")) { a => glotte.cli.pseudo.run(a) }
+    }
+    if cmd == "--version" || cmd == "-V" {
+        std.sys.Stdio.write_out("glotte 0.1.0\n") catch {
+            _ => return 1
+        }
+        return 0
+    }
+    std.sys.Stdio.eprintln(usage())
+    2
+}
+
+test "usage lists every subcommand" {
+    let text = usage()
+    assert text.contains("check")
+    assert text.contains("extract")
+    assert text.contains("fmt")
+    assert text.contains("debug")
+    assert text.contains("pseudo")
 }

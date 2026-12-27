@@ -1,6 +1,27 @@
 Lock {
   deps: [
     LockedDep {
+      name: "aorte"
+      url: "https://github.com/elcoosp/aorte.git"
+      version: "0.1.0"
+      commit: "a413e0ef22e17643ba9b59231cf83f0109f7363c"
+      hash: "blake3:bf7bd27ee9786b260f3244fa9cc5b7ec5803a7d69045f5dc6a483c75aa663bfc"
+      path: "aorte"
+      deps: ["config", "verify"]
+      caps: [.Env, .Fs, .Stdio, .Tty]
+    }
+    LockedDep {
+      name: "config"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.25"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:50936116e42d45d5574bcc19bf4ed9d26ec3273ba18f9bfde83d785c9c6770a4"
+      path: "pkg/config"
+      deps: ["toml"]
+      caps: [.Env, .Fs]
+    }
+    LockedDep {
       name: "decimal"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -8,6 +29,23 @@ Lock {
       commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
       hash: "blake3:918f0356d5f8815f6728cfc382a3557830a76ac40cb9e5f049c0be0b02c6ac98"
       path: "pkg/decimal"
+    }
+    LockedDep {
+      name: "toml"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:8544f6e7adf1b4ea304352f605ac062907ce7dd3cbe77fc09ad2acaf732c179c"
+      path: "pkg/toml"
+    }
+    LockedDep {
+      name: "verify"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.25"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:aba798d9b2015ce8b0b00bd7c4b261c4eb4dce4e5ebe5681493b44d6226e4b0a"
+      path: "pkg/verify"
     }
   ]
 }

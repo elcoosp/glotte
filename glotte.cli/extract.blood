@@ -1,0 +1,7 @@
+namespace glotte.cli.extract
+
+pub fn run(args: glotte.cli.ExtractArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let _ = args
+    std.sys.Stdio.eprintln("glotte extract: not wired yet")
+    1
+}
