@@ -1,0 +1,7 @@
+Package {
+    name: "glotte.cli"
+    version: "0.1.0"
+    entry: "glotte.cli.main"
+    caps: [.Fs, .Stdio]
+    deps: [Dep { name: "glotte", caps: [] }]
+}

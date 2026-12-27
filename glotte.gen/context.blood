@@ -1,0 +1,32 @@
+namespace glotte.gen
+
+/// Shared generation context: where CLDR lives, where generated tables go, which locales.
+pub struct Context {
+    pub cldr_root: str,
+    pub out_root: str,
+    pub locales: Vec<str>,
+}
+
+/// Closed error set for the generator.
+pub enum Error {
+    Io,
+    Bad,
+    Write,
+}
+
+/// Read a text file or fail with the generator error set.
+pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.read_text(path) catch { _ => fail .Io }
+}
+
+/// Write a text file or fail with the generator error set.
+pub fn write_text(path: str, text: str) needs { std.sys.Fs } fails { Error } {
+    std.sys.write_text(path, text) catch { _ => fail .Write }
+}
+
+/// True when the path exists.
+pub fn exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch {
+        _ => false
+    }
+}

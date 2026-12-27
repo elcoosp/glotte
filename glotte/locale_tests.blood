@@ -1,0 +1,24 @@
+namespace glotte.locale
+
+test "parses a simple tag" {
+    let l = parse("fr") ?? root()
+    assert to_str(l) == "fr"
+}
+
+test "rejects empty" {
+    let r = try parse("")
+    assert r.is_err()
+}
+
+test "matches exact locale" {
+    let supported: [Locale] = [parse("en") ?? root(), parse("fr") ?? root()]
+    let m = best_match([parse("fr") ?? root()], supported)
+    assert m.confidence == .Exact
+    assert to_str(m.locale) == "fr"
+}
+
+test "accept-language picks highest q" {
+    let supported: [Locale] = [parse("en") ?? root(), parse("ja") ?? root()]
+    let picked = match_accept("en;q=0.4, ja;q=0.9", supported)
+    assert to_str(picked) == "ja"
+}

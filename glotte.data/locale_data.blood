@@ -1,0 +1,6 @@
+namespace glotte.data.locale
+
+/// Placeholder until the locale generator lands.
+pub fn schema_version() -> u64 {
+    1
+}

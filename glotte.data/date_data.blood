@@ -1,0 +1,6 @@
+namespace glotte.data.date
+
+/// Placeholder until the date generator lands.
+pub fn schema_version() -> u64 {
+    1
+}

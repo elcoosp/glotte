@@ -1,0 +1,5 @@
+namespace glotte.data
+
+pub fn cldr_version() -> str {
+    "45"
+}

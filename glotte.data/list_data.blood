@@ -1,0 +1,6 @@
+namespace glotte.data.list
+
+/// Placeholder until the list generator lands.
+pub fn schema_version() -> u64 {
+    1
+}

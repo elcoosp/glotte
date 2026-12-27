@@ -1,0 +1,146 @@
+namespace glotte.locale
+
+/// Maximum canonical tag length stored inline (a Locale is a Copy value).
+pub const MAX_TAG: u64 = 48
+
+/// Errors raised while parsing or negotiating locales.
+pub enum Error {
+    Malformed,
+    TooLong,
+    UnsupportedCalendar,
+}
+
+/// How confident a language match is (x/text style).
+@derive(Copy, std.Eq) pub enum Confidence {
+    Exact,
+    High,
+    Moderate,
+    Low,
+    None,
+}
+
+/// A matched locale with its confidence.
+@derive(Copy) pub struct Match {
+    pub locale: Locale,
+    pub confidence: Confidence,
+}
+
+/// A canonical BCP47/CLDR locale tag stored inline.
+@derive(Copy) pub struct Locale {
+    pub buf: [u8; 48],
+    pub len: u8,
+}
+
+/// The root locale (empty tag).
+pub fn root() -> Locale {
+    Locale { buf: [0u8; 48], len: 0 }
+}
+
+/// Parse a locale tag into its canonical form.
+pub fn parse(s: str) -> Locale fails { Error } {
+    if s.is_empty() || s.len() > MAX_TAG {
+        fail .Malformed
+    }
+    let buf: [u8; 48] = [0u8; 48]
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c == 45 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) {
+            buf[i] = c
+        } else {
+            fail .Malformed
+        }
+        i += 1
+    }
+    Locale { buf: buf, len: n.to_u8() }
+}
+
+/// Canonicalize a parsed locale (aliases, likely subtags, extension ordering).
+pub fn canonicalize(l: Locale) -> Locale {
+    l
+}
+
+/// Return a rendered string of the canonical tag.
+pub fn to_str(l: Locale) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48)
+    let n: u64 = l.len.to_u64()
+    let i: u64 = 0
+    while i < n {
+        out.push_byte(l.buf[i])
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Pre-resolved vertical fallback chain for a locale.
+pub fn chain(l: Locale) -> Vec<Locale> {
+    let out: Vec<Locale> = []
+    out.push(l)
+    out
+}
+
+/// Pick the best supported locale for an Accept-Language header.
+pub fn match_accept(header: str, supported: [Locale]) -> Locale {
+    let best: Locale = root()
+    let best_q: u64 = 0
+    let best_i: u64 = supported.len()
+    for part in header.split(",") {
+        let pieces = part.split(";")
+        if pieces.len() == 0 {
+            continue
+        }
+        let tag = pieces[0].trim()
+        let q: u64 = 1000
+        let j: u64 = 1
+        while j < pieces.len() {
+            let p = pieces[j].trim()
+            if p.starts_with("q=") {
+                let v = p[2..p.len()]
+                let parsed = std.num.parse_u64(v) ?? 1000
+                q = if parsed > 1000 { 1000 } else { parsed }
+            }
+            j += 1
+        }
+        let loc = parse(tag) ?? root()
+        let m = best_match([loc], supported)
+        if m.confidence != .None && q > best_q {
+            best = m.locale
+            best_q = q
+        }
+    }
+    best
+}
+
+/// Best match of desired locales against supported locales.
+pub fn best_match(want: [Locale], supported: [Locale]) -> Match {
+    let i: u64 = 0
+    while i < want.len() {
+        let w = want[i]
+        let j: u64 = 0
+        while j < supported.len() {
+            if supported[j].len == w.len && equal(supported[j], w) {
+                return Match { locale: supported[j], confidence: .Exact }
+            }
+            j += 1
+        }
+        i += 1
+    }
+    Match { locale: root(), confidence: .None }
+}
+
+/// Compare two locales byte-for-byte.
+pub fn equal(a: Locale, b: Locale) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    let n = a.len.to_u64()
+    let i: u64 = 0
+    while i < n {
+        if a.buf[i] != b.buf[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}

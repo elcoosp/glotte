@@ -1,0 +1,7 @@
+namespace glotte.gen.locale
+
+/// Generate the locale tables into the data package. Returns a report line.
+pub fn generate(ctx: glotte.gen.Context) -> str fails { glotte.gen.Error } {
+    let _ = ctx
+    "locale: stub"
+}

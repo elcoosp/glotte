@@ -1,0 +1,6 @@
+namespace glotte.data.num
+
+/// Placeholder until the num generator lands.
+pub fn schema_version() -> u64 {
+    1
+}

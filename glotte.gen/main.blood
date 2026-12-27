@@ -1,0 +1,104 @@
+namespace glotte.gen
+
+priv fn arg_value(args: [str], name: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == name {
+            return .Some(args[i + 1].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn split_commas(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in s.split(",") {
+        let p = part.trim()
+        if !p.is_empty() {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+priv fn run(ctx: Context, domain: str, mut rows: Vec<str>) -> u8 needs { std.sys.Fs } {
+    let names: Vec<str> = ["locale", "plural", "num", "date", "list", "msg", "collate"]
+    for name in names {
+        if domain == "all" || domain == name {
+            let line = if name == "locale" {
+                glotte.gen.locale.generate(ctx) catch {
+                    _ => {
+                        rows.push("FAILED locale".clone())
+                        continue
+                    }
+                }
+            } else if name == "plural" {
+                glotte.gen.plural.generate(ctx) catch {
+                    _ => {
+                        rows.push("FAILED plural".clone())
+                        continue
+                    }
+                }
+            } else if name == "num" {
+                glotte.gen.num.generate(ctx) catch {
+                    _ => {
+                        rows.push("FAILED num".clone())
+                        continue
+                    }
+                }
+            } else if name == "date" {
+                glotte.gen.date.generate(ctx) catch {
+                    _ => {
+                        rows.push("FAILED date".clone())
+                        continue
+                    }
+                }
+            } else if name == "list" {
+                glotte.gen.list.generate(ctx) catch {
+                    _ => {
+                        rows.push("FAILED list".clone())
+                        continue
+                    }
+                }
+            } else if name == "msg" {
+                glotte.gen.msg.generate(ctx) catch {
+                    _ => {
+                        rows.push("FAILED msg".clone())
+                        continue
+                    }
+                }
+            } else {
+                glotte.gen.collate.generate(ctx) catch {
+                    _ => {
+                        rows.push("FAILED collate".clone())
+                        continue
+                    }
+                }
+            }
+            rows.push(line)
+        }
+    }
+    if rows.len() == 0 {
+        rows.push("unknown domain".clone())
+        return 2
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let domain = arg_value(args, "--domain") ?? "all"
+    let locales_str = arg_value(args, "--locales") ?? "en,fr,ar,ja,ru"
+    let cldr = arg_value(args, "--cldr") ?? "data/cldr"
+    let out = arg_value(args, "--out") ?? "glotte.data"
+    let ctx = Context { cldr_root: cldr, out_root: out, locales: split_commas(locales_str) }
+    let rows: Vec<str> = []
+    let rc = run(ctx, domain, mut rows)
+    for row in rows {
+        std.sys.Stdio.write_out("${row}\n") catch {
+            _ => ()
+        }
+    }
+    rc
+}

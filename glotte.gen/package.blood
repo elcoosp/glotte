@@ -1,0 +1,7 @@
+Package {
+    name: "glotte.gen"
+    version: "0.1.0"
+    entry: "glotte.gen.main"
+    caps: [.Fs, .Stdio, .Env]
+    deps: [Dep { name: "glotte", caps: [] }]
+}

@@ -1,0 +1,6 @@
+namespace glotte.data.plural
+
+/// Placeholder until the plural generator lands.
+pub fn schema_version() -> u64 {
+    1
+}

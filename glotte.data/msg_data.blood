@@ -1,0 +1,6 @@
+namespace glotte.data.msg
+
+/// Placeholder until the msg generator lands.
+pub fn schema_version() -> u64 {
+    1
+}
