@@ -5,7 +5,7 @@
 ### Added
 - Time zone names in `glotte.date`: `format_zone`, `format_datetime`, `format_pattern` with baked
   CLDR zone/metazone names and GMT/UTC offset fallbacks (`-u-hc-` aware).
-- Numeric `Style.Compact` (CLDR compact patterns short/long) and `Style.Unit` (234 CDLR unit ids,
+- Numeric `Style.Compact` (CLDR compact patterns short/long) and `Style.Unit` (234 CLDR unit ids,
   short/long, plural-aware patterns) with `with_unit` / `format_unit`.
 - Collation tailorings for `sv` and `es` built generically from CLDR rules; `en`/`fr`/`de` map to
   root per CLDR standard collation.
