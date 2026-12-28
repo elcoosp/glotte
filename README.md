@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/elcoosp/glotte.svg)](https://bloodpkg.org/pkg/elcoosp/glotte/)
+
 <div align="center">
   <img src="https://cdn.jsdelivr.net/gh/elcoosp/glotte@main/docs/logo.png" alt="glotte Logo" width="300"/>
   <p>
