@@ -533,15 +533,16 @@ pub fn generate(ctx: glotte.gen.Context) -> str needs { std.sys.Fs } fails { glo
         }
 
         mz_loc_offsets.push(mz_loc_flat.len())
-        let mz_node = need(tzn, "metazone")?
-        collect_metazone_name_entries(mz_node, mut mz_loc_flat)?
-        let mz_scan = mz_loc_offsets[mz_loc_offsets.len() - 1]
-        while mz_scan + 7 <= mz_loc_flat.len() {
-            let mz_id = mz_loc_flat[mz_scan]
-            if find_str(mz_union, mz_id) == std.u64.MAX {
-                mz_union.push(mz_id.clone())
+        if opt_field(tzn, "metazone") is .Some(mz_node) {
+            collect_metazone_name_entries(mz_node, mut mz_loc_flat)?
+            let mz_scan = mz_loc_offsets[mz_loc_offsets.len() - 1]
+            while mz_scan + 7 <= mz_loc_flat.len() {
+                let mz_id = mz_loc_flat[mz_scan]
+                if find_str(mz_union, mz_id) == std.u64.MAX {
+                    mz_union.push(mz_id.clone())
+                }
+                mz_scan += 7
             }
-            mz_scan += 7
         }
 
         zone_names_loc_offsets.push(zone_names_loc_flat.len())

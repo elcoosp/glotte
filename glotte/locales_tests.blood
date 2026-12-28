@@ -100,3 +100,36 @@ test "expanded locales right to left" {
     assert !glotte.locale.is_rtl(loc("hi"))
     assert !glotte.locale.is_rtl(loc("fil"))
 }
+
+test "hundred locales cover numerics, lists, dates and plurals" {
+    let extra: [str] = ["be", "bs", "mk", "ka", "az", "uz", "ky", "tg", "mn", "my", "km", "lo",
+        "si", "ne", "mr", "gu", "pa", "te", "kn", "ml", "or", "as", "zu", "xh", "ha", "yo", "ig",
+        "am", "so", "rw", "lb", "fo", "ga", "gd", "br", "eu", "gl", "oc", "rm", "ckb", "ps", "sd",
+        "tt", "ug", "jv", "su", "ceb", "mi", "yi", "ba"]
+    assert extra.len() == 50
+    for tag in extra {
+        let l = glotte.locale.parse(tag) ?? glotte.locale.root()
+        assert !glotte.locale.to_str(l).is_empty()
+        assert !num("1234567.89", tag).is_empty()
+        assert !lst(tag).is_empty()
+        assert !day(tag).is_empty()
+        assert !lang(tag).is_empty()
+        assert glotte.plural.categories(l, .Cardinal) != 0
+    }
+}
+
+test "new locales golden values" {
+    assert num("1234567.89", "be") == "1\u{a0}234\u{a0}567,89"
+    assert num("1234567.89", "eu") == "1.234.567,89"
+    assert num("1234567.89", "ckb") == "\u{661}\u{66c}\u{662}\u{663}\u{664}\u{66c}\u{665}\u{666}\u{667}\u{66b}\u{668}\u{669}"
+    assert lst("be") == "a, b і c"
+    assert lst("ka") == "a, b და c"
+    assert lst("km") == "a, b និង c"
+    assert lst("gd") == "a, b agus c"
+    assert day("be").starts_with("27 снежня 2026")
+    assert day("ka") == "27 დეკემბერი, 2026"
+    assert day("eu") == "2026(e)ko abenduaren 27(a)"
+    assert glotte.plural.category_i64(loc("be"), 2, .Cardinal) == .Few
+    assert glotte.plural.category_i64(loc("gd"), 2, .Cardinal) == .Two
+    assert glotte.plural.category_i64(loc("ka"), 2, .Cardinal) == .Other
+}

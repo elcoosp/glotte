@@ -83,13 +83,26 @@ priv fn fast_or_eval(code: u64, kb: u8, value: u64) -> Category {
     if fast != 255 {
         return cat_from_byte(fast)
     }
-    evaluate_int(glotte.data.plural.program_code(code, kb), value)
+    let r = glotte.data.plural.program_range(code, kb)
+    let buf: [u8; 320] = [0u8; 320]
+    let pi: u64 = 0
+    while pi < r.1 && pi < 320 {
+        buf[pi] = glotte.data.plural.program_byte(r.0 + pi)
+        pi += 1
+    }
+    evaluate_int(buf[0..pi], value)
 }
 
 /// Select the plural category for pre-computed operands (component formatting, tests).
 pub fn category_operands(loc: glotte.locale.Locale, ops: Operands, kind: PluralKind) -> Category {
-    let prog = glotte.data.plural.program_code(lang_code(loc), kind_byte(kind))
-    evaluate(prog, ops)
+    let r = glotte.data.plural.program_range(lang_code(loc), kind_byte(kind))
+    let buf: [u8; 320] = [0u8; 320]
+    let pi: u64 = 0
+    while pi < r.1 && pi < 320 {
+        buf[pi] = glotte.data.plural.program_byte(r.0 + pi)
+        pi += 1
+    }
+    evaluate(buf[0..pi], ops)
 }
 
 /// Derive plural operands from a decimal value.

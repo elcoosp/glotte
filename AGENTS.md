@@ -3,7 +3,7 @@
 ## Ground rules
 
 - Language: **English only** in code, comments, docs, tests.
-- Toolchain: Blood `0.0.25`. Put it on PATH in every shell: `export PATH="$HOME/.blood/bin:$PATH"`.
+- Toolchain: Blood `0.0.26`. Put it on PATH in every shell: `export PATH="$HOME/.blood/bin:$PATH"`.
 - Read `docs/architecture.md` and the relevant `docs/milestones/m*.md` task list before editing.
 - Blood skill reference: `~/.blood/toolchains/v0.0.25/share/skill/SKILL.md`,
   `references/language.md`, `references/errors.md`, `references/traps.md`.
@@ -40,10 +40,13 @@ workaround in your own file and state the blocker in your final report.
 - `glotte.gen` is one program with per-domain generators. `glotte.gen/main.blood` dispatches:
   `blood run glotte.gen.main -- --domain <name> --locales en,fr,ar,ja,ru --cldr data/cldr --out glotte.data`.
 - CLDR JSON is vendored under `data/cldr/` (Unicode License V3). Never fetch at runtime.
-- Locales in scope (50): `en`, `fr`, `ar`, `ja`, `ru`, `de`, `es`, `it`, `pt`, `zh`, `ko`, `hi`, `pl`,
-  `tr`, `id`, `nl`, `sv`, `da`, `fi`, `nb`, `is`, `uk`, `cs`, `sk`, `hu`, `ro`, `bg`, `el`, `hr`,
-  `sr`, `sl`, `lt`, `lv`, `et`, `he`, `fa`, `ur`, `vi`, `th`, `ms`, `fil`, `bn`, `ta`, `ca`, `cy`,
-  `af`, `sq`, `kk`, `hy`, `sw`.
+- Locales in scope (100): `en`, `fr`, `ar`, `ja`, `ru`, `de`, `es`, `it`, `pt`, `zh`, `ko`,
+  `hi`, `pl`, `tr`, `id`, `nl`, `sv`, `da`, `fi`, `nb`, `is`, `uk`, `cs`, `sk`, `hu`, `ro`, `bg`,
+  `el`, `hr`, `sr`, `sl`, `lt`, `lv`, `et`, `he`, `fa`, `ur`, `vi`, `th`, `ms`, `fil`, `bn`, `ta`,
+  `ca`, `cy`, `af`, `sq`, `kk`, `hy`, `sw`, `be`, `bs`, `mk`, `ka`, `az`, `uz`, `ky`, `tg`, `mn`,
+  `my`, `km`, `lo`, `si`, `ne`, `mr`, `gu`, `pa`, `te`, `kn`, `ml`, `or`, `as`, `zu`, `xh`, `ha`,
+  `yo`, `ig`, `am`, `so`, `rw`, `lb`, `fo`, `ga`, `gd`, `br`, `eu`, `gl`, `oc`, `rm`, `ckb`,
+  `ps`, `sd`, `tt`, `ug`, `jv`, `su`, `ceb`, `mi`, `yi`, `ba`.
 
 ## Verification
 

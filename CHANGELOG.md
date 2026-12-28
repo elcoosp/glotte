@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.6.0 — 100 locales, Blood 0.0.26
+
+### Added
+- 50 more CLDR locales (100 total): be, bs, mk, ka, az, uz, ky, tg, mn, my, km, lo, si, ne, mr,
+  gu, pa, te, kn, ml, or, as, zu, xh, ha, yo, ig, am, so, rw, lb, fo, ga, gd, br, eu, gl, oc,
+  rm, ckb, ps, sd, tt, ug, jv, su, ceb, mi, yi, ba. Generated data now covers 393 plural rules,
+  6000 list patterns, 5580 date skeletons, 163 metazones.
+- Coverage tests for the new locales: non-empty numbers/lists/dates/display/plurals over all 50
+  new tags, plus golden values (be, eu, ckb native digits, ka, km, gd, plural categories).
+- Generator now tolerates locales without ordinal rules (xh) and without metazone names (ckb).
+
+### Changed
+- Toolchain 0.0.26: pooled plural bytecode (`program_range` + `program_byte`), declared CLI deps
+  (`glotte.data`, `decimal`), `blood pkg fetch` in CI, `glotte.cli` deps updated.
+
 ## v0.5.0 — 50 CLDR locales
 
 ### CI

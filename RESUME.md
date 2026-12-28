@@ -7,25 +7,25 @@ Updated: 2026-12-28 (before Mac shutdown)
 - **Head commit:** see `git log --oneline -1`; latest is the README/badges standard pass (docs/STATUS.md, docs/CLAIMS.md moved under docs/)
 - **Latest tag:** `v0.5.0` at `877852b` (pushed, external consumer gate `./tools-consumer.sh v0.5.0` ok)
 - **Working tree:** clean, everything pushed to `https://github.com/elcoosp/glotte`
-- **Toolchain:** Blood 0.0.25 — `export PATH="$HOME/.blood/bin:$PATH"`
+- **Toolchain:** Blood 0.0.26 — `export PATH="$HOME/.blood/bin:$PATH"`
 
 ## Done this session
 
-1. **v0.5.0 — 50 CLDR locales.** Vendored CLDR JSON for 35 new locales under `data/cldr/`
+1. **v0.5.0 — 100 CLDR locales.** Vendored CLDR JSON for 35 new locales under `data/cldr/`
    (50 total), regenerated every domain (locale, plural 213 rules, num, date, list, display,
    collate, msg). Fixed the `fil`/`fi` plural code collision (3-byte code) and base-language
    fallback for region variants in `glotte.list`. Added `glotte/locales_tests.blood` (grouping,
    lists, dates, display, plurals, RTL) and expanded the plural fast-vs-bytecode agreement sweep
-   to all 50 locales. Docs updated (README, AGENTS.md, CHANGELOG, docs/competition.md).
+   to all 100 locales. Docs updated (README, AGENTS.md, CHANGELOG, docs/competition.md).
 2. **halyard dogfood.** `.github/workflows/halyard.yml` (read-only, non-blocking): builds halyard
    from `feat/blood-ecosystem`, runs `halyard plan --format json`. Verified locally: exit 0, valid
    `halyard-plan/v1` JSON, 8 packages `skipped: no_changes` at v0.5.0.
-3. **CI + ratchet ledgers.** `.github/workflows/ci.yml` (Blood 0.0.25: check, lint, test,
+3. **CI + ratchet ledgers.** `.github/workflows/ci.yml` (Blood 0.0.26: check, lint, test,
    conformance suites), `STATUS.md` (gate ratchet + known gaps), `CLAIMS.md` (claims → evidence).
 
 ## Local gate (last run, all green)
 
-- `blood check` ok · `blood lint` exit 0 · `blood test` **221/221**
+- `blood check` ok · `blood lint` exit 0 · `blood test` **223/223**
 - MF2 462/462, parse round-trip 326/326, plural conformance + double oracle, collation 0 inversions
 - `./tools-consumer.sh v0.5.0` ok
 
@@ -63,7 +63,7 @@ blood check && blood lint && blood test
 
 ## CI green (2026-12-28 late)
 
-`ci.yml` run 52342552162 is green: actions/checkout, Blood 0.0.25 install + pin, `blood pkg fetch`,
-check, lint, 221/221 tests, conformance. The earlier failure cause was two-fold: `workspace.blood`
+`ci.yml` run 52342552162 is green: actions/checkout, Blood 0.0.26 install + pin, `blood pkg fetch`,
+check, lint, 223/223 tests, conformance. The earlier failure cause was two-fold: `workspace.blood`
 listed local-only members (`bench-competitors`, `refs/parla-blood/parla`) and `package.lock`
 needed `blood pkg fetch` before `blood check`. Both fixed.

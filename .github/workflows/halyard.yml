@@ -1,6 +1,8 @@
 name: halyard plan
 
 on:
+  push:
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -8,21 +10,15 @@ permissions:
 
 jobs:
   halyard:
-    # Disabled until halyard ships a prebuilt installer: building halyard from source costs
-    # minutes per run. Re-enable with the published installer snippet and add push/pull_request
-    # triggers back.
-    if: false
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           fetch-tags: true
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Build halyard from the Blood branch
-        run: cargo install --git https://github.com/elcoosp/halyard --branch feat/blood-ecosystem halyard-cli
-      - name: Plan releases
+      - name: Install halyard
+        run: curl -LsSf https://github.com/elcoosp/halyard/releases/latest/download/halyard-install.sh | sh
+      - name: Dogfood halyard plan
         run: halyard plan --format json > halyard-plan.json
       - name: Show plan
         run: cat halyard-plan.json

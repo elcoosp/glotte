@@ -19,8 +19,8 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Pin toolchain 0.0.25
         run: |
-          blood toolchain install 0.0.25
-          blood toolchain default 0.0.25
+          blood toolchain install 0.0.26
+          blood toolchain default 0.0.26
       - name: Fetch packages
         run: blood pkg fetch
       - name: Check

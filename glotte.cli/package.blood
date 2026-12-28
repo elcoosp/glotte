@@ -5,6 +5,8 @@ Package {
     caps: [.Fs, .Stdio, .Env, .Tty]
     deps: [
         Dep { name: "glotte", caps: [] }
+        Dep { name: "glotte.data", caps: [] }
+        Dep { name: "decimal", source: .Blood, caps: [] }
         Dep { name: "syntax", source: .Blood, caps: [] }
         Dep {
             name: "thrombin"

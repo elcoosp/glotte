@@ -589,7 +589,15 @@ priv fn extract_kind(src: str, table_key: str, loc: str) -> Vec<RuleRec> fails {
         _ => fail .Bad
     }
     let locobj = table.field(loc) catch {
-        _ => fail .Bad
+        _ => {
+            let out: Vec<RuleRec> = []
+            let body: Vec<u8> = []
+            body.push(0x04)
+            body.push(0x00)
+            let mods: Vec<u64> = []
+            out.push(RuleRec { cat: 5u8, bytes: body, cond: "true", mods: mods })
+            return out
+        }
     }
     let names: [str] = ["zero", "one", "two", "few", "many", "other"]
     let out: Vec<RuleRec> = []
@@ -755,43 +763,49 @@ pub fn generate(ctx: glotte.gen.Context) -> str needs { std.sys.Fs } fails { glo
     out.push_str("pub const BIT_FEW: u32 = 8\n")
     out.push_str("pub const BIT_MANY: u32 = 16\n")
     out.push_str("pub const BIT_OTHER: u32 = 32\n\n")
-    out.push_str("priv const EMPTY: [u8] = []\n\n")
-
     let total_bytes: u64 = 0
     let rule_count: u64 = 0
+    let offs: Vec<u64> = []
+    let lens: Vec<u64> = []
+    let pool: Vec<u8> = []
     for s in sets {
-        let name = const_name(s.loc, s.kind)
-        out.push_str("priv const ")
-        out.push_str(name)
-        out.push_str(": [u8] = [")
-        emit_bytes(mut out, s.program)
-        out.push_str("]\n")
+        offs.push(pool.len())
+        lens.push(s.program.len())
+        for b in s.program {
+            pool.push(b)
+        }
         total_bytes += s.program.len()
         rule_count += s.rules
     }
-    out.push_str("\n")
-    out.push_str("/// Packed bytecode for a three-byte language code (2-letter codes have a zero third byte) and plural kind.\n")
-    out.push_str("pub fn program_code(code: u64, kind: u8) -> [u8] {\n")
+    out.push_str("/// Read one byte from the packed bytecode pool.\n")
+    out.push_str("pub fn program_byte(i: u64) -> u8 {\n")
+    out.push_str("    if i < ${pool.len()} {\n        PROGRAM_POOL[i]\n    } else {\n        0\n    }\n")
+    out.push_str("}\n\n")
+    out.push_str("priv const PROGRAM_POOL: [u8; ${pool.len()}] = [")
+    emit_bytes(mut out, pool)
+    out.push_str("]\n\n")
+    out.push_str("/// Byte range of the packed bytecode for a three-byte language code (2-letter codes have a zero third byte) and plural kind.\n")
+    out.push_str("pub fn program_range(code: u64, kind: u8) -> (u64, u64) {\n")
     out.push_str("    if kind == 0 {\n")
+    let si: u64 = 0
     for s in sets {
         if s.kind == 0 {
             let code = loc_code(s.loc)
-            out.push_str("        if code == ${code} {\n            return ")
-            out.push_str(const_name(s.loc, s.kind))
-            out.push_str("\n        }\n")
+            out.push_str("        if code == ${code} {\n            return (${offs[si]}, ${lens[si]})\n        }\n")
         }
+        si += 1
     }
     out.push_str("    } else {\n")
+    si = 0
     for s in sets {
         if s.kind == 1 {
             let code = loc_code(s.loc)
-            out.push_str("        if code == ${code} {\n            return ")
-            out.push_str(const_name(s.loc, s.kind))
-            out.push_str("\n        }\n")
+            out.push_str("        if code == ${code} {\n            return (${offs[si]}, ${lens[si]})\n        }\n")
         }
+        si += 1
     }
     out.push_str("    }\n")
-    out.push_str("    EMPTY\n")
+    out.push_str("    (0, 0)\n")
     out.push_str("}\n\n")
 
     out.push_str("/// Category mask for a three-byte language code and plural kind.\n")
@@ -859,13 +873,13 @@ pub fn generate(ctx: glotte.gen.Context) -> str needs { std.sys.Fs } fails { glo
     out.push_str("}\n\n")
 
     out.push_str("/// Packed bytecode for a locale language tag and plural kind (compatibility wrapper).\n")
-    out.push_str("pub fn program(tag: [u8; 48], lang_len: u64, kind: u8) -> [u8] {\n")
-    out.push_str("    if lang_len < 2 {\n        return EMPTY\n    }\n")
+    out.push_str("pub fn program(tag: [u8; 48], lang_len: u64, kind: u8) -> (u64, u64) {\n")
+    out.push_str("    if lang_len < 2 {\n        return (0, 0)\n    }\n")
     out.push_str("    let a = tag[0]\n    let b = tag[1]\n")
     out.push_str("    let al = if a >= 65 && a <= 90 { a + 32 } else { a }\n")
     out.push_str("    let bl = if b >= 65 && b <= 90 { b + 32 } else { b }\n")
     out.push_str("    let c = if lang_len >= 3 { let t = tag[2]\n    let tl = if t >= 65 && t <= 90 { t + 32 } else { t }\n    al.to_u64() * 65536 + bl.to_u64() * 256 + tl.to_u64() } else { al.to_u64() * 65536 + bl.to_u64() * 256 }\n")
-    out.push_str("    program_code(c, kind)\n")
+    out.push_str("    program_range(c, kind)\n")
     out.push_str("}\n\n")
 
     out.push_str("/// Category mask for a locale language tag and plural kind (compatibility wrapper).\n")
