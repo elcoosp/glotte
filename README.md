@@ -81,7 +81,8 @@ let loc = glotte.locale.parse("de-AT") ?? glotte.locale.root()
 let rtl = glotte.locale.is_rtl(glotte.locale.parse("he") ?? glotte.locale.root())
 
 let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
-glotte.num.format(dec, loc, glotte.num.NumberOptions { min_fraction: 2, max_fraction: 2 }, mut out)
+let d = decimal.Decimal.parse("1234567.89") ?? decimal.Decimal.ZERO
+glotte.num.format(d, loc, glotte.num.NumberOptions { min_fraction: 2, max_fraction: 2 }, mut out)
 glotte.num.format_currency_minor(123450i64, "EUR", loc, .Standard, mut out)
 glotte.num.format_bytes(1536u64, loc, false, mut out)
 ```
