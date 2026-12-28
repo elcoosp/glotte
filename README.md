@@ -9,7 +9,7 @@
     <a href="https://github.com/elcoosp/glotte/releases/latest"><img src="https://img.shields.io/github/v/release/elcoosp/glotte?style=flat-square" alt="Latest release"/></a>
     <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue?style=flat-square" alt="License: MIT OR Apache-2.0"/></a>
     <a href="workspace.blood"><img src="https://img.shields.io/badge/blood-0.0.25-B3122E?style=flat-square" alt="Blood toolchain 0.0.25"/></a>
-    <a href="docs/STATUS.md"><img src="https://img.shields.io/badge/tests-257%20passing-brightgreen?style=flat-square" alt="Tests passing"/></a>
+    <a href="docs/STATUS.md"><img src="https://img.shields.io/badge/tests-221%20passing-brightgreen?style=flat-square" alt="Tests passing"/></a>
     <a href="docs/CLAIMS.md"><img src="https://img.shields.io/badge/unsafe-0-brightgreen?style=flat-square" alt="Zero unsafe"/></a>
     <a href="docs/CLAIMS.md"><img src="https://img.shields.io/badge/MF2-462%2F462-B3122E?style=flat-square" alt="MessageFormat 2 conformance"/></a>
   </p>
