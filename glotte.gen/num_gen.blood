@@ -330,7 +330,11 @@ priv fn read_locale(ctx: glotte.gen.Context, loc: str) -> Row needs { std.sys.Fs
         accounting_suffix: acc_suf,
         accounting_has: acc_has,
     }
-    let code = loc.byte(0).to_u64() * 256 + loc.byte(1).to_u64()
+    let code = if loc.len >= 3 {
+        loc.byte(0).to_u64() * 65536 + loc.byte(1).to_u64() * 256 + loc.byte(2).to_u64()
+    } else {
+        loc.byte(0).to_u64() * 65536 + loc.byte(1).to_u64() * 256
+    }
     Row { code: code, latn: latn, native: native, meta: meta }
 }
 
@@ -389,14 +393,57 @@ priv fn emit_u64_array(mut out: std.bytes.Bytes, name: str, values: Vec<u64>) {
 }
 
 priv fn emit_lang_fn(mut out: std.bytes.Bytes, rows: Vec<Row>) {
-    out.push_str("pub fn locale_index(b0: u8, b1: u8) -> u64 {\n")
-    out.push_str("    let code = b0.to_u64() * 256 + b1.to_u64()\n    ")
-    let i: u64 = 0
-    while i < rows.len() {
-        out.push_str("if code == ${rows[i].code} { return ${i} } else ")
-        i += 1
+    let order: Vec<u64> = []
+    let scan: u64 = 0
+    while scan < rows.len() {
+        let best_code: u64 = 18446744073709551615
+        let best_i: u64 = 0
+        let found = false
+        let j: u64 = 0
+        while j < rows.len() {
+            let c = rows[j].code
+            let placed = false
+            let k: u64 = 0
+            while k < order.len() {
+                if order[k] == j {
+                    placed = true
+                }
+                k += 1
+            }
+            if !placed && (!found || c < best_code) {
+                best_code = c
+                best_i = j
+                found = true
+            }
+            j += 1
+        }
+        if found {
+            order.push(best_i)
+        }
+        scan += 1
     }
-    out.push_str("{\n        0\n    }\n}\n\n")
+    out.push_str("priv const LOCALE_CODES: [u64; ${order.len()}] = [\n")
+    for oi in order {
+        out.push_str("    ${rows[oi].code},\n")
+    }
+    out.push_str("]\n\n")
+    out.push_str("priv const LOCALE_ROWS: [u64; ${order.len()}] = [\n")
+    for oi in order {
+        out.push_str("    ${oi},\n")
+    }
+    out.push_str("]\n\n")
+    out.push_str("pub fn locale_index(b0: u8, b1: u8, b2: u8) -> u64 {\n")
+    out.push_str("    let code = b0.to_u64() * 65536 + b1.to_u64() * 256 + b2.to_u64()\n")
+    out.push_str("    let lo: u64 = 0\n")
+    out.push_str("    let hi: u64 = LOCALE_CODES.len()\n")
+    out.push_str("    while lo < hi {\n")
+    out.push_str("        let mid = lo + (hi - lo) / 2\n")
+    out.push_str("        let c = LOCALE_CODES[mid]\n")
+    out.push_str("        if code == c {\n            return LOCALE_ROWS[mid]\n        }\n")
+    out.push_str("        if code < c {\n            hi = mid\n        } else {\n            lo = mid + 1\n        }\n")
+    out.push_str("    }\n")
+    out.push_str("    0\n")
+    out.push_str("}\n\n")
 }
 
 priv fn cat_name(i: u64) -> str {

@@ -706,6 +706,32 @@ priv fn emit_fast_body(mut out: std.bytes.Bytes, s: RuleSet) {
     }
 }
 
+/// Emit a balanced comparison tree over sorted locale codes for the fast category path.
+priv fn emit_fast_tree(mut out: std.bytes.Bytes, codes: [u64], lis: [u64], lo: u64, hi: u64, sets: [RuleSet], nloc: u64) {
+    if hi <= lo {
+        return
+    }
+    if hi - lo == 1 {
+        let code = codes[lo]
+        let li = lis[lo]
+        out.push_str("    if code == ${code} {\n")
+        out.push_str("        if kind == 0 {\n")
+        emit_fast_body(mut out, sets[li])
+        out.push_str("        } else {\n")
+        emit_fast_body(mut out, sets[nloc + li])
+        out.push_str("        }\n")
+        out.push_str("        return 255\n")
+        out.push_str("    }\n")
+        return
+    }
+    let mid = lo + (hi - lo) / 2
+    out.push_str("    if code < ${codes[mid]} {\n")
+    emit_fast_tree(mut out, codes, lis, lo, mid, sets, nloc)
+    out.push_str("    } else {\n")
+    emit_fast_tree(mut out, codes, lis, mid, hi, sets, nloc)
+    out.push_str("    }\n")
+}
+
 /// Generate the plural tables into the data package. Returns a report line.
 pub fn generate(ctx: glotte.gen.Context) -> str needs { std.sys.Fs } fails { glotte.gen.Error } {
     let card_path = "${ctx.cldr_root}/cldr-core/supplemental/plurals.json"
@@ -795,23 +821,41 @@ pub fn generate(ctx: glotte.gen.Context) -> str needs { std.sys.Fs } fails { glo
     let nloc = locs.len()
     out.push_str("/// Integer fast path for specialised locales: category index, or 255 when not specialised.\n")
     out.push_str("pub fn fast_category(code: u64, kind: u8, value: u64) -> u8 {\n")
-    out.push_str("    match code {\n")
-    let li: u64 = 0
-    while li < nloc {
-        let sc = sets[li]
-        let so = sets[nloc + li]
-        let code = loc_code(sc.loc)
-        out.push_str("        ${code} => {\n")
-        out.push_str("            if kind == 0 {\n")
-        emit_fast_body(mut out, sc)
-        out.push_str("            } else {\n")
-        emit_fast_body(mut out, so)
-        out.push_str("            }\n")
-        out.push_str("        },\n")
-        li += 1
+    let order: Vec<u64> = []
+    let scan: u64 = 0
+    while scan < nloc {
+        let best_code: u64 = 18446744073709551615
+        let best_i: u64 = 0
+        let found = false
+        let j: u64 = 0
+        while j < nloc {
+            let c = loc_code(sets[j].loc)
+            let placed = false
+            let k: u64 = 0
+            while k < order.len() {
+                if order[k] == j {
+                    placed = true
+                }
+                k += 1
+            }
+            if !placed && (!found || c < best_code) {
+                best_code = c
+                best_i = j
+                found = true
+            }
+            j += 1
+        }
+        if found {
+            order.push(best_i)
+        }
+        scan += 1
     }
-    out.push_str("        _ => 255,\n")
-    out.push_str("    }\n")
+    let codes: Vec<u64> = []
+    for oi in order {
+        codes.push(loc_code(sets[oi].loc))
+    }
+    emit_fast_tree(mut out, codes, order, 0, order.len(), sets, nloc)
+    out.push_str("    255\n")
     out.push_str("}\n\n")
 
     out.push_str("/// Packed bytecode for a locale language tag and plural kind (compatibility wrapper).\n")

@@ -385,7 +385,12 @@ pub fn format_bytes(value: u64, loc: glotte.locale.Locale, binary: bool, mut out
 
 priv fn locale_of(loc: glotte.locale.Locale) -> u64 {
     if loc.len >= 2 {
-        glotte.data.num.locale_index(loc.buf[0], loc.buf[1])
+        let b2: u8 = if loc.len >= 3 && loc.buf[2] != '-' {
+            loc.buf[2]
+        } else {
+            0
+        }
+        glotte.data.num.locale_index(loc.buf[0], loc.buf[1], b2)
     } else {
         0
     }

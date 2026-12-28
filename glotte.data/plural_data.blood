@@ -729,47 +729,30 @@ pub fn mask_code(code: u64, kind: u8) -> u32 {
 
 /// Integer fast path for specialised locales: category index, or 255 when not specialised.
 pub fn fast_category(code: u64, kind: u8, value: u64) -> u8 {
-    match code {
-        6647296 => {
-            if kind == 0 {
-                if ((value == 1) && true) {
-                    return 1
-                }
-                return 5
-            } else {
-                let m10 = value % 10
-                let m100 = value % 100
-                if ((m10 == 1) && !(m100 == 11)) {
-                    return 1
-                }
-                if ((m10 == 2) && !(m100 == 12)) {
-                    return 2
-                }
-                if ((m10 == 3) && !(m100 == 13)) {
-                    return 3
-                }
-                return 5
-            }
-        },
-        6713856 => {
-            if kind == 0 {
-                let m1000000 = value % 1000000
-                if ((value >= 0 && value <= 1)) {
-                    return 1
-                }
-                if ((((true && !(value == 0)) && (m1000000 == 0)) && true) || false) {
-                    return 4
-                }
-                return 5
-            } else {
+    if code < 6971648 {
+    if code < 6648832 {
+    if code < 6519040 {
+    if code < 6450688 {
+    if code < 6386176 {
+    if code == 6383104 {
+        if kind == 0 {
                 if (value == 1) {
                     return 1
                 }
                 return 5
-            }
-        },
-        6386176 => {
-            if kind == 0 {
+        } else {
+                let m100 = value % 100
+                if ((m100 >= 2 && m100 <= 19)) {
+                    return 3
+                }
+                return 5
+        }
+        return 255
+    }
+    } else {
+    if code < 6448896 {
+    if code == 6386176 {
+        if kind == 0 {
                 let m100 = value % 100
                 if (value == 0) {
                     return 0
@@ -787,325 +770,19 @@ pub fn fast_category(code: u64, kind: u8, value: u64) -> u8 {
                     return 4
                 }
                 return 5
-            } else {
+        } else {
                 return 5
-            }
-        },
-        6971648 => {
-            if kind == 0 {
-                return 5
-            } else {
-                return 5
-            }
-        },
-        7501056 => {
-            if kind == 0 {
-                let m10 = value % 10
-                let m100 = value % 100
-                if ((true && (m10 == 1)) && !(m100 == 11)) {
-                    return 1
-                }
-                if ((true && ((m10 >= 2 && m10 <= 4))) && !((m100 >= 12 && m100 <= 14))) {
-                    return 3
-                }
-                if (((true && (m10 == 0)) || (true && ((m10 >= 5 && m10 <= 9)))) || (true && ((m100 >= 11 && m100 <= 14)))) {
-                    return 4
-                }
-                return 5
-            } else {
-                return 5
-            }
-        },
-        6579456 => {
-            if kind == 0 {
-                if ((value == 1) && true) {
-                    return 1
-                }
-                return 5
-            } else {
-                return 5
-            }
-        },
-        6648576 => {
-            if kind == 0 {
-                let m1000000 = value % 1000000
-                if (value == 1) {
-                    return 1
-                }
-                if ((((true && !(value == 0)) && (m1000000 == 0)) && true) || false) {
-                    return 4
-                }
-                return 5
-            } else {
-                let m10 = value % 10
-                let m100 = value % 100
-                if (((m10 == 1 || m10 == 3)) && !(m100 == 11)) {
-                    return 1
-                }
-                return 5
-            }
-        },
-        6910976 => {
-            if kind == 0 {
-                let m1000000 = value % 1000000
-                if ((value == 1) && true) {
-                    return 1
-                }
-                if ((((true && !(value == 0)) && (m1000000 == 0)) && true) || false) {
-                    return 4
-                }
-                return 5
-            } else {
-                if ((((value == 11 || value == 8) || value == 80) || value == 800)) {
-                    return 4
-                }
-                return 5
-            }
-        },
-        7369728 => {
-            if kind == 0 {
-                let m1000000 = value % 1000000
-                if ((value >= 0 && value <= 1)) {
-                    return 1
-                }
-                if ((((true && !(value == 0)) && (m1000000 == 0)) && true) || false) {
-                    return 4
-                }
-                return 5
-            } else {
-                return 5
-            }
-        },
-        8022016 => {
-            if kind == 0 {
-                return 5
-            } else {
-                return 5
-            }
-        },
-        7040768 => {
-            if kind == 0 {
-                return 5
-            } else {
-                return 5
-            }
-        },
-        6842624 => {
-            if kind == 0 {
-                if ((value == 0) || (value == 1)) {
-                    return 1
-                }
-                return 5
-            } else {
-                if (value == 1) {
-                    return 1
-                }
-                if ((value == 2 || value == 3)) {
-                    return 2
-                }
-                if (value == 4) {
-                    return 3
-                }
-                if (value == 6) {
-                    return 4
-                }
-                return 5
-            }
-        },
-        7367680 => {
-            if kind == 0 {
-                let m10 = value % 10
-                let m100 = value % 100
-                if ((value == 1) && true) {
-                    return 1
-                }
-                if ((true && ((m10 >= 2 && m10 <= 4))) && !((m100 >= 12 && m100 <= 14))) {
-                    return 3
-                }
-                if ((((true && !(value == 1)) && ((m10 >= 0 && m10 <= 1))) || (true && ((m10 >= 5 && m10 <= 9)))) || (true && ((m100 >= 12 && m100 <= 14)))) {
-                    return 4
-                }
-                return 5
-            } else {
-                return 5
-            }
-        },
-        7631360 => {
-            if kind == 0 {
+        }
+        return 255
+    }
+    } else {
+    if code == 6448896 {
+        if kind == 0 {
                 if (value == 1) {
                     return 1
                 }
                 return 5
-            } else {
-                return 5
-            }
-        },
-        6906880 => {
-            if kind == 0 {
-                return 5
-            } else {
-                return 5
-            }
-        },
-        7236608 => {
-            if kind == 0 {
-                if ((value == 1) && true) {
-                    return 1
-                }
-                return 5
-            } else {
-                return 5
-            }
-        },
-        7566848 => {
-            if kind == 0 {
-                if ((value == 1) && true) {
-                    return 1
-                }
-                return 5
-            } else {
-                let m10 = value % 10
-                let m100 = value % 100
-                if (((m10 == 1 || m10 == 2)) && !((m100 == 11 || m100 == 12))) {
-                    return 1
-                }
-                return 5
-            }
-        },
-        6578432 => {
-            if kind == 0 {
-                if ((value == 1) || (false && ((value == 0 || value == 1)))) {
-                    return 1
-                }
-                return 5
-            } else {
-                return 5
-            }
-        },
-        6711552 => {
-            if kind == 0 {
-                if ((value == 1) && true) {
-                    return 1
-                }
-                return 5
-            } else {
-                return 5
-            }
-        },
-        7234048 => {
-            if kind == 0 {
-                if (value == 1) {
-                    return 1
-                }
-                return 5
-            } else {
-                return 5
-            }
-        },
-        6910720 => {
-            if kind == 0 {
-                let m10 = value % 10
-                let m100 = value % 100
-                if (((true && (m10 == 1)) && !(m100 == 11)) || (false && true)) {
-                    return 1
-                }
-                return 5
-            } else {
-                return 5
-            }
-        },
-        7695104 => {
-            if kind == 0 {
-                let m10 = value % 10
-                let m100 = value % 100
-                if ((true && (m10 == 1)) && !(m100 == 11)) {
-                    return 1
-                }
-                if ((true && ((m10 >= 2 && m10 <= 4))) && !((m100 >= 12 && m100 <= 14))) {
-                    return 3
-                }
-                if (((true && (m10 == 0)) || (true && ((m10 >= 5 && m10 <= 9)))) || (true && ((m100 >= 11 && m100 <= 14)))) {
-                    return 4
-                }
-                return 5
-            } else {
-                let m10 = value % 10
-                let m100 = value % 100
-                if ((m10 == 3) && !(m100 == 13)) {
-                    return 3
-                }
-                return 5
-            }
-        },
-        6517504 => {
-            if kind == 0 {
-                if ((value == 1) && true) {
-                    return 1
-                }
-                if (((value >= 2 && value <= 4)) && true) {
-                    return 3
-                }
-                if false {
-                    return 4
-                }
-                return 5
-            } else {
-                return 5
-            }
-        },
-        7564032 => {
-            if kind == 0 {
-                if ((value == 1) && true) {
-                    return 1
-                }
-                if (((value >= 2 && value <= 4)) && true) {
-                    return 3
-                }
-                if false {
-                    return 4
-                }
-                return 5
-            } else {
-                return 5
-            }
-        },
-        6845696 => {
-            if kind == 0 {
-                if (value == 1) {
-                    return 1
-                }
-                return 5
-            } else {
-                if ((value == 1 || value == 5)) {
-                    return 1
-                }
-                return 5
-            }
-        },
-        7499520 => {
-            if kind == 0 {
-                let m100 = value % 100
-                if ((value == 1) && true) {
-                    return 1
-                }
-                if ((false || (value == 0)) || (!(value == 1) && ((m100 >= 1 && m100 <= 19)))) {
-                    return 3
-                }
-                return 5
-            } else {
-                if (value == 1) {
-                    return 1
-                }
-                return 5
-            }
-        },
-        6448896 => {
-            if kind == 0 {
-                if (value == 1) {
-                    return 1
-                }
-                return 5
-            } else {
+        } else {
                 let m10 = value % 10
                 let m100 = value % 100
                 if ((m10 == 1) && !(m100 == 11)) {
@@ -1118,192 +795,20 @@ pub fn fast_category(code: u64, kind: u8, value: u64) -> u8 {
                     return 3
                 }
                 return 5
-            }
-        },
-        6646784 => {
-            if kind == 0 {
-                if (value == 1) {
-                    return 1
-                }
-                return 5
-            } else {
-                return 5
-            }
-        },
-        6844928 => {
-            if kind == 0 {
-                let m10 = value % 10
-                let m100 = value % 100
-                if (((true && (m10 == 1)) && !(m100 == 11)) || (false && true)) {
-                    return 1
-                }
-                if (((true && ((m10 >= 2 && m10 <= 4))) && !((m100 >= 12 && m100 <= 14))) || (false && true)) {
-                    return 3
-                }
-                return 5
-            } else {
-                return 5
-            }
-        },
-        7565824 => {
-            if kind == 0 {
-                let m10 = value % 10
-                let m100 = value % 100
-                if (((true && (m10 == 1)) && !(m100 == 11)) || (false && true)) {
-                    return 1
-                }
-                if (((true && ((m10 >= 2 && m10 <= 4))) && !((m100 >= 12 && m100 <= 14))) || (false && true)) {
-                    return 3
-                }
-                return 5
-            } else {
-                return 5
-            }
-        },
-        7564288 => {
-            if kind == 0 {
-                let m100 = value % 100
-                if (true && (m100 == 1)) {
-                    return 1
-                }
-                if (true && (m100 == 2)) {
-                    return 2
-                }
-                if ((true && ((m100 >= 3 && m100 <= 4))) || false) {
-                    return 3
-                }
-                return 5
-            } else {
-                return 5
-            }
-        },
-        7107584 => {
-            if kind == 0 {
-                let m10 = value % 10
-                let m100 = value % 100
-                if ((m10 == 1) && !((m100 >= 11 && m100 <= 19))) {
-                    return 1
-                }
-                if (((m10 >= 2 && m10 <= 9)) && !((m100 >= 11 && m100 <= 19))) {
-                    return 3
-                }
-                if false {
-                    return 4
-                }
-                return 5
-            } else {
-                return 5
-            }
-        },
-        7108096 => {
-            if kind == 0 {
-                let m10 = value % 10
-                let m100 = value % 100
-                if (((m10 == 0) || ((m100 >= 11 && m100 <= 19))) || (false && false)) {
-                    return 0
-                }
-                if ((((m10 == 1) && !(m100 == 11)) || ((false && false) && true)) || (true && false)) {
-                    return 1
-                }
-                return 5
-            } else {
-                return 5
-            }
-        },
-        6648832 => {
-            if kind == 0 {
-                if ((value == 1) && true) {
-                    return 1
-                }
-                return 5
-            } else {
-                return 5
-            }
-        },
-        6841600 => {
-            if kind == 0 {
-                if (((value == 1) && true) || ((value == 0) && false)) {
-                    return 1
-                }
-                if ((value == 2) && true) {
-                    return 2
-                }
-                return 5
-            } else {
-                return 5
-            }
-        },
-        6709504 => {
-            if kind == 0 {
+        }
+        return 255
+    }
+    }
+    }
+    } else {
+    if code < 6512896 {
+    if code == 6450688 {
+        if kind == 0 {
                 if ((value == 0) || (value == 1)) {
                     return 1
                 }
                 return 5
-            } else {
-                return 5
-            }
-        },
-        7696896 => {
-            if kind == 0 {
-                if ((value == 1) && true) {
-                    return 1
-                }
-                return 5
-            } else {
-                return 5
-            }
-        },
-        7760128 => {
-            if kind == 0 {
-                if ((value == 0) || (value == 1)) {
-                    return 1
-                }
-                return 5
-            } else {
-                if (value == 1) {
-                    return 1
-                }
-                return 5
-            }
-        },
-        7628800 => {
-            if kind == 0 {
-                return 5
-            } else {
-                return 5
-            }
-        },
-        7172864 => {
-            if kind == 0 {
-                return 5
-            } else {
-                if (value == 1) {
-                    return 1
-                }
-                return 5
-            }
-        },
-        6711660 => {
-            if kind == 0 {
-                let m10 = value % 10
-                if (((true && (((value == 1 || value == 2) || value == 3))) || (true && !(((m10 == 4 || m10 == 6) || m10 == 9)))) || (false && true)) {
-                    return 1
-                }
-                return 5
-            } else {
-                if (value == 1) {
-                    return 1
-                }
-                return 5
-            }
-        },
-        6450688 => {
-            if kind == 0 {
-                if ((value == 0) || (value == 1)) {
-                    return 1
-                }
-                return 5
-            } else {
+        } else {
                 if ((((((value == 1 || value == 5) || value == 7) || value == 8) || value == 9) || value == 10)) {
                     return 1
                 }
@@ -1317,20 +822,13 @@ pub fn fast_category(code: u64, kind: u8, value: u64) -> u8 {
                     return 4
                 }
                 return 5
-            }
-        },
-        7627008 => {
-            if kind == 0 {
-                if (value == 1) {
-                    return 1
-                }
-                return 5
-            } else {
-                return 5
-            }
-        },
-        6512896 => {
-            if kind == 0 {
+        }
+        return 255
+    }
+    } else {
+    if code < 6517504 {
+    if code == 6512896 {
+        if kind == 0 {
                 let m1000000 = value % 1000000
                 if ((value == 1) && true) {
                     return 1
@@ -1339,7 +837,7 @@ pub fn fast_category(code: u64, kind: u8, value: u64) -> u8 {
                     return 4
                 }
                 return 5
-            } else {
+        } else {
                 if ((value == 1 || value == 3)) {
                     return 1
                 }
@@ -1350,10 +848,35 @@ pub fn fast_category(code: u64, kind: u8, value: u64) -> u8 {
                     return 3
                 }
                 return 5
-            }
-        },
-        6519040 => {
-            if kind == 0 {
+        }
+        return 255
+    }
+    } else {
+    if code == 6517504 {
+        if kind == 0 {
+                if ((value == 1) && true) {
+                    return 1
+                }
+                if (((value >= 2 && value <= 4)) && true) {
+                    return 3
+                }
+                if false {
+                    return 4
+                }
+                return 5
+        } else {
+                return 5
+        }
+        return 255
+    }
+    }
+    }
+    }
+    } else {
+    if code < 6646784 {
+    if code < 6578432 {
+    if code == 6519040 {
+        if kind == 0 {
                 if (value == 0) {
                     return 0
                 }
@@ -1370,7 +893,7 @@ pub fn fast_category(code: u64, kind: u8, value: u64) -> u8 {
                     return 4
                 }
                 return 5
-            } else {
+        } else {
                 if ((((value == 0 || value == 7) || value == 8) || value == 9)) {
                     return 0
                 }
@@ -1387,29 +910,576 @@ pub fn fast_category(code: u64, kind: u8, value: u64) -> u8 {
                     return 4
                 }
                 return 5
-            }
-        },
-        6383104 => {
-            if kind == 0 {
+        }
+        return 255
+    }
+    } else {
+    if code < 6579456 {
+    if code == 6578432 {
+        if kind == 0 {
+                if ((value == 1) || (false && ((value == 0 || value == 1)))) {
+                    return 1
+                }
+                return 5
+        } else {
+                return 5
+        }
+        return 255
+    }
+    } else {
+    if code == 6579456 {
+        if kind == 0 {
+                if ((value == 1) && true) {
+                    return 1
+                }
+                return 5
+        } else {
+                return 5
+        }
+        return 255
+    }
+    }
+    }
+    } else {
+    if code < 6647296 {
+    if code == 6646784 {
+        if kind == 0 {
                 if (value == 1) {
                     return 1
                 }
                 return 5
-            } else {
+        } else {
+                return 5
+        }
+        return 255
+    }
+    } else {
+    if code < 6648576 {
+    if code == 6647296 {
+        if kind == 0 {
+                if ((value == 1) && true) {
+                    return 1
+                }
+                return 5
+        } else {
+                let m10 = value % 10
                 let m100 = value % 100
-                if ((m100 >= 2 && m100 <= 19)) {
+                if ((m10 == 1) && !(m100 == 11)) {
+                    return 1
+                }
+                if ((m10 == 2) && !(m100 == 12)) {
+                    return 2
+                }
+                if ((m10 == 3) && !(m100 == 13)) {
                     return 3
                 }
                 return 5
-            }
-        },
-        7565568 => {
-            if kind == 0 {
+        }
+        return 255
+    }
+    } else {
+    if code == 6648576 {
+        if kind == 0 {
+                let m1000000 = value % 1000000
+                if (value == 1) {
+                    return 1
+                }
+                if ((((true && !(value == 0)) && (m1000000 == 0)) && true) || false) {
+                    return 4
+                }
+                return 5
+        } else {
+                let m10 = value % 10
+                let m100 = value % 100
+                if (((m10 == 1 || m10 == 3)) && !(m100 == 11)) {
+                    return 1
+                }
+                return 5
+        }
+        return 255
+    }
+    }
+    }
+    }
+    }
+    } else {
+    if code < 6842624 {
+    if code < 6711660 {
+    if code < 6709504 {
+    if code == 6648832 {
+        if kind == 0 {
+                if ((value == 1) && true) {
+                    return 1
+                }
+                return 5
+        } else {
+                return 5
+        }
+        return 255
+    }
+    } else {
+    if code < 6711552 {
+    if code == 6709504 {
+        if kind == 0 {
+                if ((value == 0) || (value == 1)) {
+                    return 1
+                }
+                return 5
+        } else {
+                return 5
+        }
+        return 255
+    }
+    } else {
+    if code == 6711552 {
+        if kind == 0 {
+                if ((value == 1) && true) {
+                    return 1
+                }
+                return 5
+        } else {
+                return 5
+        }
+        return 255
+    }
+    }
+    }
+    } else {
+    if code < 6713856 {
+    if code == 6711660 {
+        if kind == 0 {
+                let m10 = value % 10
+                if (((true && (((value == 1 || value == 2) || value == 3))) || (true && !(((m10 == 4 || m10 == 6) || m10 == 9)))) || (false && true)) {
+                    return 1
+                }
+                return 5
+        } else {
                 if (value == 1) {
                     return 1
                 }
                 return 5
-            } else {
+        }
+        return 255
+    }
+    } else {
+    if code < 6841600 {
+    if code == 6713856 {
+        if kind == 0 {
+                let m1000000 = value % 1000000
+                if ((value >= 0 && value <= 1)) {
+                    return 1
+                }
+                if ((((true && !(value == 0)) && (m1000000 == 0)) && true) || false) {
+                    return 4
+                }
+                return 5
+        } else {
+                if (value == 1) {
+                    return 1
+                }
+                return 5
+        }
+        return 255
+    }
+    } else {
+    if code == 6841600 {
+        if kind == 0 {
+                if (((value == 1) && true) || ((value == 0) && false)) {
+                    return 1
+                }
+                if ((value == 2) && true) {
+                    return 2
+                }
+                return 5
+        } else {
+                return 5
+        }
+        return 255
+    }
+    }
+    }
+    }
+    } else {
+    if code < 6846720 {
+    if code < 6844928 {
+    if code == 6842624 {
+        if kind == 0 {
+                if ((value == 0) || (value == 1)) {
+                    return 1
+                }
+                return 5
+        } else {
+                if (value == 1) {
+                    return 1
+                }
+                if ((value == 2 || value == 3)) {
+                    return 2
+                }
+                if (value == 4) {
+                    return 3
+                }
+                if (value == 6) {
+                    return 4
+                }
+                return 5
+        }
+        return 255
+    }
+    } else {
+    if code < 6845696 {
+    if code == 6844928 {
+        if kind == 0 {
+                let m10 = value % 10
+                let m100 = value % 100
+                if (((true && (m10 == 1)) && !(m100 == 11)) || (false && true)) {
+                    return 1
+                }
+                if (((true && ((m10 >= 2 && m10 <= 4))) && !((m100 >= 12 && m100 <= 14))) || (false && true)) {
+                    return 3
+                }
+                return 5
+        } else {
+                return 5
+        }
+        return 255
+    }
+    } else {
+    if code == 6845696 {
+        if kind == 0 {
+                if (value == 1) {
+                    return 1
+                }
+                return 5
+        } else {
+                if ((value == 1 || value == 5)) {
+                    return 1
+                }
+                return 5
+        }
+        return 255
+    }
+    }
+    }
+    } else {
+    if code < 6910720 {
+    if code < 6906880 {
+    if code == 6846720 {
+        if kind == 0 {
+                if ((value == 0 || value == 1)) {
+                    return 1
+                }
+                return 5
+        } else {
+                if (value == 1) {
+                    return 1
+                }
+                return 5
+        }
+        return 255
+    }
+    } else {
+    if code == 6906880 {
+        if kind == 0 {
+                return 5
+        } else {
+                return 5
+        }
+        return 255
+    }
+    }
+    } else {
+    if code < 6910976 {
+    if code == 6910720 {
+        if kind == 0 {
+                let m10 = value % 10
+                let m100 = value % 100
+                if (((true && (m10 == 1)) && !(m100 == 11)) || (false && true)) {
+                    return 1
+                }
+                return 5
+        } else {
+                return 5
+        }
+        return 255
+    }
+    } else {
+    if code == 6910976 {
+        if kind == 0 {
+                let m1000000 = value % 1000000
+                if ((value == 1) && true) {
+                    return 1
+                }
+                if ((((true && !(value == 0)) && (m1000000 == 0)) && true) || false) {
+                    return 4
+                }
+                return 5
+        } else {
+                if ((((value == 11 || value == 8) || value == 80) || value == 800)) {
+                    return 4
+                }
+                return 5
+        }
+        return 255
+    }
+    }
+    }
+    }
+    }
+    }
+    } else {
+    if code < 7564032 {
+    if code < 7234048 {
+    if code < 7107584 {
+    if code < 7039744 {
+    if code == 6971648 {
+        if kind == 0 {
+                return 5
+        } else {
+                return 5
+        }
+        return 255
+    }
+    } else {
+    if code < 7040768 {
+    if code == 7039744 {
+        if kind == 0 {
+                if (value == 1) {
+                    return 1
+                }
+                return 5
+        } else {
+                let m10 = value % 10
+                if (((m10 == 6) || (m10 == 9)) || ((m10 == 0) && !(value == 0))) {
+                    return 4
+                }
+                return 5
+        }
+        return 255
+    }
+    } else {
+    if code == 7040768 {
+        if kind == 0 {
+                return 5
+        } else {
+                return 5
+        }
+        return 255
+    }
+    }
+    }
+    } else {
+    if code < 7108096 {
+    if code == 7107584 {
+        if kind == 0 {
+                let m10 = value % 10
+                let m100 = value % 100
+                if ((m10 == 1) && !((m100 >= 11 && m100 <= 19))) {
+                    return 1
+                }
+                if (((m10 >= 2 && m10 <= 9)) && !((m100 >= 11 && m100 <= 19))) {
+                    return 3
+                }
+                if false {
+                    return 4
+                }
+                return 5
+        } else {
+                return 5
+        }
+        return 255
+    }
+    } else {
+    if code < 7172864 {
+    if code == 7108096 {
+        if kind == 0 {
+                let m10 = value % 10
+                let m100 = value % 100
+                if (((m10 == 0) || ((m100 >= 11 && m100 <= 19))) || (false && false)) {
+                    return 0
+                }
+                if ((((m10 == 1) && !(m100 == 11)) || ((false && false) && true)) || (true && false)) {
+                    return 1
+                }
+                return 5
+        } else {
+                return 5
+        }
+        return 255
+    }
+    } else {
+    if code == 7172864 {
+        if kind == 0 {
+                return 5
+        } else {
+                if (value == 1) {
+                    return 1
+                }
+                return 5
+        }
+        return 255
+    }
+    }
+    }
+    }
+    } else {
+    if code < 7369728 {
+    if code < 7236608 {
+    if code == 7234048 {
+        if kind == 0 {
+                if (value == 1) {
+                    return 1
+                }
+                return 5
+        } else {
+                return 5
+        }
+        return 255
+    }
+    } else {
+    if code < 7367680 {
+    if code == 7236608 {
+        if kind == 0 {
+                if ((value == 1) && true) {
+                    return 1
+                }
+                return 5
+        } else {
+                return 5
+        }
+        return 255
+    }
+    } else {
+    if code == 7367680 {
+        if kind == 0 {
+                let m10 = value % 10
+                let m100 = value % 100
+                if ((value == 1) && true) {
+                    return 1
+                }
+                if ((true && ((m10 >= 2 && m10 <= 4))) && !((m100 >= 12 && m100 <= 14))) {
+                    return 3
+                }
+                if ((((true && !(value == 1)) && ((m10 >= 0 && m10 <= 1))) || (true && ((m10 >= 5 && m10 <= 9)))) || (true && ((m100 >= 12 && m100 <= 14)))) {
+                    return 4
+                }
+                return 5
+        } else {
+                return 5
+        }
+        return 255
+    }
+    }
+    }
+    } else {
+    if code < 7499520 {
+    if code == 7369728 {
+        if kind == 0 {
+                let m1000000 = value % 1000000
+                if ((value >= 0 && value <= 1)) {
+                    return 1
+                }
+                if ((((true && !(value == 0)) && (m1000000 == 0)) && true) || false) {
+                    return 4
+                }
+                return 5
+        } else {
+                return 5
+        }
+        return 255
+    }
+    } else {
+    if code < 7501056 {
+    if code == 7499520 {
+        if kind == 0 {
+                let m100 = value % 100
+                if ((value == 1) && true) {
+                    return 1
+                }
+                if ((false || (value == 0)) || (!(value == 1) && ((m100 >= 1 && m100 <= 19)))) {
+                    return 3
+                }
+                return 5
+        } else {
+                if (value == 1) {
+                    return 1
+                }
+                return 5
+        }
+        return 255
+    }
+    } else {
+    if code == 7501056 {
+        if kind == 0 {
+                let m10 = value % 10
+                let m100 = value % 100
+                if ((true && (m10 == 1)) && !(m100 == 11)) {
+                    return 1
+                }
+                if ((true && ((m10 >= 2 && m10 <= 4))) && !((m100 >= 12 && m100 <= 14))) {
+                    return 3
+                }
+                if (((true && (m10 == 0)) || (true && ((m10 >= 5 && m10 <= 9)))) || (true && ((m100 >= 11 && m100 <= 14)))) {
+                    return 4
+                }
+                return 5
+        } else {
+                return 5
+        }
+        return 255
+    }
+    }
+    }
+    }
+    }
+    } else {
+    if code < 7627008 {
+    if code < 7565824 {
+    if code < 7564288 {
+    if code == 7564032 {
+        if kind == 0 {
+                if ((value == 1) && true) {
+                    return 1
+                }
+                if (((value >= 2 && value <= 4)) && true) {
+                    return 3
+                }
+                if false {
+                    return 4
+                }
+                return 5
+        } else {
+                return 5
+        }
+        return 255
+    }
+    } else {
+    if code < 7565568 {
+    if code == 7564288 {
+        if kind == 0 {
+                let m100 = value % 100
+                if (true && (m100 == 1)) {
+                    return 1
+                }
+                if (true && (m100 == 2)) {
+                    return 2
+                }
+                if ((true && ((m100 >= 3 && m100 <= 4))) || false) {
+                    return 3
+                }
+                return 5
+        } else {
+                return 5
+        }
+        return 255
+    }
+    } else {
+    if code == 7565568 {
+        if kind == 0 {
+                if (value == 1) {
+                    return 1
+                }
+                return 5
+        } else {
                 let m10 = value % 10
                 let m100 = value % 100
                 if (value == 1) {
@@ -1419,47 +1489,172 @@ pub fn fast_category(code: u64, kind: u8, value: u64) -> u8 {
                     return 4
                 }
                 return 5
-            }
-        },
-        7039744 => {
-            if kind == 0 {
-                if (value == 1) {
-                    return 1
-                }
-                return 5
-            } else {
+        }
+        return 255
+    }
+    }
+    }
+    } else {
+    if code < 7566848 {
+    if code == 7565824 {
+        if kind == 0 {
                 let m10 = value % 10
-                if (((m10 == 6) || (m10 == 9)) || ((m10 == 0) && !(value == 0))) {
-                    return 4
-                }
-                return 5
-            }
-        },
-        6846720 => {
-            if kind == 0 {
-                if ((value == 0 || value == 1)) {
+                let m100 = value % 100
+                if (((true && (m10 == 1)) && !(m100 == 11)) || (false && true)) {
                     return 1
                 }
-                return 5
-            } else {
-                if (value == 1) {
-                    return 1
+                if (((true && ((m10 >= 2 && m10 <= 4))) && !((m100 >= 12 && m100 <= 14))) || (false && true)) {
+                    return 3
                 }
                 return 5
-            }
-        },
-        7567104 => {
-            if kind == 0 {
+        } else {
+                return 5
+        }
+        return 255
+    }
+    } else {
+    if code < 7567104 {
+    if code == 7566848 {
+        if kind == 0 {
                 if ((value == 1) && true) {
                     return 1
                 }
                 return 5
-            } else {
+        } else {
+                let m10 = value % 10
+                let m100 = value % 100
+                if (((m10 == 1 || m10 == 2)) && !((m100 == 11 || m100 == 12))) {
+                    return 1
+                }
                 return 5
-            }
-        },
-        _ => 255,
+        }
+        return 255
     }
+    } else {
+    if code == 7567104 {
+        if kind == 0 {
+                if ((value == 1) && true) {
+                    return 1
+                }
+                return 5
+        } else {
+                return 5
+        }
+        return 255
+    }
+    }
+    }
+    }
+    } else {
+    if code < 7695104 {
+    if code < 7628800 {
+    if code == 7627008 {
+        if kind == 0 {
+                if (value == 1) {
+                    return 1
+                }
+                return 5
+        } else {
+                return 5
+        }
+        return 255
+    }
+    } else {
+    if code < 7631360 {
+    if code == 7628800 {
+        if kind == 0 {
+                return 5
+        } else {
+                return 5
+        }
+        return 255
+    }
+    } else {
+    if code == 7631360 {
+        if kind == 0 {
+                if (value == 1) {
+                    return 1
+                }
+                return 5
+        } else {
+                return 5
+        }
+        return 255
+    }
+    }
+    }
+    } else {
+    if code < 7760128 {
+    if code < 7696896 {
+    if code == 7695104 {
+        if kind == 0 {
+                let m10 = value % 10
+                let m100 = value % 100
+                if ((true && (m10 == 1)) && !(m100 == 11)) {
+                    return 1
+                }
+                if ((true && ((m10 >= 2 && m10 <= 4))) && !((m100 >= 12 && m100 <= 14))) {
+                    return 3
+                }
+                if (((true && (m10 == 0)) || (true && ((m10 >= 5 && m10 <= 9)))) || (true && ((m100 >= 11 && m100 <= 14)))) {
+                    return 4
+                }
+                return 5
+        } else {
+                let m10 = value % 10
+                let m100 = value % 100
+                if ((m10 == 3) && !(m100 == 13)) {
+                    return 3
+                }
+                return 5
+        }
+        return 255
+    }
+    } else {
+    if code == 7696896 {
+        if kind == 0 {
+                if ((value == 1) && true) {
+                    return 1
+                }
+                return 5
+        } else {
+                return 5
+        }
+        return 255
+    }
+    }
+    } else {
+    if code < 8022016 {
+    if code == 7760128 {
+        if kind == 0 {
+                if ((value == 0) || (value == 1)) {
+                    return 1
+                }
+                return 5
+        } else {
+                if (value == 1) {
+                    return 1
+                }
+                return 5
+        }
+        return 255
+    }
+    } else {
+    if code == 8022016 {
+        if kind == 0 {
+                return 5
+        } else {
+                return 5
+        }
+        return 255
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    255
 }
 
 /// Packed bytecode for a locale language tag and plural kind (compatibility wrapper).
