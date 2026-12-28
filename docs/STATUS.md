@@ -2,9 +2,8 @@
 
 milestone: v0.5.0 — 50 CLDR locales
 toolchain: Blood 0.0.25 (`export PATH="$HOME/.blood/bin:$PATH"`)
-verified: local macOS arm64 (2026-12-28); GitHub Actions workflows added (`.github/workflows/ci.yml`,
-`.github/workflows/halyard.yml`) — hosted runners stayed queued at the time of writing, so remote CI
-is **pending**, see "Known gaps".
+verified: local macOS arm64 and GitHub Actions (run 52342552162, workflow `ci.yml`, green
+2026-12-28: fetch, check, lint, test, conformance).
 
 ## Gate (ratchet: these counts are floors, never lowered)
 
@@ -12,7 +11,7 @@ is **pending**, see "Known gaps".
 |---|---|---|
 | Typecheck | `blood check` | ok |
 | Lint | `blood lint` | exit 0 (advisory lints only) |
-| Tests | `blood test` | **221/221** |
+| Tests | `blood test` | **221/221** (CI 221/221) |
 | MF2 official suite | `glotte/msg_conformance_tests.blood` | **462/462** |
 | MF2 parse round-trip | `glotte/msg_conformance_tests.blood` | **326/326** |
 | Plural conformance | `glotte/plural_conformance_tests.blood` | categories + operands + rules + double oracle green |
@@ -45,9 +44,8 @@ plural pl/ru/fr triple (noisy, ~73 ns vs ~25 ns), number decimal (parity).
 
 ## Known gaps
 
-- GitHub Actions runners did not pick up jobs (queued >40 min, no runner assigned) even though
-  Actions is enabled on the public repo. `ci.yml` and `halyard.yml` were validated locally
-  (Blood 0.0.25, `halyard plan --format json` exits 0).
-- `refs/parla-blood` is gitignored and not part of the tracked workspace; `workspace.blood` names
-  it as a member only for local benchmark runs.
+- `bench-competitors` and `refs/parla-blood` are local-only workspace members (excluded from
+  `workspace.blood` so fresh clones and CI pass).
+- `halyard.yml` is gated off (`if: false`, manual dispatch) until halyard publishes a prebuilt
+  installer; the local `halyard plan --format json` run passes (all packages `skipped: no_changes`).
 - Accept-Language negotiation is the slowest hot path against the competitors (see performance).

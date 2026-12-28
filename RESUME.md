@@ -60,3 +60,10 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood check && blood lint && blood test
 ./tools-consumer.sh v0.5.0
 ```
+
+## CI green (2026-12-28 late)
+
+`ci.yml` run 52342552162 is green: actions/checkout, Blood 0.0.25 install + pin, `blood pkg fetch`,
+check, lint, 221/221 tests, conformance. The earlier failure cause was two-fold: `workspace.blood`
+listed local-only members (`bench-competitors`, `refs/parla-blood/parla`) and `package.lock`
+needed `blood pkg fetch` before `blood check`. Both fixed.
