@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.7.0 — 125 locales
+
+### Added
+- 25 more CLDR locales (125 total): ak, ast, bgc, bgn, bho, blo, bo, brx, bss, bua, ccp, ce,
+  cho, chr, csw, cv, doi, dsb, dz, ee, eo, fur, fy, gaa, gsw. Regenerated: 541 plural rules,
+  7500 list patterns, 8157 date skeletons, 163 metazones.
+- Coverage loop and golden values for the 25 new locales.
+
 ## v0.6.0 — 100 locales, Blood 0.0.26
 
 ### Added

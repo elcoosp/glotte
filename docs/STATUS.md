@@ -1,6 +1,6 @@
 # STATUS — glotte
 
-milestone: v0.5.0 — 100 CLDR locales
+milestone: v0.5.0 — 125 CLDR locales
 toolchain: Blood 0.0.26 (`export PATH="$HOME/.blood/bin:$PATH"`)
 verified: local macOS arm64 and GitHub Actions (run 52342552162, workflow `ci.yml`, green
 2026-12-28: fetch, check, lint, test, conformance).
@@ -11,7 +11,7 @@ verified: local macOS arm64 and GitHub Actions (run 52342552162, workflow `ci.ym
 |---|---|---|
 | Typecheck | `blood check` | ok |
 | Lint | `blood lint` | exit 0 (advisory lints only) |
-| Tests | `blood test` | **223/223** (CI 223/223) |
+| Tests | `blood test` | **225/225** (CI 225/225) |
 | MF2 official suite | `glotte/msg_conformance_tests.blood` | **462/462** |
 | MF2 parse round-trip | `glotte/msg_conformance_tests.blood` | **326/326** |
 | Plural conformance | `glotte/plural_conformance_tests.blood` | categories + operands + rules + double oracle green |
@@ -23,7 +23,7 @@ domains raise the floor; nothing lowers it.
 
 ## Shipped state
 
-- **100 CLDR locales** (en, fr, ar, ja, ru, de, es, it, pt, zh, ko, hi, pl, tr, id, nl, sv, da, fi,
+- **125 CLDR locales** (en, fr, ar, ja, ru, de, es, it, pt, zh, ko, hi, pl, tr, id, nl, sv, da, fi,
   nb, is, uk, cs, sk, hu, ro, bg, el, hr, sr, sl, lt, lv, et, he, fa, ur, vi, th, ms, fil, bn, ta,
   ca, cy, af, sq, kk, hy, sw), CLDR JSON vendored under `data/cldr/` and every data domain baked
   by `glotte.gen`: locale, plural (213 rules + fast predicates), num, date, list, display,

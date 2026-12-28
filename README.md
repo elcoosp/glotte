@@ -1,7 +1,7 @@
 <div align="center">
   <img src="https://cdn.jsdelivr.net/gh/elcoosp/glotte@main/docs/logo.png" alt="glotte Logo" width="300"/>
   <p>
-    <strong>CLDR internationalization for Blood: 100 locales, MessageFormat 2, UCA collation, zero runtime parsing.</strong><br/>
+    <strong>CLDR internationalization for Blood: 125 locales, MessageFormat 2, UCA collation, zero runtime parsing.</strong><br/>
     Parse negotiated locale tags, format numbers, dates and lists, choose plural categories, compile MessageFormat 2 to baked plans and render XSS-safe HTML, sort by Unicode collation, and audit JSON catalogues — all from data generated ahead of time into <code>glotte.data</code>. The core package is pure (<code>caps: []</code>, no <code>needs</code>), so it behaves the same native, VM and wasm.
   </p>
   <p>
@@ -9,7 +9,7 @@
     <a href="https://github.com/elcoosp/glotte/releases/latest"><img src="https://img.shields.io/github/v/release/elcoosp/glotte?style=flat-square" alt="Latest release"/></a>
     <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue?style=flat-square" alt="License: MIT OR Apache-2.0"/></a>
     <a href="workspace.blood"><img src="https://img.shields.io/badge/blood-0.0.26-B3122E?style=flat-square" alt="Blood toolchain 0.0.26"/></a>
-    <a href="docs/STATUS.md"><img src="https://img.shields.io/badge/tests-223%20passing-brightgreen?style=flat-square" alt="Tests passing"/></a>
+    <a href="docs/STATUS.md"><img src="https://img.shields.io/badge/tests-225%20passing-brightgreen?style=flat-square" alt="Tests passing"/></a>
     <a href="docs/CLAIMS.md"><img src="https://img.shields.io/badge/unsafe-0-brightgreen?style=flat-square" alt="Zero unsafe"/></a>
     <a href="docs/CLAIMS.md"><img src="https://img.shields.io/badge/MF2-462%2F462-B3122E?style=flat-square" alt="MessageFormat 2 conformance"/></a>
   </p>
@@ -126,7 +126,7 @@ blood run glotte.cli.main -- lsp
 | Plurals | ICU4X `categories` / `operands` / `rules` + double oracle | green |
 | Collation | `CollationTest_CLDR_{SHIFTED,NON_IGNORABLE}_SHORT` | 0 inversions (210155 comparisons each) |
 | Locale | ICU4X `canonicalize`, invalid tags, likely subtags, chains | green |
-| Test suite | `blood test` (all workspace tests) | 223/223 |
+| Test suite | `blood test` (all workspace tests) | 225/225 |
 
 ## Performance
 
@@ -147,7 +147,7 @@ Where blood-i18n wins (decimal formatting, Accept-Language) is recorded as an op
 ## Status
 
 > [!NOTE]
-> v0.6.0 — 100 locales, 223 tests, MF2 462/462. Verified locally on macOS arm64 (Blood 0.0.26).
+> v0.7.0 — 125 locales, 225 tests, MF2 462/462. Verified locally on macOS arm64 (Blood 0.0.26).
 > The GitHub Actions workflows (`ci.yml`: check, lint, test, conformance; `halyard.yml`) are
 > committed; hosted runners were queueing at the last update, so the remote badge is the source
 > of truth. Gate state and the ratchet live in [docs/STATUS.md](docs/STATUS.md); every claim and

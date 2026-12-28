@@ -133,3 +133,29 @@ test "new locales golden values" {
     assert glotte.plural.category_i64(loc("gd"), 2, .Cardinal) == .Two
     assert glotte.plural.category_i64(loc("ka"), 2, .Cardinal) == .Other
 }
+
+test "125 locales cover numerics, lists, dates and plurals" {
+    let more: [str] = ["ak", "ast", "bgc", "bgn", "bho", "blo", "bo", "brx", "bss", "bua", "ccp",
+        "ce", "cho", "chr", "csw", "cv", "doi", "dsb", "dz", "ee", "eo", "fur", "fy", "gaa", "gsw"]
+    assert more.len() == 25
+    for tag in more {
+        let l = glotte.locale.parse(tag) ?? glotte.locale.root()
+        assert !glotte.locale.to_str(l).is_empty()
+        assert !num("1234567.89", tag).is_empty()
+        assert !lst(tag).is_empty()
+        assert !day(tag).is_empty()
+        assert !lang(tag).is_empty()
+        assert glotte.plural.categories(l, .Cardinal) != 0
+    }
+}
+
+test "new wave golden values" {
+    assert num("1234567.89", "ast") == "1.234.567,89"
+    assert num("1234567.89", "gsw") == "1'234'567.89"
+    assert lst("eo") == "a, b kaj c"
+    assert lst("ast") == "a, b y c"
+    assert lst("gsw") == "a, b und c"
+    assert day("fur") == "27 di Dicembar dal 2026"
+    assert day("ast") == "27 d’avientu de 2026"
+    assert glotte.plural.category_i64(loc("dsb"), 2, .Cardinal) == .Two
+}

@@ -392,6 +392,20 @@ priv fn emit_u64_array(mut out: std.bytes.Bytes, name: str, values: Vec<u64>) {
     out.push_str("]\n\n")
 }
 
+priv fn emit_u16_array(mut out: std.bytes.Bytes, name: str, values: Vec<u64>) {
+    out.push_str("priv const ${name}: [u16; ${values.len()}] = [\n")
+    let n: u64 = 0
+    while n < values.len() {
+        out.push_str("    ${values[n]}")
+        if n + 1 < values.len() {
+            out.push_str(",")
+        }
+        out.push_str("\n")
+        n += 1
+    }
+    out.push_str("]\n\n")
+}
+
 priv fn emit_lang_fn(mut out: std.bytes.Bytes, rows: Vec<Row>) {
     let order: Vec<u64> = []
     let scan: u64 = 0
@@ -973,8 +987,8 @@ priv fn emit_footer(
     emit_str_array(mut out, "UNIT_IDS", unit_ids)
     emit_str_array(mut out, "UNIT_PREFIXES", unit_prefixes)
     emit_str_array(mut out, "UNIT_SUFFIXES", unit_suffixes)
-    emit_u64_array(mut out, "UNIT_PREFIX_ID", unit_pids)
-    emit_u64_array(mut out, "UNIT_SUFFIX_ID", unit_sids)
+    emit_u16_array(mut out, "UNIT_PREFIX_ID", unit_pids)
+    emit_u16_array(mut out, "UNIT_SUFFIX_ID", unit_sids)
     emit_u64_array(mut out, "UNIT_HAS_NUM", unit_has)
     emit_unit_lookup(mut out, unit_ids)
     out.push_str("pub struct UnitPattern {\n    pub prefix: str,\n    pub suffix: str,\n    pub has_number: bool,\n}\n\n")
@@ -984,7 +998,7 @@ priv fn emit_footer(
     out.push_str("    let c = if cat < 6 { cat } else { 5 }\n")
     out.push_str("    let st = if long { 1 } else { 0 }\n")
     out.push_str("    let i = (((l * UNIT_COUNT + (code - 1)) * 2 + st) * 6 + c)\n")
-    out.push_str("    UnitPattern { prefix: UNIT_PREFIXES[UNIT_PREFIX_ID[i]], suffix: UNIT_SUFFIXES[UNIT_SUFFIX_ID[i]], has_number: UNIT_HAS_NUM[i] != 0 }\n")
+    out.push_str("    UnitPattern { prefix: UNIT_PREFIXES[UNIT_PREFIX_ID[i].to_u64()], suffix: UNIT_SUFFIXES[UNIT_SUFFIX_ID[i].to_u64()], has_number: UNIT_HAS_NUM[i] != 0 }\n")
     out.push_str("}\n\n")
     out.push_str("pub fn schema_version() -> u64 {\n    4\n}\n")
 }
