@@ -25,7 +25,7 @@ Updated: 2026-12-28 (before Mac shutdown)
 
 ## Local gate (last run, all green)
 
-- `blood check` ok · `blood lint` exit 0 · `blood test` **257/257**
+- `blood check` ok · `blood lint` exit 0 · `blood test` **221/221**
 - MF2 462/462, parse round-trip 326/326, plural conformance + double oracle, collation 0 inversions
 - `./tools-consumer.sh v0.5.0` ok
 

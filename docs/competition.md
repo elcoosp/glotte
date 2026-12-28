@@ -94,6 +94,10 @@ breadth (collation, conformance, tooling, pipeline).
 
 ## Head-to-head benchmark results (2026-12-28)
 
+> `bench-competitors`, `bench-competitors/vendor/i18n` and `refs/parla-blood/parla` are
+> **local-only** workspace members: the tracked `workspace.blood` excludes them so fresh clones
+> and CI pass. Add the three back to `members` (and fetch parla under `refs/`) to rerun the harness.
+
 Harness: `bench-competitors/` (package `bench-competitors`), run with
 `blood --db /tmp/glotte-db-c4-bench bench --samples 5 bench-competitors`
 (Blood 0.0.25, `-O3`, Apple Silicon arm64 macOS, shared machine, one run). Each benchmark

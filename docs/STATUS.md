@@ -12,7 +12,7 @@ is **pending**, see "Known gaps".
 |---|---|---|
 | Typecheck | `blood check` | ok |
 | Lint | `blood lint` | exit 0 (advisory lints only) |
-| Tests | `blood test` | **257/257** |
+| Tests | `blood test` | **221/221** |
 | MF2 official suite | `glotte/msg_conformance_tests.blood` | **462/462** |
 | MF2 parse round-trip | `glotte/msg_conformance_tests.blood` | **326/326** |
 | Plural conformance | `glotte/plural_conformance_tests.blood` | categories + operands + rules + double oracle green |

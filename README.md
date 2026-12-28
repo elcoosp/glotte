@@ -126,7 +126,7 @@ blood run glotte.cli.main -- lsp
 | Plurals | ICU4X `categories` / `operands` / `rules` + double oracle | green |
 | Collation | `CollationTest_CLDR_{SHIFTED,NON_IGNORABLE}_SHORT` | 0 inversions (210155 comparisons each) |
 | Locale | ICU4X `canonicalize`, invalid tags, likely subtags, chains | green |
-| Test suite | `blood test` (all workspace tests) | 257/257 |
+| Test suite | `blood test` (all workspace tests) | 221/221 |
 
 ## Performance
 
@@ -147,7 +147,7 @@ Where blood-i18n wins (decimal formatting, Accept-Language) is recorded as an op
 ## Status
 
 > [!NOTE]
-> v0.5.0 — 50 locales, 257 tests, MF2 462/462. Verified locally on macOS arm64 (Blood 0.0.25).
+> v0.5.0 — 50 locales, 221 tests, MF2 462/462. Verified locally on macOS arm64 (Blood 0.0.25).
 > The GitHub Actions workflows (`ci.yml`: check, lint, test, conformance; `halyard.yml`) are
 > committed; hosted runners were queueing at the last update, so the remote badge is the source
 > of truth. Gate state and the ratchet live in [docs/STATUS.md](docs/STATUS.md); every claim and
