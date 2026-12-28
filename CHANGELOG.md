@@ -2,6 +2,11 @@
 
 ## v0.5.0 — 50 CLDR locales
 
+### CI
+- GitHub Actions `ci.yml` (Blood 0.0.25: check, lint, test, conformance suites, non-blocking
+  pending remote runner) and read-only `halyard.yml` (`halyard plan --format json`).
+- `STATUS.md` gate ratchet and `CLAIMS.md` claims ledger.
+
 ### Added
 - 50 supported locales (up from 15): en, fr, ar, ja, ru, de, es, it, pt, zh, ko, hi, pl, tr,
   id, nl, sv, da, fi, nb, is, uk, cs, sk, hu, ro, bg, el, hr, sr, sl, lt, lv, et, he, fa, ur,

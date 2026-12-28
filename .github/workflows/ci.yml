@@ -1,0 +1,35 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  blood:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Pin toolchain 0.0.25
+        run: |
+          blood toolchain install 0.0.25
+          blood toolchain default 0.0.25
+      - name: Check
+        run: blood check
+      - name: Lint
+        run: blood lint
+      - name: Test
+        run: blood test
+      - name: Conformance
+        run: >-
+          blood test
+          glotte/msg_conformance_tests.blood
+          glotte/plural_conformance_tests.blood
+          glotte/collate_conformance_tests.blood

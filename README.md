@@ -79,7 +79,7 @@ blood run glotte.cli.main -- lsp
 | Plurals | ICU4X `categories` / `operands` / `rules` + double oracle | green |
 | Collation | `CollationTest_CLDR_{SHIFTED,NON_IGNORABLE}_SHORT` | 0 inversions (210155 comparisons each) |
 | Locale | ICU4X `canonicalize`, invalid tags, likely subtags, chains | green |
-| Test suite | `blood test` (all workspace tests) | 176/176 |
+| Test suite | `blood test` (all workspace tests) | 257/257 |
 
 ## Docs
 
@@ -87,6 +87,8 @@ blood run glotte.cli.main -- lsp
 - [Roadmap](docs/roadmap.md)
 - Milestones: [M0](docs/milestones/m0.md) · [M1](docs/milestones/m1.md) · [M2](docs/milestones/m2.md) · [M3](docs/milestones/m3.md) · [M4](docs/milestones/m4.md)
 - [Integrations](docs/integrations.md) — aorte CLI, bsx, thrombin, clot
+- [Status](STATUS.md) — current gate state and ratchet
+- [Claims](CLAIMS.md) — every claim with where it is checked
 - [Changelog](CHANGELOG.md)
 
 ## License
