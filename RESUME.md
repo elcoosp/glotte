@@ -4,7 +4,7 @@ Updated: 2026-12-28 (before Mac shutdown)
 
 ## State
 
-- **Head commit:** `59b32ca` on `main` — "ci: add Blood gate workflow, STATUS ratchet and CLAIMS ledger"
+- **Head commit:** see `git log --oneline -1`; latest is the README/badges standard pass (docs/STATUS.md, docs/CLAIMS.md moved under docs/)
 - **Latest tag:** `v0.5.0` at `877852b` (pushed, external consumer gate `./tools-consumer.sh v0.5.0` ok)
 - **Working tree:** clean, everything pushed to `https://github.com/elcoosp/glotte`
 - **Toolchain:** Blood 0.0.25 — `export PATH="$HOME/.blood/bin:$PATH"`
@@ -28,6 +28,13 @@ Updated: 2026-12-28 (before Mac shutdown)
 - `blood check` ok · `blood lint` exit 0 · `blood test` **257/257**
 - MF2 462/462, parse round-trip 326/326, plural conformance + double oracle, collation 0 inversions
 - `./tools-consumer.sh v0.5.0` ok
+
+## Post-restart work (2026-12-28 evening)
+
+- README rewritten to the create-readme standard with the harmonised badge row; ledgers moved to
+  `docs/STATUS.md` and `docs/CLAIMS.md`; GitHub description + topics set.
+- `halyard.yml` gated off (`if: false`, manual dispatch only) per Louis: no more compiling halyard
+  from source in CI. Re-enable with the prebuilt installer snippet when Bloody broadcasts it.
 
 ## Blocker / next step
 

@@ -1,14 +1,17 @@
 name: halyard plan
 
 on:
-  push:
-  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   halyard:
+    # Disabled until halyard ships a prebuilt installer: building halyard from source costs
+    # minutes per run. Re-enable with the published installer snippet and add push/pull_request
+    # triggers back.
+    if: false
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:

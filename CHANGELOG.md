@@ -5,7 +5,7 @@
 ### CI
 - GitHub Actions `ci.yml` (Blood 0.0.25: check, lint, test, conformance suites, non-blocking
   pending remote runner) and read-only `halyard.yml` (`halyard plan --format json`).
-- `STATUS.md` gate ratchet and `CLAIMS.md` claims ledger.
+- `docs/STATUS.md` gate ratchet and `docs/CLAIMS.md` claims ledger.
 
 ### Added
 - 50 supported locales (up from 15): en, fr, ar, ja, ru, de, es, it, pt, zh, ko, hi, pl, tr,

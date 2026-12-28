@@ -1,56 +1,100 @@
-# glotte
+<div align="center">
+  <img src="https://cdn.jsdelivr.net/gh/elcoosp/glotte@main/docs/logo.png" alt="glotte Logo" width="300"/>
+  <p>
+    <strong>CLDR internationalization for Blood: 50 locales, MessageFormat 2, UCA collation, zero runtime parsing.</strong><br/>
+    Parse negotiated locale tags, format numbers, dates and lists, choose plural categories, compile MessageFormat 2 to baked plans and render XSS-safe HTML, sort by Unicode collation, and audit JSON catalogues — all from data generated ahead of time into <code>glotte.data</code>. The core package is pure (<code>caps: []</code>, no <code>needs</code>), so it behaves the same native, VM and wasm.
+  </p>
+  <p>
+    <a href="https://github.com/elcoosp/glotte/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/elcoosp/glotte/ci.yml?style=flat-square&label=ci" alt="CI status"/></a>
+    <a href="https://github.com/elcoosp/glotte/releases/latest"><img src="https://img.shields.io/github/v/release/elcoosp/glotte?style=flat-square" alt="Latest release"/></a>
+    <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue?style=flat-square" alt="License: MIT OR Apache-2.0"/></a>
+    <a href="workspace.blood"><img src="https://img.shields.io/badge/blood-0.0.25-B3122E?style=flat-square" alt="Blood toolchain 0.0.25"/></a>
+    <a href="docs/STATUS.md"><img src="https://img.shields.io/badge/tests-257%20passing-brightgreen?style=flat-square" alt="Tests passing"/></a>
+    <a href="docs/CLAIMS.md"><img src="https://img.shields.io/badge/unsafe-0-brightgreen?style=flat-square" alt="Zero unsafe"/></a>
+    <a href="docs/CLAIMS.md"><img src="https://img.shields.io/badge/MF2-462%2F462-B3122E?style=flat-square" alt="MessageFormat 2 conformance"/></a>
+  </p>
+  <p>
+    <a href="#quickstart">Quickstart</a> •
+    <a href="#usage">Usage</a> •
+    <a href="#conformance">Conformance</a> •
+    <a href="#performance">Performance</a> •
+    <a href="docs/">Docs</a>
+  </p>
+</div>
 
-`glotte` is a CLDR/Unicode internationalization library for the Blood language (toolchain 0.0.25).
+## Quickstart
 
-- **Locale** negotiation (`glotte.locale`)
-- **Numbers** (`glotte.num`) and **plural rules** (`glotte.plural`)
-- **Dates** (`glotte.date`) and **lists** (`glotte.list`)
-- **MessageFormat 2** (`glotte.msg`) compiled to baked plans, 462/462 official suite
-- **Collation** (`glotte.collate`, UCA/Ducet) with zero-alloc compare and sort keys
-- **Rich text**: XSS-safe MF2 HTML rendering + message part spans (`glotte.msg.render_html` / `render_parts`)
-- **Catalogues**: JSON catalogue loader, audit, Translator handle (`glotte.catalog`)
-- **50 locales**: en, fr, ar, ja, ru, de, es, it, pt, zh, ko, hi, pl, tr, id, nl, sv, da, fi, nb,
-  is, uk, cs, sk, hu, ro, bg, el, hr, sr, sl, lt, lv, et, he, fa, ur, vi, th, ms, fil, bn, ta,
-  ca, cy, af, sq, kk, hy, sw
-- **RTL, RFC 4647 lookup/filter, POSIX env detection** in `glotte.locale`
-- **Currency minor units + accounting style, SI/IEC byte units** in `glotte.num`
-
-All data is baked at build time by `glotte.gen` into `glotte.data`; the runtime never parses
-CLDR, JSON, or message source. The core package is pure (`caps: []`, no `needs`), so it behaves
-identically native, VM, and wasm.
-
-## Workspace layout
-
-```
-workspace.blood        workspace manifest (Blood toolchain 0.0.25)
-glotte/                runtime library (pure, caps: [])
-glotte.data/           generated tables (baked by glotte.gen)
-glotte.gen/            build-time CLDR -> glotte.data generator
-glotte.cli/            aorte-based check / extract / fmt / debug / pseudo tooling
-fixtures/              vendored conformance corpora (Unicode License V3)
-data/cldr/             vendored CLDR JSON + UCA allkeys (Unicode License V3)
-docs/                  architecture, roadmap, milestone task lists
-bench/                 saved benchmark baseline
-```
-
-## Quick start
+Requires the Blood toolchain 0.0.25 (`export PATH="$HOME/.blood/bin:$PATH"`).
 
 ```sh
-export PATH="$HOME/.blood/bin:$PATH"
-blood check && blood lint && blood test
+blood run glotte.cli.main -- debug --locale fr-FR --number 1234.5
 ```
+
+```text
+locale: fr-FR
+canonical: fr-FR
+fallback chain: fr-FR -> fr -> root
+cldr: 45
+operands: i=1234 v=1 w=1 f=5 t=5 e=0
+category (cardinal): other
+categories (cardinal): one, many, other
+```
+
+Add the workspace packages to your project (`glotte`, `glotte.data`; see [workspace.blood](workspace.blood)), then:
 
 ```blood
 let loc = glotte.locale.parse("fr-CA") ?? glotte.locale.root()
 let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
 glotte.num.format_i64(-1_234_567i64, loc, glotte.num.NumberOptions {}, mut out)
-
-let cat = glotte.plural.category_i64(loc, 12i64, .Cardinal)
-let date = std.time.date(2026, 12, 27) ?? std.time.civil_from_days(0)
-glotte.date.format(date, loc, glotte.date.DateStyle.Long, mut out)
+let category = glotte.plural.category_i64(loc, 12i64, .Cardinal)
 ```
 
-MessageFormat 2:
+## Features
+
+- **50 CLDR locales, baked.** All numbers, dates, lists, plural rules, display names, collation and message data are generated by `glotte.gen` into `glotte.data`; the runtime never parses CLDR or JSON.
+- **Pure core.** `glotte` declares `caps: []` and no `needs` in rendering functions, so the same code runs native, VM and wasm. Verified by [CLAIMS.md](docs/CLAIMS.md).
+- **Zero-allocation hot paths.** Number, currency, bytes, MF2 render and collation compare carry `@budget(max_heap_allocs: 0)` tests in `num_tests`, `msg_tests` and `collate_tests`.
+- **MessageFormat 2** compiled to baked plans: 462/462 official suite, 326/326 parser round-trip, XSS-safe HTML and message part spans.
+- **UCA/Ducet collation** with zero-allocation compare and sort keys, numeric ordering and CLDR tailorings; 0 inversions on both SHORT conformance corpora.
+- **Locale toolkit**: RFC 4647 lookup/filter negotiation, likely subtags, fallback chains, RTL detection, POSIX env detection (`LANG`/`LC_ALL`).
+- **Catalogues**: JSON loader, merge with fallback bundles, `Translator`, and audit for missing keys, placeholder drift and missing plural categories.
+
+## How it works
+
+```mermaid
+flowchart LR
+  CLDR[CLDR JSON in data/cldr] --> GEN[glotte.gen]
+  GEN --> DATA[glotte.data baked tables]
+  DATA --> LIB[glotte pure runtime]
+  LIB --> APP[your app]
+  LIB --> CLI[glotte.cli]
+```
+
+`workspace.blood` is the manifest; `glotte/` is the runtime library, `glotte.data/` the generated tables, `glotte.gen/` the CLDR generator, `glotte.cli/` the aorte-based tooling, `glotte.bench/` the benchmarks, `fixtures/` the vendored conformance corpora (Unicode License V3).
+
+## Usage
+
+### Locale, numbers and plurals
+
+```blood
+let loc = glotte.locale.parse("de-AT") ?? glotte.locale.root()
+let rtl = glotte.locale.is_rtl(glotte.locale.parse("he") ?? glotte.locale.root())
+
+let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+glotte.num.format(dec, loc, glotte.num.NumberOptions { min_fraction: 2, max_fraction: 2 }, mut out)
+glotte.num.format_currency_minor(123450i64, "EUR", loc, .Standard, mut out)
+glotte.num.format_bytes(1536u64, loc, false, mut out)
+```
+
+### Dates and lists
+
+```blood
+let date = std.time.date(2026, 12, 27) ?? std.time.civil_from_days(0)
+glotte.date.format(date, loc, .Long, mut out)
+glotte.list.format(["a", "b", "c"], loc, .And, mut out)
+```
+
+### MessageFormat 2 and catalogues
 
 ```blood
 let cat = glotte.msg.compile_catalogue(source, loc)
@@ -59,7 +103,9 @@ let args: [glotte.msg.Arg] = []
 glotte.msg.render_catalogue(cat, "greet", args, loc, mut out, mut errs)
 ```
 
-## CLI
+`glotte.msg.render_html` / `render_source_html` produce XSS-safe HTML; `glotte.catalog` loads JSON catalogues, audits them and drives a `Translator` with a locale fallback chain.
+
+### CLI
 
 ```sh
 blood run glotte.cli.main -- check --locale fr messages/fr.mf2
@@ -81,17 +127,38 @@ blood run glotte.cli.main -- lsp
 | Locale | ICU4X `canonicalize`, invalid tags, likely subtags, chains | green |
 | Test suite | `blood test` (all workspace tests) | 257/257 |
 
-## Docs
+## Performance
 
-- [Architecture](docs/architecture.md)
-- [Roadmap](docs/roadmap.md)
-- Milestones: [M0](docs/milestones/m0.md) · [M1](docs/milestones/m1.md) · [M2](docs/milestones/m2.md) · [M3](docs/milestones/m3.md) · [M4](docs/milestones/m4.md)
-- [Integrations](docs/integrations.md) — aorte CLI, bsx, thrombin, clot
-- [Status](STATUS.md) — current gate state and ratchet
-- [Claims](CLAIMS.md) — every claim with where it is checked
+Measured with the head-to-head harness in `bench-competitors/` (Blood 0.0.25, Apple Silicon arm64, one `--samples 5` run; full table and method in [docs/competition.md](docs/competition.md)):
+
+| Operation | glotte | blood-i18n | Winner |
+|---|---:|---:|---|
+| Plural triple (ar/sl/lt) | 8.82 ns | 11.34 ns | glotte |
+| List format (4 items) | 80.81 ns | 201.9 ns | glotte |
+| Currency (de-DE, EUR) | 353.3 ns | 1352.7 ns | glotte |
+| MF2 markup message | 771.3 ns | 11261 ns | glotte |
+| Number i64 (6 locales) | 159.6 ns | 178.4 ns | glotte |
+| Number decimal (6 locales) | 798.6 ns | 641.9 ns | blood-i18n |
+| Accept-Language lookup | 12674 ns | 4067 ns | blood-i18n |
+
+Where blood-i18n wins (decimal formatting, Accept-Language) is recorded as an optimisation target rather than hidden. parla-blood has no runtime number, date, plural or list API to compare; the harness benchmarks what both sides actually expose.
+
+## Status
+
+> [!NOTE]
+> v0.5.0 — 50 locales, 257 tests, MF2 462/462. Verified locally on macOS arm64 (Blood 0.0.25).
+> The GitHub Actions workflows (`ci.yml`: check, lint, test, conformance; `halyard.yml`) are
+> committed; hosted runners were queueing at the last update, so the remote badge is the source
+> of truth. Gate state and the ratchet live in [docs/STATUS.md](docs/STATUS.md); every claim and
+> its evidence live in [docs/CLAIMS.md](docs/CLAIMS.md).
+
+Known limits: `refs/parla-blood` in `workspace.blood` is a local-only benchmark checkout (gitignored); number decimal and Accept-Language are the two hot paths where competitors lead today.
+
+## Learn more
+
+- [docs/STATUS.md](docs/STATUS.md) — gate state and ratchet
+- [docs/CLAIMS.md](docs/CLAIMS.md) — claims and where each is checked
+- [Architecture](docs/architecture.md) · [Roadmap](docs/roadmap.md)
+- [Milestones](docs/milestones/m0.md) — M0 to M4
+- [Competition analysis](docs/competition.md) — head-to-head results and steal list
 - [Changelog](CHANGELOG.md)
-
-## License
-
-MIT OR Apache-2.0. Vendored Unicode data is under the Unicode License V3
-(`UNICODE-LICENSE.txt`).
