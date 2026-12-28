@@ -30,3 +30,72 @@ pub fn exists(path: str) -> bool needs { std.sys.Fs } {
         _ => false
     }
 }
+
+/// Largest generated data file kept below the scanner source limit.
+const SPLIT_LIMIT: u64 = 3_500_000
+
+priv fn write_chunk(out_root: str, base: str, i: u64, content: str) needs { std.sys.Fs } fails { Error } {
+    let suffix = if i == 0 { "" } else { "_${i}" }
+    write_text("${out_root}/${base}${suffix}.blood", content)?
+}
+
+/// Write generated data as files below the scanner source limit. Extra files keep the same
+/// namespace so declarations stay directly reachable.
+pub fn write_split_data(out_root: str, base: str, text: str) needs { std.sys.Fs } fails { Error } {
+    let lines = std.text.split(text, "\n")
+    let header = std.bytes.Bytes.with_capacity(256)
+    let blocks: Vec<str> = []
+    let cur = std.bytes.Bytes.with_capacity(4096)
+    let cur_decl = false
+    let seen_decl = false
+    for line in lines {
+        let is_decl = line.starts_with("pub ") || line.starts_with("priv ") || line.starts_with("@")
+        let is_doc = line.starts_with("///")
+        if is_decl {
+            if cur_decl && cur.len() > 0 {
+                blocks.push(cur.to_str() ?? "")
+                cur.clear()
+            }
+            cur.push_str(line)
+            cur.push_str("\n")
+            cur_decl = true
+            seen_decl = true
+        } else if is_doc {
+            if cur_decl && cur.len() > 0 {
+                blocks.push(cur.to_str() ?? "")
+                cur.clear()
+                cur_decl = false
+            }
+            cur.push_str(line)
+            cur.push_str("\n")
+        } else if cur_decl {
+            cur.push_str(line)
+            cur.push_str("\n")
+        } else if !seen_decl {
+            header.push_str(line)
+            header.push_str("\n")
+        } else if cur.len() > 0 {
+            cur.push_str(line)
+            cur.push_str("\n")
+        }
+    }
+    if cur_decl && cur.len() > 0 {
+        blocks.push(cur.to_str() ?? "")
+    }
+    let hb = header.to_str() ?? ""
+    let chunk = std.bytes.Bytes.with_capacity(SPLIT_LIMIT)
+    let file_i: u64 = 0
+    chunk.push_str(hb)
+    for b in blocks {
+        if chunk.len() > hb.len() && chunk.len() + b.len() > SPLIT_LIMIT {
+            write_chunk(out_root, base, file_i, chunk.to_str() ?? "")?
+            chunk.clear()
+            chunk.push_str(hb)
+            file_i += 1
+        }
+        chunk.push_str(b)
+    }
+    if chunk.len() > hb.len() || file_i == 0 {
+        write_chunk(out_root, base, file_i, chunk.to_str() ?? "")?
+    }
+}

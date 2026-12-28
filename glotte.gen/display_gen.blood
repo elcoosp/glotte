@@ -302,6 +302,6 @@ pub fn generate(ctx: glotte.gen.Context) -> str needs { std.sys.Fs } fails { glo
     push_lookup(mut lines, "currency_symbol", "CURRENCY_CODES", "CURRENCY_SYMBOLS", "CURRENCY_OFFSETS")
 
     let output = std.text.join(lines, "\n")
-    glotte.gen.write_text("${ctx.out_root}/display_data.blood", output)?
+    glotte.gen.write_split_data(ctx.out_root, "display_data", output)?
     "display: ${locales.len()} locales, ${lang_codes.len()} languages, ${region_codes.len()} regions, ${script_codes.len()} scripts, ${cur_codes.len()} currencies"
 }
