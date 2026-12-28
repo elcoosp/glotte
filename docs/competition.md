@@ -5,7 +5,7 @@ Competitors cloned under `refs/` (shallow):
 - **parla-blood** (`https://github.com/parlajs/parla-blood`, v0.9.0) — typed i18n via
   compile-time `@derive` macros over per-language Blood structs; ICU1 + MF2; no build step.
 - **blood-i18n** (`https://github.com/FernandoX7/blood-i18n`, v0.2.2) — `namespace i18n`
-  library, CLDR v48, 15 locales, MF2 + HTML, JSON catalog, zero FFI, `caps: []`.
+  library, CLDR v48, 50 locales, MF2 + HTML, JSON catalog, zero FFI, `caps: []`.
 
 ## What each does better / what we steal
 
@@ -36,7 +36,7 @@ Weaknesses to exploit:
 ### blood-i18n
 
 Strengths:
-- **15 locales baked** (en, es, zh-Hans, hi, fr, de, ja, pt-BR, nl, ko, pl, it, ru, tr, id) with
+- **15 locales baked** (en, es, zh-Hans, hi, fr, de, ja, pt-BR, nl, ko, pl, it, ru, tr, id; glotte now ships 50) with
   CLDR v48.
 - **Rich-text MF2**: markup `{#bold}…{/bold}` rendered to XSS-safe `html.Html`; `MessagePart`
   spans for UI composition; ICU1 compatibility parser.
@@ -209,7 +209,7 @@ message plural 5.7µs → 0.42µs, i64 format 6.4µs → 0.16µs, list 232ns →
 147ns → 8.8ns.
 
 Where glotte still leads decisively beyond raw ns: conformance (MF2 462/462, plurals double
-oracle, collation 0 inversions), UCA collation (neither competitor has it), 15-locale CLDR data
+oracle, collation 0 inversions), UCA collation (neither competitor has it), 50-locale CLDR data
 pipeline, zero-alloc budgets, tooling (check/extract/fmt/debug/pseudo/lsp), and breadth (zones,
 skeletons, intervals, display names, compact/unit numbers, accounting currency, HTML/parts,
 JSON catalogue + audit).

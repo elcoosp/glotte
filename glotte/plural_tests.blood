@@ -125,7 +125,7 @@ test "unknown locale falls back to other" {
 }
 
 test "fast path agrees with bytecode" {
-    let tags: [str] = ["en", "fr", "ar", "ja", "ru", "de", "es", "it", "pt", "zh", "ko", "hi", "pl", "tr", "id", "sl", "lt"]
+    let tags: [str] = ["en", "fr", "ar", "ja", "ru", "de", "es", "it", "pt", "zh", "ko", "hi", "pl", "tr", "id", "nl", "sv", "da", "fi", "nb", "is", "uk", "cs", "sk", "hu", "ro", "bg", "el", "hr", "sr", "sl", "lt", "lv", "et", "he", "fa", "ur", "vi", "th", "ms", "fil", "bn", "ta", "ca", "cy", "af", "sq", "kk", "hy", "sw"]
     let edges: [u64] = [0, 1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 19, 21, 22, 23, 25, 100, 101, 102, 103, 110, 111, 112, 113, 114, 199, 200, 1000, 1000000, 1000001, 2000000, 123456789]
     for tag in tags {
         let l = loc(tag)

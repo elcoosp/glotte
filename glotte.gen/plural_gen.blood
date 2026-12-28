@@ -1,5 +1,16 @@
 namespace glotte.gen.plural
 
+/// Collision-free language code: first three language bytes packed base-256 (0 for a 2-letter code).
+priv fn loc_code(loc: str) -> u64 {
+    let a = loc.byte(0)
+    let b = loc.byte(1)
+    if loc.len >= 3 {
+        a.to_u64() * 65536 + b.to_u64() * 256 + loc.byte(2).to_u64()
+    } else {
+        a.to_u64() * 65536 + b.to_u64() * 256
+    }
+}
+
 @derive(Copy, std.Eq)
 priv enum TokKind {
     Word,
@@ -733,12 +744,12 @@ pub fn generate(ctx: glotte.gen.Context) -> str needs { std.sys.Fs } fails { glo
         rule_count += s.rules
     }
     out.push_str("\n")
-    out.push_str("/// Packed bytecode for a two-byte lowercase language code and plural kind (0 cardinal, 1 ordinal).\n")
+    out.push_str("/// Packed bytecode for a three-byte language code (2-letter codes have a zero third byte) and plural kind.\n")
     out.push_str("pub fn program_code(code: u64, kind: u8) -> [u8] {\n")
     out.push_str("    if kind == 0 {\n")
     for s in sets {
         if s.kind == 0 {
-            let code = s.loc.byte(0).to_u64() * 256 + s.loc.byte(1).to_u64()
+            let code = loc_code(s.loc)
             out.push_str("        if code == ${code} {\n            return ")
             out.push_str(const_name(s.loc, s.kind))
             out.push_str("\n        }\n")
@@ -747,7 +758,7 @@ pub fn generate(ctx: glotte.gen.Context) -> str needs { std.sys.Fs } fails { glo
     out.push_str("    } else {\n")
     for s in sets {
         if s.kind == 1 {
-            let code = s.loc.byte(0).to_u64() * 256 + s.loc.byte(1).to_u64()
+            let code = loc_code(s.loc)
             out.push_str("        if code == ${code} {\n            return ")
             out.push_str(const_name(s.loc, s.kind))
             out.push_str("\n        }\n")
@@ -757,12 +768,12 @@ pub fn generate(ctx: glotte.gen.Context) -> str needs { std.sys.Fs } fails { glo
     out.push_str("    EMPTY\n")
     out.push_str("}\n\n")
 
-    out.push_str("/// Category mask for a two-byte lowercase language code and plural kind.\n")
+    out.push_str("/// Category mask for a three-byte language code and plural kind.\n")
     out.push_str("pub fn mask_code(code: u64, kind: u8) -> u32 {\n")
     out.push_str("    if kind == 0 {\n")
     for s in sets {
         if s.kind == 0 {
-            let code = s.loc.byte(0).to_u64() * 256 + s.loc.byte(1).to_u64()
+            let code = loc_code(s.loc)
             out.push_str("        if code == ${code} {\n            return ")
             out.push_u64(s.mask.to_u64())
             out.push_str("\n        }\n")
@@ -771,7 +782,7 @@ pub fn generate(ctx: glotte.gen.Context) -> str needs { std.sys.Fs } fails { glo
     out.push_str("    } else {\n")
     for s in sets {
         if s.kind == 1 {
-            let code = s.loc.byte(0).to_u64() * 256 + s.loc.byte(1).to_u64()
+            let code = loc_code(s.loc)
             out.push_str("        if code == ${code} {\n            return ")
             out.push_u64(s.mask.to_u64())
             out.push_str("\n        }\n")
@@ -789,7 +800,7 @@ pub fn generate(ctx: glotte.gen.Context) -> str needs { std.sys.Fs } fails { glo
     while li < nloc {
         let sc = sets[li]
         let so = sets[nloc + li]
-        let code = sc.loc.byte(0).to_u64() * 256 + sc.loc.byte(1).to_u64()
+        let code = loc_code(sc.loc)
         out.push_str("        ${code} => {\n")
         out.push_str("            if kind == 0 {\n")
         emit_fast_body(mut out, sc)
@@ -809,7 +820,8 @@ pub fn generate(ctx: glotte.gen.Context) -> str needs { std.sys.Fs } fails { glo
     out.push_str("    let a = tag[0]\n    let b = tag[1]\n")
     out.push_str("    let al = if a >= 65 && a <= 90 { a + 32 } else { a }\n")
     out.push_str("    let bl = if b >= 65 && b <= 90 { b + 32 } else { b }\n")
-    out.push_str("    program_code(al.to_u64() * 256 + bl.to_u64(), kind)\n")
+    out.push_str("    let c = if lang_len >= 3 { let t = tag[2]\n    let tl = if t >= 65 && t <= 90 { t + 32 } else { t }\n    al.to_u64() * 65536 + bl.to_u64() * 256 + tl.to_u64() } else { al.to_u64() * 65536 + bl.to_u64() * 256 }\n")
+    out.push_str("    program_code(c, kind)\n")
     out.push_str("}\n\n")
 
     out.push_str("/// Category mask for a locale language tag and plural kind (compatibility wrapper).\n")
@@ -818,7 +830,8 @@ pub fn generate(ctx: glotte.gen.Context) -> str needs { std.sys.Fs } fails { glo
     out.push_str("    let a = tag[0]\n    let b = tag[1]\n")
     out.push_str("    let al = if a >= 65 && a <= 90 { a + 32 } else { a }\n")
     out.push_str("    let bl = if b >= 65 && b <= 90 { b + 32 } else { b }\n")
-    out.push_str("    mask_code(al.to_u64() * 256 + bl.to_u64(), kind)\n")
+    out.push_str("    let c = if lang_len >= 3 { let t = tag[2]\n    let tl = if t >= 65 && t <= 90 { t + 32 } else { t }\n    al.to_u64() * 65536 + bl.to_u64() * 256 + tl.to_u64() } else { al.to_u64() * 65536 + bl.to_u64() * 256 }\n")
+    out.push_str("    mask_code(c, kind)\n")
     out.push_str("}\n")
 
     let path = "${ctx.out_root}/plural_data.blood"

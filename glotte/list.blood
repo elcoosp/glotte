@@ -85,7 +85,16 @@ priv fn length_index(length: ListLength) -> u64 {
 
 priv fn locale_index(loc: glotte.locale.Locale) -> u64 {
     let n = glotte.data.list.locale_count()
-    let target_len = loc.len.to_u64()
+    let full_len = loc.len.to_u64()
+    let target_len = full_len
+    let k: u64 = 0
+    while k < full_len {
+        if loc.buf[k] == '-' {
+            target_len = k
+            break
+        }
+        k += 1
+    }
     let i: u64 = 0
     while i < n {
         let tag = glotte.data.list.locale_tag(i)

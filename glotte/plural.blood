@@ -254,7 +254,13 @@ priv fn lang_code(loc: glotte.locale.Locale) -> u64 {
     if loc.len < 2 {
         return 0
     }
-    lower_byte(loc.buf[0]).to_u64() * 256 + lower_byte(loc.buf[1]).to_u64()
+    let b0 = lower_byte(loc.buf[0]).to_u64()
+    let b1 = lower_byte(loc.buf[1]).to_u64()
+    let n = loc.len.to_u64()
+    if n >= 3 && loc.buf[2] != '-' {
+        return b0 * 65536 + b1 * 256 + lower_byte(loc.buf[2]).to_u64()
+    }
+    b0 * 65536 + b1 * 256
 }
 
 priv fn kind_byte(kind: PluralKind) -> u8 {

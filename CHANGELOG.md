@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.5.0 — 50 CLDR locales
+
+### Added
+- 50 supported locales (up from 15): en, fr, ar, ja, ru, de, es, it, pt, zh, ko, hi, pl, tr,
+  id, nl, sv, da, fi, nb, is, uk, cs, sk, hu, ro, bg, el, hr, sr, sl, lt, lv, et, he, fa, ur,
+  vi, th, ms, fil, bn, ta, ca, cy, af, sq, kk, hy, sw. CLDR JSON vendored for every locale and
+  all data domains regenerated (locale, plural, num, date, list, display, collate, msg).
+- 213 plural rules across the 50 locales; fast-path predicates regenerated for all of them.
+- Expanded-locale coverage suite (`glotte/locales_tests.blood`): number grouping (incl. Indian
+  12,34,567.89), list patterns, long dates, display language names, plural categories, RTL.
+- Plural fast-vs-bytecode agreement sweep now runs across all 50 locales.
+
+### Fixed
+- Plural language code now uses three bytes, so `fil` no longer collides with `fi`.
+- `glotte.list` resolves region variants (`fr-CA`, `de-AT`, `pt-BR`) to their base language.
+
 ## v0.4.0 — competitive parity (vs parla-blood, blood-i18n)
 
 ### Added

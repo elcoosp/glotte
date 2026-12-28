@@ -86,3 +86,10 @@ test "unknown locale falls back to the first baked locale" {
     assert fmt(three, "xx", .And, .Standard) == "a, b, and c"
     assert fmt(three, "de", .And, .Standard) == "a, b und c"
 }
+
+test "region variants resolve to their language" {
+    let three: [str] = ["a", "b", "c"]
+    assert fmt(three, "fr-CA", .And, .Standard) == "a, b et c"
+    assert fmt(three, "de-AT", .And, .Standard) == "a, b und c"
+    assert fmt(three, "pt-BR", .And, .Standard) == "a, b e c"
+}

@@ -1,0 +1,102 @@
+namespace glotte.locales_tests
+
+priv fn loc(tag: str) -> glotte.locale.Locale {
+    glotte.locale.parse(tag) ?? glotte.locale.root()
+}
+
+priv fn num(s: str, tag: str) -> str {
+    let d = decimal.Decimal.parse(s) ?? decimal.Decimal.ZERO
+    let o = glotte.num.NumberOptions { min_fraction: 2, max_fraction: 2 }
+    let out = std.bytes.Bytes.with_capacity(64)
+    glotte.num.format(d, loc(tag), o, mut out)
+    out.to_str() ?? ""
+}
+
+priv fn lst(tag: str) -> str {
+    let three: [str] = ["a", "b", "c"]
+    let out = std.bytes.Bytes.with_capacity(64)
+    glotte.list.format(three, loc(tag), .And, mut out)
+    out.to_str() ?? ""
+}
+
+priv fn day(tag: str) -> str {
+    let d = std.time.date(2026, 12, 27) ?? std.time.civil_from_days(0)
+    let out = std.bytes.Bytes.with_capacity(64)
+    glotte.date.format(d, loc(tag), .Long, mut out)
+    out.to_str() ?? ""
+}
+
+priv fn lang(tag: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    glotte.display.language_name("fr", loc(tag), mut out)
+    out.to_str() ?? ""
+}
+
+test "expanded locales decimal grouping" {
+    assert num("1234567.89", "de") == "1.234.567,89"
+    assert num("1234567.89", "nl") == "1.234.567,89"
+    assert num("1234567.89", "el") == "1.234.567,89"
+    assert num("1234567.89", "sv") == "1 234 567,89"
+    assert num("1234567.89", "fi") == "1 234 567,89"
+    assert num("1234567.89", "pl") == "1 234 567,89"
+    assert num("1234567.89", "uk") == "1 234 567,89"
+    assert num("1234567.89", "vi") == "1.234.567,89"
+    assert num("1234567.89", "tr") == "1.234.567,89"
+    assert num("1234567.89", "he") == "1,234,567.89"
+    assert num("1234567.89", "hi") == "12,34,567.89"
+}
+
+test "expanded locales list patterns" {
+    assert lst("de") == "a, b und c"
+    assert lst("sv") == "a, b och c"
+    assert lst("fi") == "a, b ja c"
+    assert lst("nl") == "a, b en c"
+    assert lst("pl") == "a, b i c"
+    assert lst("el") == "a, b και c"
+    assert lst("he") == "a, b וc"
+    assert lst("fa") == "a،‏ b، و c"
+    assert lst("ur") == "a، b، اور c"
+    assert lst("hi") == "a, b और c"
+    assert lst("fil") == "a, b, at c"
+    assert lst("cy") == "a, b, a(c) c"
+    assert lst("uk") == "a, b і c"
+    assert lst("vi") == "a, b và c"
+    assert lst("tr") == "a, b ve c"
+}
+
+test "expanded locales long dates" {
+    assert day("de") == "27. Dezember 2026"
+    assert day("fi") == "27. joulukuuta 2026"
+    assert day("he") == "27 בדצמבר 2026"
+    assert day("hi") == "27 दिसंबर 2026"
+    assert day("cy") == "27 Rhagfyr 2026"
+    assert day("vi") == "27 tháng 12, 2026"
+}
+
+test "expanded locales display language names" {
+    assert lang("de") == "Französisch"
+    assert lang("fi") == "ranska"
+    assert lang("he") == "צרפתית"
+    assert lang("hi") == "फ़्रेंच"
+    assert lang("cy") == "Ffrangeg"
+    assert lang("vi") == "Tiếng Pháp"
+}
+
+test "expanded locales plural categories" {
+    assert glotte.plural.category_name(glotte.plural.category_i64(loc("pl"), 2, .Cardinal)) == "few"
+    assert glotte.plural.category_name(glotte.plural.category_i64(loc("he"), 2, .Cardinal)) == "two"
+    assert glotte.plural.category_name(glotte.plural.category_i64(loc("fil"), 2, .Cardinal)) == "one"
+    assert glotte.plural.category_name(glotte.plural.category_i64(loc("cy"), 2, .Cardinal)) == "two"
+    assert glotte.plural.category_name(glotte.plural.category_i64(loc("uk"), 2, .Cardinal)) == "few"
+    assert glotte.plural.category_name(glotte.plural.category_i64(loc("sv"), 2, .Cardinal)) == "other"
+}
+
+test "expanded locales right to left" {
+    assert glotte.locale.is_rtl(loc("he"))
+    assert glotte.locale.is_rtl(loc("fa"))
+    assert glotte.locale.is_rtl(loc("ur"))
+    assert glotte.locale.is_rtl(loc("ar"))
+    assert !glotte.locale.is_rtl(loc("de"))
+    assert !glotte.locale.is_rtl(loc("hi"))
+    assert !glotte.locale.is_rtl(loc("fil"))
+}

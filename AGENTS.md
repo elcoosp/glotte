@@ -40,7 +40,10 @@ workaround in your own file and state the blocker in your final report.
 - `glotte.gen` is one program with per-domain generators. `glotte.gen/main.blood` dispatches:
   `blood run glotte.gen.main -- --domain <name> --locales en,fr,ar,ja,ru --cldr data/cldr --out glotte.data`.
 - CLDR JSON is vendored under `data/cldr/` (Unicode License V3). Never fetch at runtime.
-- Locales in scope: `en`, `fr`, `ar`, `ja`, `ru`.
+- Locales in scope (50): `en`, `fr`, `ar`, `ja`, `ru`, `de`, `es`, `it`, `pt`, `zh`, `ko`, `hi`, `pl`,
+  `tr`, `id`, `nl`, `sv`, `da`, `fi`, `nb`, `is`, `uk`, `cs`, `sk`, `hu`, `ro`, `bg`, `el`, `hr`,
+  `sr`, `sl`, `lt`, `lv`, `et`, `he`, `fa`, `ur`, `vi`, `th`, `ms`, `fil`, `bn`, `ta`, `ca`, `cy`,
+  `af`, `sq`, `kk`, `hy`, `sw`.
 
 ## Verification
 

@@ -9,7 +9,9 @@
 - **Collation** (`glotte.collate`, UCA/Ducet) with zero-alloc compare and sort keys
 - **Rich text**: XSS-safe MF2 HTML rendering + message part spans (`glotte.msg.render_html` / `render_parts`)
 - **Catalogues**: JSON catalogue loader, audit, Translator handle (`glotte.catalog`)
-- **15 locales**: en, fr, ar, ja, ru, de, es, it, pt, zh, ko, hi, pl, tr, id (+ sl/lt plural rules)
+- **50 locales**: en, fr, ar, ja, ru, de, es, it, pt, zh, ko, hi, pl, tr, id, nl, sv, da, fi, nb,
+  is, uk, cs, sk, hu, ro, bg, el, hr, sr, sl, lt, lv, et, he, fa, ur, vi, th, ms, fil, bn, ta,
+  ca, cy, af, sq, kk, hy, sw
 - **RTL, RFC 4647 lookup/filter, POSIX env detection** in `glotte.locale`
 - **Currency minor units + accounting style, SI/IEC byte units** in `glotte.num`
 
