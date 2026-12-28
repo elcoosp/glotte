@@ -96,7 +96,7 @@ priv fn run(ctx: Context, domain: str, mut rows: Vec<str>) -> u8 needs { std.sys
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let args = std.os.args()
     let domain = arg_value(args, "--domain") ?? "all"
-    let locales_str = arg_value(args, "--locales") ?? "en,fr,ar,ja,ru"
+    let locales_str = arg_value(args, "--locales") ?? "en,fr,ar,ja,ru,de,es,it,pt,zh,ko,hi,pl,tr,id"
     let cldr = arg_value(args, "--cldr") ?? "data/cldr"
     let out = arg_value(args, "--out") ?? "glotte.data"
     let ctx = Context { cldr_root: cldr, out_root: out, locales: split_commas(locales_str) }

@@ -1,0 +1,500 @@
+/// Unicode MessageFormat 2.0 (LDML Part 9) parser, validator, placeholder extractor,
+/// plural-branch extractor, and multi-selector `.match` variant resolver.
+namespace i18n
+
+/// Recorded plural selector branch coverage inside a message template for `CatalogAudit`.
+priv struct PluralSpec {
+    var_name: str
+    ordinal: bool
+    present: Vec<PluralCategory>
+}
+
+priv enum Mf2Operand {
+    Empty
+    Var(str)
+    Literal(str)
+}
+
+priv struct Mf2Option {
+    name: str
+    is_var: bool
+    value: str
+}
+
+priv struct Mf2Expr {
+    operand: Mf2Operand
+    func: Option<str>
+    options: Vec<Mf2Option>
+}
+
+priv struct Mf2Decl {
+    is_local: bool
+    name: str
+    expr: Mf2Expr
+}
+
+priv struct Mf2Variant {
+    keys: Vec<str>
+    key_quoted: Vec<bool>
+    body_start: u64
+    body_end: u64
+}
+
+priv struct Mf2Message {
+    decls: Vec<Mf2Decl>
+    selectors: Vec<str>
+    variants: Vec<Mf2Variant>
+    pattern_start: u64
+    pattern_end: u64
+}
+
+/// Detects whether `template` uses Unicode MessageFormat 2.0 syntax (`.input`, `.local`,
+/// `.match`, or top-level `{$var}`, `{#tag}`, `{/tag}`, `{|lit|}`, `{:fn}`) rather than ICU1.
+/// Top-level-only scanning ensures ICU1 plural/ordinal branch bodies like
+/// `{rank, selectordinal, one {#st} other {#th}}` are never misclassified as MF2 markup.
+priv fn is_mf2_template(template: str) -> bool {
+    let raw: [u8] = template
+    let n = raw.len()
+    let p = skip_ws(raw, 0u64, n)
+    if p < n && raw[p] == 46u8 {
+        if mf2_keyword_at(raw, p, n, ".input")
+            || mf2_keyword_at(raw, p, n, ".local")
+            || mf2_keyword_at(raw, p, n, ".match")
+        {
+            return true
+        }
+    }
+    let i = p
+    let depth = 0u64
+    while i < n {
+        let b = raw[i]
+        if b == 92u8 && i + 1u64 < n {
+            i = i + 2u64
+            continue
+        }
+        if b == 123u8 {
+            if depth == 0u64 {
+                if i + 1u64 < n && raw[i + 1u64] == 123u8 {
+                    i = i + 2u64
+                    continue
+                }
+                let next = skip_ws(raw, i + 1u64, n)
+                if next < n {
+                    let nb = raw[next]
+                    // '$', '|', ':'
+                    if nb == 36u8 || nb == 124u8 || nb == 58u8 {
+                        return true
+                    }
+                    // '#' or '/' followed immediately by a markup tag identifier.
+                    if (nb == 35u8 || nb == 47u8) && next + 1u64 < n && is_ident_byte(raw[next + 1u64], true) {
+                        return true
+                    }
+                    // Unquoted literal operand followed by ':func' (e.g. `{42 :number}`).
+                    if is_mf2_nmtoken_byte(nb) {
+                        let k = next
+                        while k < n && is_mf2_nmtoken_byte(raw[k]) { k = k + 1u64 }
+                        let after_lit = skip_ws(raw, k, n)
+                        if after_lit < n && raw[after_lit] == 58u8 { return true }
+                    }
+                }
+            }
+            depth = depth + 1u64
+            i = i + 1u64
+            continue
+        }
+        if b == 125u8 {
+            if depth == 0u64 && i + 1u64 < n && raw[i + 1u64] == 125u8 {
+                i = i + 2u64
+                continue
+            }
+            if depth > 0u64 {
+                depth = depth - 1u64
+            }
+            i = i + 1u64
+            continue
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn mf2_keyword_at(raw: [u8], pos: u64, limit: u64, kw: str) -> bool {
+    let kb: [u8] = kw
+    let klen = kb.len()
+    if pos > limit || klen > limit - pos {
+        return false
+    }
+    let i = 0u64
+    while i < klen {
+        if raw[pos + i] != kb[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    if pos + klen == limit {
+        return true
+    }
+    let after = raw[pos + klen]
+    is_ws(after) || after == 123u8 || after == 36u8
+}
+
+/// Parses an MF2 message (simple pattern, quoted complex pattern, declarations, or `.match`).
+priv fn parse_mf2_message(src: str) -> Mf2Message fails { Error } {
+    check_template_len(src)?
+    let raw: [u8] = src
+    let n = raw.len()
+    let pos = skip_ws(raw, 0u64, n)
+
+    let decls: Vec<Mf2Decl> = []
+    let seen_vars: Vec<str> = []
+
+    // 1. Parse optional `.input` and `.local` declarations.
+    while pos < n {
+        if mf2_keyword_at(raw, pos, n, ".input") {
+            if decls.len() >= MAX_MF2_DECLS {
+                fail Error.InvalidTemplate { at: pos, detail: "too many MF2 declarations" }
+            }
+            pos = skip_ws(raw, pos + 6u64, n)
+            if pos >= n || raw[pos] != 123u8 {
+                fail Error.InvalidTemplate { at: pos, detail: "expected '{' after .input" }
+            }
+            let (expr, after_expr) = parse_mf2_expr(src, raw, pos, n)?
+            let var_name = match expr.operand {
+                .Var(vn) => vn.clone()
+                _ => fail Error.InvalidTemplate { at: pos, detail: ".input expression must reference a $$variable" }
+            }
+            if seen_vars.contains(var_name) || mf2_options_ref_var(expr.options.view_of(), var_name) {
+                fail Error.InvalidTemplate { at: pos, detail: "duplicate or forward-referenced MF2 variable declaration" }
+            }
+            record_mf2_decl_vars(expr, var_name, mut seen_vars)
+            decls.push(Mf2Decl { is_local: false, name: move var_name, expr: move expr })
+            pos = skip_ws(raw, after_expr, n)
+            continue
+        }
+        if mf2_keyword_at(raw, pos, n, ".local") {
+            if decls.len() >= MAX_MF2_DECLS {
+                fail Error.InvalidTemplate { at: pos, detail: "too many MF2 declarations" }
+            }
+            let kw_end = pos + 6u64
+            pos = skip_ws(raw, kw_end, n)
+            if pos == kw_end { fail Error.InvalidTemplate { at: pos, detail: "expected whitespace after .local" } }
+            let (var_name, after_var) = parse_mf2_var(src, raw, pos, n)?
+            if seen_vars.contains(var_name) {
+                fail Error.InvalidTemplate { at: pos, detail: "duplicate or forward-referenced MF2 variable declaration" }
+            }
+            pos = skip_ws(raw, after_var, n)
+            if pos >= n || raw[pos] != 61u8 {
+                fail Error.InvalidTemplate { at: pos, detail: "expected '=' in .local declaration" }
+            }
+            pos = skip_ws(raw, pos + 1u64, n)
+            if pos >= n || raw[pos] != 123u8 {
+                fail Error.InvalidTemplate { at: pos, detail: "expected '{' in .local expression" }
+            }
+            let (expr, after_expr) = parse_mf2_expr(src, raw, pos, n)?
+            if mf2_expr_refs_var(expr, var_name) { fail Error.InvalidTemplate { at: pos, detail: "self-referential .local MF2 declaration" } }
+            record_mf2_decl_vars(expr, var_name, mut seen_vars)
+            decls.push(Mf2Decl { is_local: true, name: move var_name, expr: move expr })
+            pos = skip_ws(raw, after_expr, n)
+            continue
+        }
+        break
+    }
+
+    // 2. Parse `.match` multi-selector body when present.
+    if pos < n && mf2_keyword_at(raw, pos, n, ".match") {
+        let kw_end = pos + 6u64
+        pos = skip_ws(raw, kw_end, n)
+        if pos == kw_end { fail Error.InvalidTemplate { at: pos, detail: "expected whitespace after .match" } }
+        let selectors: Vec<str> = []
+        let prev_sel = 0u64
+        while pos < n && raw[pos] == 36u8 {
+            if !selectors.is_empty() && pos == prev_sel {
+                fail Error.InvalidTemplate { at: pos, detail: "expected whitespace between .match selectors" }
+            }
+            if selectors.len() >= MAX_MF2_SELECTORS {
+                fail Error.InvalidTemplate { at: pos, detail: "too many .match selectors" }
+            }
+            let (sel_name, after_sel) = parse_mf2_var(src, raw, pos, n)?
+            selectors.push(move sel_name)
+            prev_sel = after_sel
+            pos = skip_ws(raw, after_sel, n)
+        }
+        if selectors.is_empty() {
+            fail Error.InvalidTemplate { at: pos, detail: ".match requires at least one $$selector" }
+        }
+
+        let variants: Vec<Mf2Variant> = []
+        let has_catchall = false
+        while pos < n {
+            if variants.len() >= MAX_TEMPLATE_BRANCHES {
+                fail Error.InvalidTemplate { at: pos, detail: "too many .match variants" }
+            }
+            let keys: Vec<str> = []
+            let key_quoted: Vec<bool> = []
+            let all_star = true
+            let ki = 0u64
+            while ki < selectors.len() {
+                let prev_pos = pos
+                pos = skip_ws(raw, pos, n)
+                if ki > 0u64 && pos == prev_pos {
+                    fail Error.InvalidTemplate { at: pos, detail: "expected whitespace between .match variant keys" }
+                }
+                if pos >= n {
+                    fail Error.InvalidTemplate { at: pos, detail: "unexpected end of .match variant keys" }
+                }
+                if raw[pos] == 42u8 {
+                    // '*' wildcard key must be delimited by whitespace or '{{'.
+                    keys.push("*")
+                    key_quoted.push(false)
+                    pos = pos + 1u64
+                    if pos < n && !is_ws(raw[pos]) && raw[pos] != 123u8 {
+                        fail Error.InvalidTemplate { at: pos, detail: "expected whitespace after '*' wildcard key" }
+                    }
+                } else if raw[pos] == 124u8 {
+                    all_star = false
+                    let (lit, after_lit) = parse_mf2_quoted(src, raw, pos, n)?
+                    keys.push(move lit)
+                    key_quoted.push(true)
+                    pos = after_lit
+                } else {
+                    all_star = false
+                    let (tok, after_tok) = parse_mf2_nmtoken(src, raw, pos, n)?
+                    keys.push(move tok)
+                    key_quoted.push(false)
+                    pos = after_tok
+                }
+                ki = ki + 1u64
+            }
+            if has_duplicate_variant_keys(variants.view_of(), keys.view_of(), key_quoted.view_of()) {
+                fail Error.InvalidTemplate { at: pos, detail: "duplicate .match variant key tuple" }
+            }
+            if all_star { has_catchall = true }
+            pos = skip_ws(raw, pos, n)
+            if pos + 1u64 >= n || raw[pos] != 123u8 || raw[pos + 1u64] != 123u8 {
+                fail Error.InvalidTemplate { at: pos, detail: "expected '{{' quoted pattern for .match variant" }
+            }
+            let body_start = pos + 2u64
+            let body_end = find_mf2_pattern_end(raw, pos, n)?
+            variants.push(Mf2Variant { keys: move keys, key_quoted: move key_quoted, body_start, body_end })
+            pos = skip_ws(raw, body_end + 2u64, n)
+        }
+
+        if !has_catchall {
+            fail Error.InvalidTemplate { at: 0u64, detail: ".match requires a catch-all '*' variant" }
+        }
+        return Mf2Message {
+            decls: move decls
+            selectors: move selectors
+            variants: move variants
+            pattern_start: 0u64
+            pattern_end: 0u64
+        }
+    }
+
+    // 3. Quoted complex pattern `{{ ... }}` (required after declarations, optional standalone).
+    if !decls.is_empty() {
+        if pos + 1u64 >= n || raw[pos] != 123u8 || raw[pos + 1u64] != 123u8 {
+            fail Error.InvalidTemplate { at: pos, detail: "expected '{{' quoted pattern or .match after declarations" }
+        }
+        let body_start = pos + 2u64
+        let body_end = find_mf2_pattern_end(raw, pos, n)?
+        let trail = skip_ws(raw, body_end + 2u64, n)
+        if trail != n {
+            fail Error.InvalidTemplate { at: trail, detail: "unexpected trailing content after MF2 pattern" }
+        }
+        return Mf2Message {
+            decls: move decls
+            selectors: []
+            variants: []
+            pattern_start: body_start
+            pattern_end: body_end
+        }
+    }
+
+    if pos + 1u64 < n && raw[pos] == 123u8 && raw[pos + 1u64] == 123u8 {
+        if (try find_mf2_pattern_end(raw, pos, n)).ok() is .Some(body_end) {
+            if skip_ws(raw, body_end + 2u64, n) == n {
+                return Mf2Message {
+                    decls: []
+                    selectors: []
+                    variants: []
+                    pattern_start: pos + 2u64
+                    pattern_end: body_end
+                }
+            }
+        }
+    }
+
+    // 4. Simple pattern spanning the entire template.
+    Mf2Message {
+        decls: []
+        selectors: []
+        variants: []
+        pattern_start: 0u64
+        pattern_end: n
+    }
+}
+
+priv fn find_mf2_pattern_end(raw: [u8], open_pos: u64, limit: u64) -> u64 fails { Error } {
+    let i = open_pos + 2u64
+    let in_expr = false
+    while i < limit {
+        let b = raw[i]
+        if !in_expr {
+            if b == 92u8 {
+                if i + 1u64 >= limit {
+                    fail Error.InvalidTemplate { at: i, detail: "dangling backslash escape" }
+                }
+                i = i + 2u64
+                continue
+            }
+            if b == 125u8 {
+                if i + 1u64 < limit && raw[i + 1u64] == 125u8 {
+                    return i
+                }
+                fail Error.InvalidTemplate { at: i, detail: "unmatched '}' inside MF2 pattern" }
+            }
+            if b == 123u8 {
+                in_expr = true
+                i = i + 1u64
+                continue
+            }
+            i = i + 1u64
+        } else {
+            if b == 124u8 {
+                i = skip_mf2_quoted_bytes(raw, i, limit)?
+                continue
+            }
+            if b == 123u8 {
+                fail Error.InvalidTemplate { at: i, detail: "nested '{' inside MF2 expression" }
+            }
+            if b == 125u8 {
+                in_expr = false
+                i = i + 1u64
+                continue
+            }
+            i = i + 1u64
+        }
+    }
+    fail Error.InvalidTemplate { at: open_pos, detail: "unclosed '{{' MF2 quoted pattern" }
+}
+
+priv fn skip_mf2_quoted_bytes(raw: [u8], open_pipe: u64, limit: u64) -> u64 fails { Error } {
+    let i = open_pipe + 1u64
+    while i < limit {
+        if raw[i] == 92u8 {
+            if i + 1u64 >= limit {
+                fail Error.InvalidTemplate { at: i, detail: "dangling escape inside quoted literal" }
+            }
+            i = i + 2u64
+            continue
+        }
+        if raw[i] == 124u8 {
+            return i + 1u64
+        }
+        i = i + 1u64
+    }
+    fail Error.InvalidTemplate { at: open_pipe, detail: "unclosed '|' quoted literal" }
+}
+
+priv fn parse_mf2_quoted(src: str, raw: [u8], open_pipe: u64, limit: u64) -> (str, u64) fails { Error } {
+    let i = open_pipe + 1u64
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let seg_start = i
+    while i < limit {
+        let b = raw[i]
+        if b == 92u8 {
+            if i + 1u64 >= limit {
+                fail Error.InvalidTemplate { at: i, detail: "dangling escape in quoted literal" }
+            }
+            let next = raw[i + 1u64]
+            if next != 92u8 && next != 124u8 && next != 123u8 && next != 125u8 {
+                fail Error.InvalidTemplate { at: i, detail: "invalid escape sequence in quoted literal" }
+            }
+            if i > seg_start { out.push_str(src[seg_start..i]) }
+            out.push_byte(next)
+            i = i + 2u64
+            seg_start = i
+            continue
+        }
+        if b == 124u8 {
+            if i > seg_start { out.push_str(src[seg_start..i]) }
+            return ((try out.into_str()).ok() ?? "", i + 1u64)
+        }
+        i = i + 1u64
+    }
+    fail Error.InvalidTemplate { at: open_pipe, detail: "unclosed '|' quoted literal" }
+}
+
+/// Parses an MF2 expression `{ operand? (:func opt=val*)? }`.
+priv fn parse_mf2_expr(src: str, raw: [u8], open_brace: u64, limit: u64) -> (Mf2Expr, u64) fails { Error } {
+    let pos = skip_ws(raw, open_brace + 1u64, limit)
+    if pos >= limit {
+        fail Error.InvalidTemplate { at: open_brace, detail: "unclosed MF2 expression" }
+    }
+
+    let operand: Mf2Operand = .Empty
+    if raw[pos] == 36u8 {
+        let (vn, after_v) = parse_mf2_var(src, raw, pos, limit)?
+        operand = .Var(move vn)
+        pos = after_v
+    } else if raw[pos] == 124u8 {
+        let (lit, after_l) = parse_mf2_quoted(src, raw, pos, limit)?
+        operand = .Literal(move lit)
+        pos = after_l
+    } else if raw[pos] != 58u8 && raw[pos] != 125u8 {
+        let (tok, after_t) = parse_mf2_nmtoken(src, raw, pos, limit)?
+        operand = .Literal(move tok)
+        pos = after_t
+    }
+
+    let after_operand = pos
+    pos = skip_ws(raw, pos, limit)
+    let func: Option<str> = .None
+    let options: Vec<Mf2Option> = []
+
+    if pos < limit && raw[pos] == 58u8 {
+        if !(operand is .Empty) && pos == after_operand { fail Error.InvalidTemplate { at: pos, detail: "expected whitespace before MF2 function annotation" } }
+        // Function annotation `:name` followed by optional `key=value` options.
+        let fn_start = pos + 1u64
+        let fi = fn_start
+        while fi < limit && is_ident_byte(raw[fi], fi == fn_start) {
+            fi = fi + 1u64
+        }
+        if fi == fn_start || fi - fn_start > 32u64 {
+            fail Error.InvalidTemplate { at: pos, detail: "invalid MF2 function name" }
+        }
+        let fn_name = src[fn_start..fi].clone()
+        if !is_known_mf2_func(fn_name) {
+            fail Error.InvalidTemplate { at: pos, detail: "unknown MF2 function ':$fn_name'" }
+        }
+        func = .Some(move fn_name)
+        let prev_end = fi
+        pos = skip_ws(raw, fi, limit)
+        while pos < limit && raw[pos] != 125u8 {
+            if pos == prev_end {
+                fail Error.InvalidTemplate { at: pos, detail: "expected whitespace before MF2 option" }
+            }
+            if options.len() >= 16u64 {
+                fail Error.InvalidTemplate { at: pos, detail: "too many MF2 function options" }
+            }
+            let (opt, after_opt) = parse_mf2_option(src, raw, pos, limit)?
+            if find_option(options.view_of(), opt.name).is_some() {
+                fail Error.InvalidTemplate { at: pos, detail: "duplicate MF2 option name" }
+            }
+            options.push(move opt)
+            prev_end = after_opt
+            pos = skip_ws(raw, after_opt, limit)
+        }
+    }
+
+    if operand is .Empty && func.is_none() {
+        fail Error.InvalidTemplate { at: open_brace, detail: "empty MF2 expression" }
+    }
+    if pos >= limit || raw[pos] != 125u8 {
+        fail Error.InvalidTemplate { at: pos, detail: "expected '}' closing MF2 expression" }
+    }
+    let expr = Mf2Expr { operand: move operand, func: move func, options: move options }
+    validate_mf2_expr_options(expr, open_brace)?
+    (move expr, pos + 1u64)
+}

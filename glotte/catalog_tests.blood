@@ -1,0 +1,356 @@
+namespace glotte.catalog
+
+priv fn loc(tag: str) -> glotte.locale.Locale {
+    glotte.locale.parse(tag) ?? glotte.locale.root()
+}
+
+priv fn json_cat(locale: glotte.locale.Locale, src: str) -> Catalog {
+    Catalog.from_json(locale, src) catch {
+        _ => Catalog.new(locale)
+    }
+}
+
+priv fn render_entry(cat: Catalog, key: str, args: [glotte.msg.Arg], locale: glotte.locale.Locale) -> (str, Vec<glotte.msg.MsgError>) {
+    let out = std.bytes.Bytes.with_capacity(64)
+    let errs: Vec<glotte.msg.MsgError> = []
+    let ok = render_catalog(cat, key, args, locale, mut out, mut errs)
+    if !ok {
+        errs.push(glotte.msg.MsgError { kind: .UnresolvedVariable, start: 0, end: 0 })
+    }
+    (out.to_str() ?? "", errs)
+}
+
+priv fn merge_primary(mut cat: Catalog, src: str) -> bool {
+    cat.merge_json(src) catch {
+        _ => return false
+    }
+    true
+}
+
+priv fn merge_locale(mut cat: Catalog, locale: glotte.locale.Locale, src: str) -> bool {
+    merge_json_locale(mut cat, locale, src) catch {
+        _ => return false
+    }
+    true
+}
+
+priv fn error_code(src: str) -> str {
+    let en = loc("en")
+    Catalog.from_json(en, src) catch {
+        e => return error_name(e)
+    }
+    "none"
+}
+
+fn arg_num(name: str, value: str) -> glotte.msg.Arg {
+    glotte.msg.Arg { name: name.clone(), value: glotte.msg.ArgValue.Number(value.clone()) }
+}
+
+fn arg_str(name: str, value: str) -> glotte.msg.Arg {
+    glotte.msg.Arg { name: name.clone(), value: glotte.msg.ArgValue.Str(value.clone()) }
+}
+
+test "from_json flattens nested objects into sorted compiled keys" {
+    let en = loc("en")
+    let src = r#"{
+        "z": "Last",
+        "nav": {"home": "Home", "settings": {"title": "Settings"}},
+        "files": ".input {$count :number} .match $count one {{{$count} file}} * {{{$count} files}}"
+    }"#
+    let cat = Catalog.from_json(en, src) catch {
+        _ => Catalog.new(en)
+    }
+    assert cat.locale_tag == "en"
+    assert cat.errors.len() == 0
+    assert cat.entries.len() == 4
+    assert cat.entries[0].key == "files"
+    assert cat.entries[1].key == "nav.home"
+    assert cat.entries[2].key == "nav.settings.title"
+    assert cat.entries[3].key == "z"
+    assert cat.has("nav.settings.title")
+    assert !cat.has("nav.settings.missing")
+
+    let no_args: [glotte.msg.Arg] = []
+    let (home, eh) = render_entry(cat, "nav.home", no_args, en)
+    assert eh.len() == 0
+    assert home == "Home"
+
+    let a1: [glotte.msg.Arg] = [arg_num("count", "1")]
+    let (one, e1) = render_entry(cat, "files", a1, en)
+    assert e1.len() == 0
+    assert one == "1 file"
+    let a3: [glotte.msg.Arg] = [arg_num("count", "3")]
+    let (many, e3) = render_entry(cat, "files", a3, en)
+    assert e3.len() == 0
+    assert many == "3 files"
+
+    // Free-function alias and method form agree.
+    let out = std.bytes.Bytes.with_capacity(32)
+    let errs: Vec<glotte.msg.MsgError> = []
+    let ok = cat.render("z", no_args, en, mut out, mut errs)
+    assert ok
+    assert (out.to_str() ?? "") == "Last"
+    let empty = std.bytes.Bytes.with_capacity(16)
+    let errs2: Vec<glotte.msg.MsgError> = []
+    assert !render_catalog(cat, "absent", no_args, en, mut empty, mut errs2)
+    assert (empty.to_str() ?? "") == ""
+}
+
+test "merge_json overrides keys and merge_json_locale adds fallback bundles" {
+    let en = loc("en")
+    let fr = loc("fr")
+    let frca = loc("fr-CA")
+    let mut_cat = json_cat(en, r#"{"a": "Hello {$name}", "b": "Old"}"#)
+    assert merge_primary(mut mut_cat, r#"{"b": "New", "c": "Added", "a.b": "Deep"}"#)
+    assert mut_cat.entries.len() == 4
+    assert mut_cat.entries[0].key == "a"
+    assert mut_cat.entries[1].key == "a.b"
+    assert mut_cat.entries[2].key == "b"
+    assert mut_cat.entries[3].key == "c"
+
+    let name_arg: [glotte.msg.Arg] = [arg_str("name", "Ada")]
+    let no_args: [glotte.msg.Arg] = []
+    let (b, eb) = render_entry(mut_cat, "b", no_args, en)
+    assert eb.len() == 0
+    assert b == "New"
+    let (a, ea) = render_entry(mut_cat, "a", name_arg, en)
+    assert ea.len() == 0
+    assert a == "Hello Ada"
+
+    assert merge_locale(mut mut_cat, fr, r#"{"a": "Bonjour {$name}", "b": "Nouveau"}"#)
+    assert mut_cat.fallbacks.len() == 1
+    assert mut_cat.fallbacks[0].locale_tag == "fr"
+    assert mut_cat.fallbacks[0].entries.len() == 2
+
+    let (fa, efa) = render_entry(mut_cat, "a", name_arg, fr)
+    assert efa.len() == 0
+    assert fa == "Bonjour Ada"
+    let (fb, efb) = render_entry(mut_cat, "b", no_args, fr)
+    assert efb.len() == 0
+    assert fb == "Nouveau"
+    // Missing in the fr bundle falls through the chain to the primary en bundle.
+    let (fc, efc) = render_entry(mut_cat, "c", no_args, fr)
+    assert efc.len() == 0
+    assert fc == "Added"
+    // fr-CA walks to fr via glotte.locale.chain.
+    let (ca, eca) = render_entry(mut_cat, "a", name_arg, frca)
+    assert eca.len() == 0
+    assert ca == "Bonjour Ada"
+
+    // Overriding an existing locale bundle keeps it unique and sorted.
+    assert merge_locale(mut mut_cat, fr, r#"{"z": "Zéro", "b": "Encore"}"#)
+    assert mut_cat.fallbacks.len() == 1
+    assert mut_cat.fallbacks[0].entries.len() == 3
+    assert mut_cat.fallbacks[0].entries[0].key == "a"
+    assert mut_cat.fallbacks[0].entries[1].key == "b"
+    assert mut_cat.fallbacks[0].entries[2].key == "z"
+    let (fb2, efb2) = render_entry(mut_cat, "b", no_args, fr)
+    assert efb2.len() == 0
+    assert fb2 == "Encore"
+
+    // Single insert overrides a key in the primary bundle.
+    mut_cat.insert("b", "Inserted")
+    let (ins, eins) = render_entry(mut_cat, "b", no_args, en)
+    assert eins.len() == 0
+    assert ins == "Inserted"
+}
+
+test "Translator walks the fallback chain and exposes has" {
+    let en = loc("en")
+    let fr = loc("fr")
+    let frca = loc("fr-CA")
+    let mut_cat = json_cat(en, r#"{"greeting": "Hello {$name}", "only_en": "Only English", "files": ".input {$count :number} .match $count one {{{$count} file}} * {{{$count} files}}"}"#)
+    assert merge_locale(mut mut_cat, fr, r#"{"greeting": "Bonjour {$name}"}"#)
+    assert merge_locale(mut mut_cat, frca, r#"{"greeting": "Allo {$name}"}"#)
+
+    let tr = Translator.new(frca, mut_cat)
+    assert tr.has("greeting")
+    assert !tr.has("only_en")
+    assert !tr.has("missing")
+    assert tr.fallback.len() == 3
+    assert glotte.locale.equal(tr.fallback[0], frca)
+    assert glotte.locale.equal(tr.fallback[1], fr)
+    assert glotte.locale.equal(tr.fallback[2], glotte.locale.root())
+
+    let name_arg: [glotte.msg.Arg] = [arg_str("name", "Ada")]
+    let out0 = std.bytes.Bytes.with_capacity(32)
+    let d0 = tr.render("greeting", name_arg, mut out0)
+    assert d0.is_none()
+    assert (out0.to_str() ?? "") == "Allo Ada"
+
+    // A custom chain reaches the English bundle.
+    let tr2 = Translator.with_fallback(frca, mut_cat, [frca, fr, en])
+    assert tr2.has("only_en")
+    let out1 = std.bytes.Bytes.with_capacity(32)
+    let d1 = tr2.render("only_en", [], mut out1)
+    assert d1.is_none()
+    assert (out1.to_str() ?? "") == "Only English"
+    assert (tr2.render_to_string("only_en", []) ?? "") == "Only English"
+
+    // Missing key writes nothing and returns None.
+    let out2 = std.bytes.Bytes.with_capacity(16)
+    let d2 = tr.render("missing", [], mut out2)
+    assert d2.is_none()
+    assert (out2.to_str() ?? "") == ""
+    assert tr.render_to_string("missing", []).is_none()
+
+    // Diagnostic from an invalid message is surfaced as Some(MsgError).
+    let bad_cat = json_cat(en, r#"{"bad": "Hello {unclosed"}"#)
+    assert bad_cat.errors.len() > 0
+    let tr_bad = Translator.new(en, bad_cat)
+    assert tr_bad.has("bad")
+    let out3 = std.bytes.Bytes.with_capacity(16)
+    let d3 = tr_bad.render("bad", [], mut out3)
+    assert d3.is_some()
+    if d3 is .Some(er) {
+        assert glotte.msg.error_name(er.kind) == "syntax-error"
+    }
+}
+
+test "audit finds empty messages and missing plural categories per locale" {
+    let en = loc("en")
+    let ru = loc("ru")
+    let src = r#"{
+        "empty": "",
+        "blank": "   ",
+        "ok": "Hello",
+        "files": ".input {$count :number} .match $count one {{{$count} файл}} * {{{$count} файлов}}",
+        "complete": ".input {$count :number} .match $count one {{one}} few {{few}} many {{many}} * {{other}}"
+    }"#
+    let ru_cat = json_cat(ru, src)
+    let ru_findings = audit(ru_cat, ru)
+    assert ru_findings.len() == 3
+    let saw_empty = false
+    let saw_blank = false
+    let saw_files = false
+    for f in ru_findings {
+        let code = f.code()
+        if f.kind is .EmptyMessage {
+            if f.key == "empty" {
+                saw_empty = true
+            }
+            if f.key == "blank" {
+                saw_blank = true
+            }
+            assert code == "empty-message"
+        }
+        if f.kind is .MissingPluralCategory {
+            assert f.key == "files"
+            assert code == "missing-plural-category"
+            assert f.detail.contains("few")
+            assert f.detail.contains("many")
+            assert f.detail.contains("$$count")
+            saw_files = true
+        }
+    }
+    assert saw_empty
+    assert saw_blank
+    assert saw_files
+
+    // English requires one + other, both covered: no plural finding.
+    let en_cat = json_cat(en, r#"{"files": ".input {$count :number} .match $count one {{{$count} file}} * {{{$count} files}}"}"#)
+    let en_findings = audit(en_cat, en)
+    assert en_findings.len() == 0
+
+    // Only one category present in Russian: few and many are reported.
+    let ru_minimal = json_cat(ru, r#"{"f": ".input {$count :number} .match $count one {{one}} * {{other}}"}"#)
+    let min_findings = audit(ru_minimal, ru)
+    assert min_findings.len() == 1
+    assert min_findings[0].kind is .MissingPluralCategory
+    assert min_findings[0].detail.contains("few, many")
+}
+
+test "audit_against flags missing keys and placeholder drift" {
+    let en = loc("en")
+    let fr = loc("fr")
+    let source = json_cat(en, r#"{"greeting": "Hello {$name} ({$count})", "bye": "Bye {$name}", "same": "Hi {$name}", "empty": "No args"}"#)
+    let target = json_cat(fr, r#"{"greeting": "Bonjour {$wrong} ({$count})", "same": "Salut {$name}", "empty": ""}"#)
+    let findings = audit_against(target, source, fr)
+    assert findings.len() == 3
+    let saw_drift = false
+    let saw_missing = false
+    let saw_empty = false
+    for f in findings {
+        if f.kind is .PlaceholderDrift {
+            assert f.key == "greeting"
+            assert f.detail.contains("count")
+            assert f.detail.contains("name")
+            assert f.detail.contains("wrong")
+            assert f.code() == "placeholder-drift"
+            saw_drift = true
+        }
+        if f.kind is .MissingKey {
+            assert f.key == "bye"
+            assert f.code() == "missing-key"
+            saw_missing = true
+        }
+        if f.kind is .EmptyMessage {
+            assert f.key == "empty"
+            saw_empty = true
+        }
+        assert f.key != "same"
+    }
+    assert saw_drift
+    assert saw_missing
+    assert saw_empty
+
+    // Source bundle for the same locale is preferred over the primary bundle.
+    let mut_source = source
+    assert merge_locale(mut mut_source, fr, r#"{"only_fr": "Seulement"}"#)
+    let fr_findings = audit_against(target, mut_source, fr)
+    let saw_only_fr = false
+    for f in fr_findings {
+        if f.kind is .MissingKey && f.key == "only_fr" {
+            saw_only_fr = true
+        }
+    }
+    assert saw_only_fr
+
+    // message_arg_names excludes locals and includes inputs/selectors.
+    let plan = glotte.msg.compile(r#".local $formatted = {$price :currency code=USD}
+{{{$formatted} by {$user}}}"#)
+    let names = message_arg_names(plan.message)
+    assert names.len() == 2
+    assert names[0] == "price"
+    assert names[1] == "user"
+}
+
+test "malformed JSON and non-string leaves are rejected without mutating the catalogue" {
+    assert error_code("{bad") == "invalid-json"
+    assert error_code("[1, 2]") == "invalid-json"
+    assert error_code(r#"{"a": "x"} trailing"#) == "invalid-json"
+    assert error_code("") == "invalid-json"
+
+    assert error_code(r#"{"a": 1}"#) == "non-string-leaf"
+    assert error_code(r#"{"a": true}"#) == "non-string-leaf"
+    assert error_code(r#"{"a": null}"#) == "non-string-leaf"
+    assert error_code(r#"{"a": ["x"]}"#) == "non-string-leaf"
+    assert error_code(r#"{"a": {"b": 2}}"#) == "non-string-leaf"
+
+    assert error_code(r#"{"": "x"}"#) == "empty-key"
+    assert error_code(r#"{"a": {"": "x"}}"#) == "empty-key"
+
+    // Nesting beyond MAX_JSON_DEPTH is rejected as too-deep.
+    let deep = "\"x\""
+    let i: u64 = 0
+    while i < 48 {
+        deep = "{\"a\": ${deep}}"
+        i += 1
+    }
+    assert error_code(deep) == "too-deep"
+
+    // A failed merge leaves the existing catalogue untouched.
+    let en = loc("en")
+    let mut_cat = json_cat(en, r#"{"keep": "Keep"}"#)
+    assert !merge_primary(mut mut_cat, r#"{"keep": "Changed", "bad": 1}"#)
+    assert !merge_primary(mut mut_cat, "{broken")
+    let no_args: [glotte.msg.Arg] = []
+    let (s, errs) = render_entry(mut_cat, "keep", no_args, en)
+    assert errs.len() == 0
+    assert s == "Keep"
+    assert !mut_cat.has("bad")
+
+    // JSON string escapes decode before MF2 compilation.
+    let escaped = json_cat(en, r#"{"esc": "quote \"hi\" caf\u00e9"}"#)
+    assert (escaped.lookup_source("esc", en) ?? "") == "quote \"hi\" café"
+}

@@ -1,0 +1,49 @@
+namespace bench_competitors
+
+pub fn bench_date_format_glotte(mut b: std.perf.Bencher) -> u64 {
+    let en = g_loc("en-US")
+    let date = std.time.date(2026, 12, 27) ?? std.time.civil_from_days(0)
+    let out = std.bytes.Bytes.with_capacity(64)
+    let acc = 0u64
+    while b.step() {
+        out.clear()
+        glotte.date.format(date, en, .Long, mut out)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
+
+pub fn bench_date_format_i18n(mut b: std.perf.Bencher) -> u64 {
+    let en = i_loc("en-US")
+    let date = std.time.date(2026, 12, 27) ?? std.time.civil_from_days(0)
+    let acc = 0u64
+    while b.step() {
+        let s = i18n.format_date(en, date, .Long)
+        acc = acc.wrapping_add(s.len())
+    }
+    acc
+}
+
+pub fn bench_list_format_glotte(mut b: std.perf.Bencher) -> u64 {
+    let en = g_loc("en")
+    let items: [str] = ["a", "b", "c", "d"]
+    let out = std.bytes.Bytes.with_capacity(64)
+    let acc = 0u64
+    while b.step() {
+        out.clear()
+        glotte.list.format(items, en, .And, mut out)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
+
+pub fn bench_list_format_i18n(mut b: std.perf.Bencher) -> u64 {
+    let en = i_loc("en")
+    let items: [str] = ["a", "b", "c", "d"]
+    let acc = 0u64
+    while b.step() {
+        let s = i18n.format_list(en, items, .Conjunction)
+        acc = acc.wrapping_add(s.len())
+    }
+    acc
+}

@@ -1,0 +1,215 @@
+namespace glotte.msg
+
+priv fn html_of(src: str, args: [Arg], loc: glotte.locale.Locale) -> (str, Option<MsgError>) {
+    let plan = compile(src)
+    let out = std.bytes.Bytes.with_capacity(64)
+    let err = render_html(plan, args, loc, mut out)
+    (out.to_str() ?? "", err)
+}
+
+priv fn en_lang() -> glotte.locale.Locale {
+    glotte.locale.parse("en") ?? glotte.locale.root()
+}
+
+test "html escapes literal text and metacharacters" {
+    let (s, e) = html_of(r"a < b & c > d \{x\}", [], en_lang())
+    assert e.is_none()
+    assert s == "a &lt; b &amp; c &gt; d {x}"
+    let (s2, e2) = html_of("quote \" and ' apostrophe'", [], en_lang())
+    assert e2.is_none()
+    assert s2 == "quote &quot; and &#39; apostrophe&#39;"
+}
+
+test "html escapes xss payload in argument values" {
+    let args: [Arg] = [
+        Arg { name: "name", value: ArgValue.Str("<script>alert('xss')</script>") },
+        Arg { name: "attr", value: ArgValue.Str("a\"b&c<d>e") },
+    ]
+    let (s, e) = html_of(r"Hi {$name} / {$attr}", args, en_lang())
+    assert e.is_none()
+    assert s == "Hi &lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt; / a&quot;b&amp;c&lt;d&gt;e"
+}
+
+test "html markup whitelist maps to safe tags" {
+    let (s, e) = html_of(r"{#bold}hi{/bold} {#italic}x{/italic} {#underline}u{/underline} {#code}c{/code}", [], en_lang())
+    assert e.is_none()
+    assert s == "<strong>hi</strong> <em>x</em> <u>u</u> <code>c</code>"
+}
+
+test "html link maps to anchor with escaped href" {
+    let (s, e) = html_of(r"{#link href=|https://example.com/?a=1&b=2|}site{/link}", [], en_lang())
+    assert e.is_none()
+    assert s == "<a href=\"https://example.com/?a=1&amp;b=2\">site</a>"
+    let args: [Arg] = [Arg { name: "url", value: ArgValue.Str("https://e.test/?q=\"x\"&y=<z>") }]
+    let (s2, e2) = html_of(r"{#link href=$url}go{/link}", args, en_lang())
+    assert e2.is_none()
+    assert s2 == "<a href=\"https://e.test/?q=&quot;x&quot;&amp;y=&lt;z&gt;\">go</a>"
+    let (s3, e3) = html_of(r"{#link}plain{/link}", [], en_lang())
+    assert e3.is_none()
+    assert s3 == "<a>plain</a>"
+}
+
+test "html unknown markup drops tags keeps children" {
+    let (s, e) = html_of(r"{#script}alert(1){/script} {#foo}{#bold}w{/bold}{/foo} {#br/}", [], en_lang())
+    assert e.is_none()
+    assert s == "alert(1) <strong>w</strong> "
+}
+
+test "html markup with u:dir reports bad-option like plain render" {
+    let (s, e) = html_of(r"{#bold u:dir=ltr}x{/bold}", [], en_lang())
+    assert s == "<strong>x</strong>"
+    if e is .Some(er) {
+        assert error_name(er.kind) == "bad-option"
+    } else {
+        assert false
+    }
+}
+
+test "html plural inside markup" {
+    let src = r".input {$n :number} .match $n one {{ {#bold}{$n} item{/bold} }} * {{ {#bold}{$n} items{/bold} }}"
+    let one: [Arg] = [Arg { name: "n", value: ArgValue.Number("1") }]
+    let (s1, e1) = html_of(src, one, en_lang())
+    assert e1.is_none()
+    assert s1 == " <strong>1 item</strong> "
+    let many: [Arg] = [Arg { name: "n", value: ArgValue.Number("5") }]
+    let (s2, e2) = html_of(src, many, en_lang())
+    assert e2.is_none()
+    assert s2 == " <strong>5 items</strong> "
+    let src2 = r".input {$n :number} .match $n one {{one}} * {{{#bold}{$n}{/bold} items}}"
+    let (s3, e3) = html_of(src2, many, en_lang())
+    assert e3.is_none()
+    assert s3 == "<strong>5</strong> items"
+}
+
+test "html matches plain render for text numbers and selectors" {
+    let cases: Vec<(str, [Arg])> = [
+        (r"Hello, {|world|}!", []),
+        (r"{1234.5 :number}", []),
+        (r".input {$g :string} .match $g male {{He}} * {{They}}", [Arg { name: "g", value: ArgValue.Str("male") }]),
+        (r".input {$n :number} .match $n one {{one}} * {{many}}", [Arg { name: "n", value: ArgValue.Number("2") }]),
+    ]
+    for c in cases {
+        let plan = compile(c.0)
+        let plain = std.bytes.Bytes.with_capacity(64)
+        let html = std.bytes.Bytes.with_capacity(64)
+        let e1 = render(plan, c.1, en_lang(), mut plain)
+        let e2 = render_html(plan, c.1, en_lang(), mut html)
+        assert e1.is_none()
+        assert e2.is_none()
+        assert (plain.to_str() ?? "") == (html.to_str() ?? "")
+    }
+}
+
+test "html diagnostics match render for fallbacks" {
+    let (s, e) = html_of(r"hello {foo :number}", [], en_lang())
+    assert s == r"hello {|foo|}"
+    if e is .Some(er) {
+        assert error_name(er.kind) == "bad-operand"
+    } else {
+        assert false
+    }
+    let (s2, e2) = html_of(r"{$missing}", [], en_lang())
+    assert s2 == r"{$missing}"
+    if e2 is .Some(er) {
+        assert error_name(er.kind) == "unresolved-variable"
+    } else {
+        assert false
+    }
+    let (s3, e3) = html_of("hello {", [], en_lang())
+    assert s3 == ""
+    if e3 is .Some(er) {
+        assert error_name(er.kind) == "syntax-error"
+    } else {
+        assert false
+    }
+}
+
+test "render source html helper" {
+    let out = std.bytes.Bytes.with_capacity(64)
+    let e = render_source_html(r"{#bold}A & B{/bold}", [], en_lang(), mut out)
+    assert e.is_none()
+    assert (out.to_str() ?? "") == "<strong>A &amp; B</strong>"
+}
+
+test "parts decompose text arg and markup spans" {
+    let args: [Arg] = [Arg { name: "name", value: ArgValue.Str("Ada") }]
+    let plan = compile(r"Hello {$name}! {#bold}Yay{/bold}")
+    let parts: Vec<Part> = []
+    let e = render_parts(plan, args, en_lang(), mut parts)
+    assert e.is_none()
+    assert parts.len() == 6
+    assert parts[0].kind == .Text
+    assert parts[0].text == "Hello "
+    assert parts[1].kind == .Arg
+    assert parts[1].text == "Ada"
+    assert parts[2].kind == .Text
+    assert parts[2].text == "! "
+    assert parts[3].kind == .Markup
+    assert parts[3].text == "<strong>"
+    assert parts[4].kind == .Text
+    assert parts[4].text == "Yay"
+    assert parts[5].kind == .Markup
+    assert parts[5].text == "</strong>"
+}
+
+test "parts keep arg values unescaped and report diagnostics" {
+    let args: [Arg] = [Arg { name: "x", value: ArgValue.Str("<b>&") }]
+    let plan = compile(r"{$x}")
+    let parts: Vec<Part> = []
+    let e = render_parts(plan, args, en_lang(), mut parts)
+    assert e.is_none()
+    assert parts.len() == 1
+    assert parts[0].kind == .Arg
+    assert parts[0].text == "<b>&"
+    let plan2 = compile(r"{$missing}")
+    let parts2: Vec<Part> = []
+    let e2 = render_parts(plan2, [], en_lang(), mut parts2)
+    if e2 is .Some(er) {
+        assert error_name(er.kind) == "unresolved-variable"
+    } else {
+        assert false
+    }
+    assert parts2.len() == 1
+    assert parts2[0].kind == .Arg
+}
+
+test "parts of text-only and plural messages" {
+    let plan = compile("just text")
+    let parts: Vec<Part> = []
+    let e = render_parts(plan, [], en_lang(), mut parts)
+    assert e.is_none()
+    assert parts.len() == 1
+    assert parts[0].kind == .Text
+    assert parts[0].text == "just text"
+
+    let src = r".input {$n :number} .match $n one {{one}} * {{{$n} items}}"
+    let args: [Arg] = [Arg { name: "n", value: ArgValue.Number("3") }]
+    let plan2 = compile(src)
+    let parts2: Vec<Part> = []
+    let e2 = render_parts(plan2, args, en_lang(), mut parts2)
+    assert e2.is_none()
+    assert parts2.len() == 2
+    assert parts2[0].kind == .Arg
+    assert parts2[0].text == "3"
+    assert parts2[1].kind == .Text
+    assert parts2[1].text == " items"
+}
+
+test "html preserves unicode text and arguments" {
+    let args: [Arg] = [Arg { name: "x", value: ArgValue.Str("😀 日本語") }]
+    let (s, e) = html_of(r"héllo {#italic}✓{/italic} {$x} <tag>", args, en_lang())
+    assert e.is_none()
+    assert s == "héllo <em>✓</em> 😀 日本語 &lt;tag&gt;"
+}
+
+test "html renders standalone markup safely" {
+    let (s, e) = html_of(r"{#link href=|https://a.test/?x=1&y=2|/} {#bold/}", [], en_lang())
+    assert e.is_none()
+    assert s == "<a href=\"https://a.test/?x=1&amp;y=2\"></a> <strong></strong>"
+}
+
+test "escape html into buffer" {
+    let out = std.bytes.Bytes.with_capacity(32)
+    escape_html_into(mut out, "a&b<c>d\"e'f")
+    assert (out.to_str() ?? "") == "a&amp;b&lt;c&gt;d&quot;e&#39;f"
+}

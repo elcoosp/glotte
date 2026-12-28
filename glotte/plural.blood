@@ -70,12 +70,20 @@ pub fn category_i64(loc: glotte.locale.Locale, value: i64, kind: PluralKind) -> 
     } else {
         value.to_u64()
     }
-    evaluate_int(glotte.data.plural.program_code(lang_code(loc), kind_byte(kind)), mag)
+    fast_or_eval(lang_code(loc), kind_byte(kind), mag)
 }
 
 /// Select the plural category for an unsigned integer value.
 pub fn category_u64(loc: glotte.locale.Locale, value: u64, kind: PluralKind) -> Category {
-    evaluate_int(glotte.data.plural.program_code(lang_code(loc), kind_byte(kind)), value)
+    fast_or_eval(lang_code(loc), kind_byte(kind), value)
+}
+
+priv fn fast_or_eval(code: u64, kb: u8, value: u64) -> Category {
+    let fast = glotte.data.plural.fast_category(code, kb, value)
+    if fast != 255 {
+        return cat_from_byte(fast)
+    }
+    evaluate_int(glotte.data.plural.program_code(code, kb), value)
 }
 
 /// Select the plural category for pre-computed operands (component formatting, tests).

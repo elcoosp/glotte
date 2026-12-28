@@ -13,6 +13,18 @@ priv fn fixture_locale_string(c: std.json.Cursor) -> str {
     id.as_str() catch { _ => "" }
 }
 
+priv fn loc(tag: str) -> Locale {
+    parse(tag) ?? root()
+}
+
+priv fn some_tag(o: Option<Locale>) -> str {
+    if o is .Some(x) {
+        to_str(x)
+    } else {
+        "<none>"
+    }
+}
+
 test "parses a simple tag" {
     let l = parse("fr") ?? root()
     assert to_str(l) == "fr"
@@ -243,4 +255,179 @@ test "calendar guard rejects non-gregorian calendars" {
     assert !check_calendar(h)
     let rh = require_calendar(h)
     assert rh is .Some(.UnsupportedCalendar)
+}
+
+test "text direction classes rtl and ltr locales" {
+    let rtl: Vec<str> = ["ar", "he", "fa", "ur", "yi", "ps", "sd", "ug", "dv", "ckb", "ar-EG", "fa-IR", "he-IL"]
+    for tag in rtl {
+        let l = loc(tag)
+        assert text_direction(l) == .Rtl
+        assert is_rtl(l)
+    }
+    let ltr: Vec<str> = ["en", "fr", "de", "es", "it", "pt", "ja", "zh", "ko", "hi", "pl", "tr", "id", "ru"]
+    for tag in ltr {
+        let l = loc(tag)
+        assert text_direction(l) == .Ltr
+        assert !is_rtl(l)
+    }
+    assert text_direction(root()) == .Ltr
+    assert text_direction(loc("ar-Latn")) == .Ltr
+    assert text_direction(loc("en-Arab")) == .Rtl
+    assert is_rtl(loc("he-IL"))
+    assert !is_rtl(loc("de-DE"))
+}
+
+test "negotiate_lookup truncates requested range" {
+    let sup: [Locale] = [loc("en"), loc("fr"), loc("ja"), loc("de")]
+    let a = negotiate_lookup("fr-CA;q=0.9, en;q=0.5", sup)
+    assert some_tag(a) == "fr"
+    let b = negotiate_lookup("ja-JP-u-ca-gregory", sup)
+    assert some_tag(b) == "ja"
+    let c = negotiate_lookup("en-US", sup)
+    assert some_tag(c) == "en"
+    let d = negotiate_lookup("pt-BR", sup)
+    assert d is .None
+    let e = negotiate_lookup("de;q=0, *;q=0.5", sup)
+    assert some_tag(e) == "en"
+    let f = negotiate_lookup("en;q=0, fr;q=0.5", sup)
+    assert some_tag(f) == "fr"
+    let g = negotiate_lookup("bad_tag;q=0.9, de;q=0.2", sup)
+    assert some_tag(g) == "de"
+    let none_sup: [Locale] = [loc("en-US")]
+    assert negotiate_lookup("en", none_sup) is .None
+}
+
+test "negotiate_filter returns matches in range order" {
+    let sup: [Locale] = [loc("en"), loc("en-GB"), loc("fr"), loc("de-CH")]
+    let all = negotiate_filter("de, fr, en", sup)
+    assert all.len() == 4
+    assert to_str(all[0]) == "de-CH"
+    assert to_str(all[1]) == "fr"
+    assert to_str(all[2]) == "en"
+    assert to_str(all[3]) == "en-GB"
+    let wide = negotiate_filter("*", sup)
+    assert wide.len() == 4
+    let excl = negotiate_filter("en;q=0, *;q=0.5", sup)
+    assert excl.len() == 2
+    assert to_str(excl[0]) == "fr"
+    assert to_str(excl[1]) == "de-CH"
+    let none = negotiate_filter("ja, ko;q=0.5", sup)
+    assert none.len() == 0
+}
+
+test "accept-language q zero excludes range from fallback" {
+    let sup: [Locale] = [loc("en-US"), loc("en-GB"), loc("fr")]
+    let picked = match_accept("en-US;q=0, en;q=0.5", sup)
+    assert to_str(picked) == "en-GB"
+    let wild = match_accept("en;q=0, *;q=0.5", sup)
+    assert to_str(wild) == "fr"
+    let star_zero = match_accept("*;q=0, fr;q=0.5", sup)
+    assert to_str(star_zero) == ""
+}
+
+test "parse_posix strips encoding and modifier" {
+    assert to_str(parse_posix("fr_FR.UTF-8@euro") ?? root()) == "fr-FR"
+    assert to_str(parse_posix("en_US") ?? root()) == "en-US"
+    assert to_str(parse_posix("de_DE@euro") ?? root()) == "de-DE"
+    assert to_str(parse_posix("ja_JP.utf8") ?? root()) == "ja-JP"
+    assert to_str(parse_posix("pt_BR.UTF-8") ?? root()) == "pt-BR"
+    assert to_str(parse_posix("ko_KR") ?? root()) == "ko-KR"
+    assert to_str(parse_posix("tr_TR.UTF-8") ?? root()) == "tr-TR"
+    assert parse_posix("C") is .None
+    assert parse_posix("POSIX") is .None
+    assert parse_posix("C.UTF-8") is .None
+    assert parse_posix("") is .None
+    assert parse_posix("not a locale") is .None
+}
+
+test "from_env honors POSIX precedence" {
+    let a: [str] = ["LC_ALL=de_DE.UTF-8", "LC_MESSAGES=fr_FR.UTF-8", "LANG=ja_JP.UTF-8"]
+    assert to_str(from_env(a) ?? root()) == "de-DE"
+    let b: [str] = ["LC_MESSAGES=fr_FR.UTF-8", "LANG=de_DE.UTF-8"]
+    assert to_str(from_env(b) ?? root()) == "fr-FR"
+    let c: [str] = ["LANG=ja_JP.UTF-8"]
+    assert to_str(from_env(c) ?? root()) == "ja-JP"
+    let d: [str] = ["LC_ALL=", "LANG=fr_FR.UTF-8"]
+    assert to_str(from_env(d) ?? root()) == "fr-FR"
+    let e: [str] = ["LANG=fr_FR.UTF-8", "LC_ALL=C"]
+    assert from_env(e) is .None
+    let none: [str] = []
+    assert from_env(none) is .None
+    let garbage: [str] = ["FOO=de_DE", "NOT_AN_ENTRY"]
+    assert from_env(garbage) is .None
+}
+
+test "new locales canonicalize aliases" {
+    assert to_str(canonicalize(loc("deu"))) == "de"
+    assert to_str(canonicalize(loc("spa"))) == "es"
+    assert to_str(canonicalize(loc("ita"))) == "it"
+    assert to_str(canonicalize(loc("por"))) == "pt"
+    assert to_str(canonicalize(loc("zho"))) == "zh"
+    assert to_str(canonicalize(loc("kor"))) == "ko"
+    assert to_str(canonicalize(loc("hin"))) == "hi"
+    assert to_str(canonicalize(loc("pol"))) == "pl"
+    assert to_str(canonicalize(loc("tur"))) == "tr"
+    assert to_str(canonicalize(loc("ind"))) == "id"
+}
+
+test "new locales likely subtags maximize and minimize" {
+    assert to_str(maximize(loc("de"))) == "de-Latn-DE"
+    assert to_str(maximize(loc("es"))) == "es-Latn-ES"
+    assert to_str(maximize(loc("it"))) == "it-Latn-IT"
+    assert to_str(maximize(loc("pt"))) == "pt-Latn-BR"
+    assert to_str(maximize(loc("zh"))) == "zh-Hans-CN"
+    assert to_str(maximize(loc("ko"))) == "ko-Kore-KR"
+    assert to_str(maximize(loc("hi"))) == "hi-Deva-IN"
+    assert to_str(maximize(loc("pl"))) == "pl-Latn-PL"
+    assert to_str(maximize(loc("tr"))) == "tr-Latn-TR"
+    assert to_str(maximize(loc("id"))) == "id-Latn-ID"
+    assert to_str(maximize(loc("zh-TW"))) == "zh-Hant-TW"
+    assert to_str(minimize(loc("de-Latn-DE"))) == "de"
+    assert to_str(minimize(loc("pt-Latn-BR"))) == "pt"
+    assert to_str(minimize(loc("ko-Kore-KR"))) == "ko"
+    assert to_str(minimize(loc("hi-Deva-IN"))) == "hi"
+    assert to_str(minimize(loc("zh-Hans-CN"))) == "zh"
+}
+
+test "new locales fallback chains" {
+    let de = chain(loc("de-AT"))
+    assert de.len() == 3
+    assert to_str(de[0]) == "de-AT"
+    assert to_str(de[1]) == "de"
+    assert to_str(de[2]) == ""
+    let pt = chain(loc("pt-BR"))
+    assert pt.len() == 3
+    assert to_str(pt[0]) == "pt-BR"
+    assert to_str(pt[1]) == "pt"
+    assert to_str(pt[2]) == ""
+    let hi = chain(loc("hi-IN"))
+    assert hi.len() == 3
+    assert to_str(hi[0]) == "hi-IN"
+    assert to_str(hi[1]) == "hi"
+    assert to_str(hi[2]) == ""
+    let zh = chain(loc("zh-Hant-TW"))
+    assert zh.len() == 4
+    assert to_str(zh[0]) == "zh-Hant-TW"
+    assert to_str(zh[1]) == "zh-Hant"
+    assert to_str(zh[2]) == "zh"
+    assert to_str(zh[3]) == ""
+}
+
+test "new locales best_match and accept-language" {
+    let sup: [Locale] = [loc("en"), loc("fr"), loc("de"), loc("es"), loc("it"), loc("pt"), loc("zh"), loc("ko"), loc("hi"), loc("pl"), loc("tr"), loc("id")]
+    let m = best_match([loc("de-AT")], sup)
+    assert to_str(m.locale) == "de"
+    assert m.confidence == .High
+    assert to_str(match_accept("de-DE, en;q=0.5", sup)) == "de"
+    assert to_str(match_accept("pt-BR;q=0.9, es;q=0.8", sup)) == "pt"
+    assert to_str(match_accept("zh-TW", sup)) == "zh"
+    assert to_str(match_accept("id-ID", sup)) == "id"
+    assert to_str(match_accept("hi-IN, ko;q=0.7", sup)) == "hi"
+    assert to_str(match_accept("pl-PL;q=0.4, tr-TR;q=0.8", sup)) == "tr"
+    let lookup = negotiate_lookup("it-IT, de;q=0.5", sup)
+    assert some_tag(lookup) == "it"
+    let filt = negotiate_filter("de, pt", sup)
+    assert filt.len() == 2
+    assert to_str(filt[0]) == "de"
+    assert to_str(filt[1]) == "pt"
 }

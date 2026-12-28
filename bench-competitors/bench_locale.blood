@@ -1,0 +1,77 @@
+namespace bench_competitors
+
+@derive(Copy, Eq, parla.Locale) pub enum ParlaLocales {
+    En, Es, ZhHans, Hi, Fr, De, Ja, PtBr, Nl, Ko, Pl, It, Ru, Tr, Id
+}
+
+pub fn bench_locale_parse_glotte(mut b: std.perf.Bencher) -> u64 {
+    let acc = 0u64
+    while b.step() {
+        let l1 = glotte.locale.parse("zh-CN") ?? glotte.locale.root()
+        acc = acc.wrapping_add(glotte.locale.language(l1).len())
+        let l2 = glotte.locale.parse("pt_BR") ?? glotte.locale.root()
+        acc = acc.wrapping_add(glotte.locale.language(l2).len())
+        let l3 = glotte.locale.parse("en-Latn-US") ?? glotte.locale.root()
+        acc = acc.wrapping_add(glotte.locale.language(l3).len())
+    }
+    acc
+}
+
+pub fn bench_locale_parse_i18n(mut b: std.perf.Bencher) -> u64 {
+    let acc = 0u64
+    while b.step() {
+        if (try i18n.Locale.parse("zh-CN")).ok() is .Some(l1) {
+            acc = acc.wrapping_add(l1.language.len())
+        }
+        if (try i18n.Locale.parse("pt_BR")).ok() is .Some(l2) {
+            acc = acc.wrapping_add(l2.language.len())
+        }
+        if (try i18n.Locale.parse("en-Latn-US")).ok() is .Some(l3) {
+            acc = acc.wrapping_add(l3.language.len())
+        }
+    }
+    acc
+}
+
+pub fn bench_negotiate_lookup_glotte(mut b: std.perf.Bencher) -> u64 {
+    let supported: [glotte.locale.Locale] = [
+        g_loc("en"), g_loc("es"), g_loc("zh-Hans"), g_loc("hi"), g_loc("fr"),
+        g_loc("de"), g_loc("ja"), g_loc("pt-BR"), g_loc("nl"), g_loc("ko"),
+        g_loc("pl"), g_loc("it"), g_loc("ru"), g_loc("tr"), g_loc("id"),
+    ]
+    let header = "zh-CN,zh;q=0.9,es-MX;q=0.8,en-GB;q=0.7,en;q=0.5"
+    let acc = 0u64
+    while b.step() {
+        let picked = glotte.locale.match_accept(header, supported)
+        acc = acc.wrapping_add(glotte.locale.language(picked).len())
+    }
+    acc
+}
+
+pub fn bench_negotiate_lookup_i18n(mut b: std.perf.Bencher) -> u64 {
+    let supported = [
+        i_loc("en"), i_loc("es"), i_loc("zh-Hans"), i_loc("hi"), i_loc("fr"),
+        i_loc("de"), i_loc("ja"), i_loc("pt-BR"), i_loc("nl"), i_loc("ko"),
+        i_loc("pl"), i_loc("it"), i_loc("ru"), i_loc("tr"), i_loc("id"),
+    ]
+    let def_loc = i_loc("en")
+    let header = "zh-CN,zh;q=0.9,es-MX;q=0.8,en-GB;q=0.7,en;q=0.5"
+    let acc = 0u64
+    while b.step() {
+        let picked = i18n.negotiate_lookup(header, supported, def_loc)
+        acc = acc.wrapping_add(picked.language.len())
+    }
+    acc
+}
+
+pub fn bench_negotiate_lookup_parla(mut b: std.perf.Bencher) -> u64 {
+    let header = "zh-CN,zh;q=0.9,es-MX;q=0.8,en-GB;q=0.7,en;q=0.5"
+    let acc = 0u64
+    while b.step() {
+        let picked = ParlaLocales.matching(header)
+        if picked is .Some(loc) {
+            acc = acc.wrapping_add(loc.tag().len())
+        }
+    }
+    acc
+}

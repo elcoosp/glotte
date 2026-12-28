@@ -83,5 +83,6 @@ test "ru lists" {
 
 test "unknown locale falls back to the first baked locale" {
     let three: [str] = ["a", "b", "c"]
-    assert fmt(three, "de", .And, .Standard) == "a, b, and c"
+    assert fmt(three, "xx", .And, .Standard) == "a, b, and c"
+    assert fmt(three, "de", .And, .Standard) == "a, b und c"
 }

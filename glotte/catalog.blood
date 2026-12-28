@@ -1,0 +1,818 @@
+namespace glotte.catalog
+
+// JSON catalogue loading, fallback translation, and message completeness audit
+// on top of the pure MessageFormat 2 core (no Fs, no needs, no runtime parsing
+// of CLDR data).
+//
+// Pipeline:
+//   nested JSON object of MF2 source strings
+//     -> flatten with '.' key paths (std.json.Cursor, zero DOM)
+//     -> compile each leaf to a glotte.msg.Plan
+//     -> Catalog (one primary locale bundle + optional fallback locale bundles)
+//     -> Catalog.render / Translator.render (fallback chain aware)
+//     -> audit / audit_against (empty messages, missing plural categories,
+//        missing keys, placeholder drift)
+
+/// Maximum accepted JSON catalogue source length in bytes.
+pub const MAX_JSON_LEN: u64 = 1_048_576
+
+/// Maximum nested-object depth accepted while flattening a JSON catalogue.
+pub const MAX_JSON_DEPTH: u64 = 32
+
+/// Maximum number of flattened keys accepted from one JSON document.
+pub const MAX_JSON_KEYS: u64 = 4096
+
+/// Failure raised while loading a JSON catalogue.
+pub enum CatalogError {
+    InvalidJson { at: u64, detail: str },
+    NonStringLeaf { key: str, at: u64 },
+    EmptyKey { at: u64 },
+    TooDeep { at: u64 },
+    TooManyKeys { at: u64 },
+    TooLarge { len: u64, limit: u64 },
+}
+
+/// Stable kebab-case code of a catalogue loading error.
+pub fn error_name(e: CatalogError) -> str {
+    match e {
+        .InvalidJson { .. } => "invalid-json"
+        .NonStringLeaf { .. } => "non-string-leaf"
+        .EmptyKey { .. } => "empty-key"
+        .TooDeep { .. } => "too-deep"
+        .TooManyKeys { .. } => "too-many-keys"
+        .TooLarge { .. } => "too-large"
+    }
+}
+
+/// One compiled catalogue entry: a flattened key path and its MF2 plan.
+pub struct CatalogEntry {
+    pub key: str,
+    pub plan: glotte.msg.Plan,
+}
+
+/// One locale's sorted catalogue entries.
+pub struct CatalogBundle {
+    pub locale: glotte.locale.Locale,
+    pub locale_tag: str,
+    pub entries: Vec<CatalogEntry>,
+}
+
+/// A compiled message catalogue.
+///
+/// `locale` / `entries` are the primary bundle (the source locale by convention);
+/// `fallbacks` holds additional locale bundles merged via `merge_json_locale`.
+pub struct Catalog {
+    pub locale: glotte.locale.Locale,
+    pub locale_tag: str,
+    pub entries: Vec<CatalogEntry>,
+    pub fallbacks: Vec<CatalogBundle>,
+    pub errors: Vec<glotte.msg.MsgError>,
+}
+
+/// Create an empty catalogue whose primary bundle is `locale`.
+pub fn Catalog.new(locale: glotte.locale.Locale) -> Catalog {
+    Catalog {
+        locale: locale,
+        locale_tag: glotte.locale.to_str(locale),
+        entries: [],
+        fallbacks: [],
+        errors: [],
+    }
+}
+
+/// Parse a nested JSON object of MF2 message strings into a catalogue for `locale`.
+pub fn Catalog.from_json(locale: glotte.locale.Locale, src: str) -> Catalog fails { CatalogError } {
+    let cat = Catalog.new(locale)
+    merge_json_locale(mut cat, locale, src)?
+    cat
+}
+
+/// Free-function form of `Catalog.from_json`.
+pub fn from_json(locale: glotte.locale.Locale, src: str) -> Catalog fails { CatalogError } {
+    Catalog.from_json(locale, src)?
+}
+
+/// Merge a nested JSON catalogue into the catalogue's primary locale, overriding
+/// existing keys and inserting new ones in sorted order.
+pub fn Catalog.merge_json(mut c: Catalog, src: str) -> () fails { CatalogError } {
+    let locale = c.locale
+    merge_json_locale(mut c, locale, src)?
+}
+
+/// Merge a nested JSON catalogue into `locale` (the primary bundle or an
+/// additional fallback locale bundle), overriding existing keys.
+pub fn merge_json_locale(mut c: Catalog, locale: glotte.locale.Locale, src: str) -> () fails { CatalogError } {
+    let added = parse_entries(src)?
+    let new_errs: Vec<glotte.msg.MsgError> = []
+    for e in added {
+        for er in e.plan.errors {
+            new_errs.push(er)
+        }
+    }
+    if glotte.locale.equal(locale, c.locale) {
+        c.entries = merge_entries(move c.entries, added)
+        for er in new_errs {
+            c.errors.push(er)
+        }
+        return ()
+    }
+    let i: u64 = 0
+    while i < c.fallbacks.len() {
+        if glotte.locale.equal(c.fallbacks[i].locale, locale) {
+            let old = c.fallbacks[i].entries.clone()
+            c.fallbacks[i].entries = merge_entries(move old, added)
+            for er in new_errs {
+                c.errors.push(er)
+            }
+            return ()
+        }
+        i += 1
+    }
+    c.fallbacks.push(CatalogBundle {
+        locale: locale,
+        locale_tag: glotte.locale.to_str(locale),
+        entries: added,
+    })
+    for er in new_errs {
+        c.errors.push(er)
+    }
+    ()
+}
+
+/// Method alias for merging an additional locale bundle.
+pub fn Catalog.merge_json_locale(mut c: Catalog, locale: glotte.locale.Locale, src: str) -> () fails { CatalogError } {
+    merge_json_locale(mut c, locale, src)?
+}
+
+/// Insert or override one MF2 message in the primary bundle.
+pub fn Catalog.insert(mut c: Catalog, key: str, src: str) -> () {
+    let plan = glotte.msg.compile(src)
+    for er in plan.errors {
+        c.errors.push(er)
+    }
+    upsert_entry(mut c.entries, move CatalogEntry { key: key.clone(), plan: plan })
+    c.entries.sort_by { a, b => std.text.cmp(a.key, b.key) }
+    ()
+}
+
+/// Render a catalogue entry by key for `loc`, walking the locale fallback chain
+/// and finally the catalogue's primary bundle. Returns false when the key is
+/// missing everywhere.
+pub fn render_catalog(cat: Catalog, key: str, args: [glotte.msg.Arg], loc: glotte.locale.Locale, mut out: std.bytes.Bytes, mut errs: Vec<glotte.msg.MsgError>) -> bool {
+    for cand in glotte.locale.chain(loc) {
+        if render_in_locale(cat, cand, key, args, loc, mut out, mut errs) {
+            return true
+        }
+    }
+    if render_in_locale(cat, cat.locale, key, args, loc, mut out, mut errs) {
+        return true
+    }
+    false
+}
+
+/// Method form of `render_catalog`.
+pub fn Catalog.render(cat: Catalog, key: str, args: [glotte.msg.Arg], loc: glotte.locale.Locale, mut out: std.bytes.Bytes, mut errs: Vec<glotte.msg.MsgError>) -> bool {
+    render_catalog(cat, key, args, loc, mut out, mut errs)
+}
+
+/// True when `key` exists in the catalogue's primary bundle.
+pub fn Catalog.has(cat: Catalog, key: str) -> bool {
+    if find_entry(cat.entries.view_of(), key) is .Some(_) {
+        return true
+    }
+    false
+}
+
+/// True when `key` exists in the exact locale bundle (no fallback walk).
+pub fn Catalog.has_in(cat: Catalog, key: str, loc: glotte.locale.Locale) -> bool {
+    has_in_locale(cat, loc, key)
+}
+
+/// The source text of `key` for `loc`, if present (exact bundle only).
+pub fn Catalog.lookup_source(cat: Catalog, key: str, loc: glotte.locale.Locale) -> Option<str> {
+    if glotte.locale.equal(loc, cat.locale) {
+        match find_entry(cat.entries.view_of(), key) {
+            .Some(i) => return .Some(cat.entries[i].plan.src.clone()),
+            .None => return .None
+        }
+    }
+    let i: u64 = 0
+    while i < cat.fallbacks.len() {
+        if glotte.locale.equal(cat.fallbacks[i].locale, loc) {
+            match find_entry(cat.fallbacks[i].entries.view_of(), key) {
+                .Some(j) => return .Some(cat.fallbacks[i].entries[j].plan.src.clone()),
+                .None => return .None
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+// ---- JSON loading -------------------------------------------------------
+
+priv fn json_kind(c: std.json.Cursor) -> std.json.Kind fails { CatalogError } {
+    c.kind() catch {
+        b => fail CatalogError.InvalidJson { at: b.offset(), detail: b.format() }
+    }
+}
+
+priv fn next_json_field(mut c: std.json.Cursor) -> Option<std.json.Field> fails { CatalogError } {
+    c.next_field() catch {
+        b => fail CatalogError.InvalidJson { at: b.offset(), detail: b.format() }
+    }
+}
+
+priv fn json_key(f: std.json.Field) -> str fails { CatalogError } {
+    std.json.key_str(f.key_raw) catch {
+        b => fail CatalogError.InvalidJson { at: b.offset(), detail: b.format() }
+    }
+}
+
+priv fn json_str(c: std.json.Cursor) -> str fails { CatalogError } {
+    c.as_str() catch {
+        b => fail CatalogError.InvalidJson { at: b.offset(), detail: b.format() }
+    }
+}
+
+priv fn flatten_json(mut cur: std.json.Cursor, prefix: str, depth: u64, mut count: u64, mut out: Vec<(str, str)>) -> () fails { CatalogError } {
+    if depth > MAX_JSON_DEPTH {
+        fail CatalogError.TooDeep { at: cur.offset() }
+    }
+    loop {
+        let nf = next_json_field(mut cur)?
+        let .Some(f) = nf else { break }
+        let part = json_key(f)?
+        if part.is_empty() {
+            fail CatalogError.EmptyKey { at: f.value.offset() }
+        }
+        let full = if prefix.is_empty() {
+            part.clone()
+        } else {
+            "${prefix}.${part}"
+        }
+        let kind = json_kind(f.value)?
+        if kind is .Str {
+            if count >= MAX_JSON_KEYS {
+                fail CatalogError.TooManyKeys { at: f.value.offset() }
+            }
+            count += 1
+            let text = json_str(f.value)?
+            out.push((full, text))
+        } else if kind is .Object {
+            let child = f.value
+            flatten_json(mut child, full, depth + 1, mut count, mut out)?
+        } else {
+            fail CatalogError.NonStringLeaf { key: full, at: f.value.offset() }
+        }
+    }
+}
+
+priv fn parse_entries(src: str) -> Vec<CatalogEntry> fails { CatalogError } {
+    if src.len() > MAX_JSON_LEN {
+        fail CatalogError.TooLarge { len: src.len(), limit: MAX_JSON_LEN }
+    }
+    let raw: [u8] = src
+    let cur = std.json.Cursor.new(raw)
+    let root_kind = json_kind(cur)?
+    if !(root_kind is .Object) {
+        fail CatalogError.InvalidJson { at: cur.offset(), detail: "expected a top-level JSON object" }
+    }
+    let pairs: Vec<(str, str)> = []
+    let count: u64 = 0
+    flatten_json(mut cur, "", 0, mut count, mut pairs)?
+    if !cur.at_end() {
+        fail CatalogError.InvalidJson { at: cur.offset(), detail: "unexpected trailing content after JSON object" }
+    }
+    let by_key: Map<str, str> = Map.new()
+    for pair in pairs {
+        by_key.insert(pair.0.clone(), pair.1.clone())
+    }
+    let keys: Vec<str> = []
+    for k in by_key.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort_by { a, b => std.text.cmp(a, b) }
+    let entries: Vec<CatalogEntry> = []
+    for k in keys {
+        let text = by_key.get(k) ?? ""
+        entries.push(CatalogEntry { key: k.clone(), plan: glotte.msg.compile(text) })
+    }
+    entries
+}
+
+priv fn upsert_entry(mut entries: Vec<CatalogEntry>, move entry: CatalogEntry) {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].key == entry.key {
+            entries[i] = entry
+            return ()
+        }
+        i += 1
+    }
+    entries.push(entry)
+    ()
+}
+
+priv fn merge_entries(move existing: Vec<CatalogEntry>, added: Vec<CatalogEntry>) -> Vec<CatalogEntry> {
+    let i: u64 = 0
+    while i < added.len() {
+        upsert_entry(mut existing, added[i].clone())
+        i += 1
+    }
+    existing.sort_by { a, b => std.text.cmp(a.key, b.key) }
+    existing
+}
+
+// ---- Lookup and rendering ----------------------------------------------
+
+priv fn find_entry(entries: [CatalogEntry], key: str) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let ord = std.text.cmp(entries[mid].key, key)
+        if ord is .Equal {
+            return .Some(mid)
+        }
+        if ord is .Less {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+priv fn has_in_locale(cat: Catalog, loc: glotte.locale.Locale, key: str) -> bool {
+    if glotte.locale.equal(loc, cat.locale) {
+        if find_entry(cat.entries.view_of(), key) is .Some(_) {
+            return true
+        }
+        return false
+    }
+    let i: u64 = 0
+    while i < cat.fallbacks.len() {
+        if glotte.locale.equal(cat.fallbacks[i].locale, loc) {
+            if find_entry(cat.fallbacks[i].entries.view_of(), key) is .Some(_) {
+                return true
+            }
+            return false
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn render_in_locale(cat: Catalog, bundle_loc: glotte.locale.Locale, key: str, args: [glotte.msg.Arg], render_loc: glotte.locale.Locale, mut out: std.bytes.Bytes, mut errs: Vec<glotte.msg.MsgError>) -> bool {
+    if glotte.locale.equal(bundle_loc, cat.locale) {
+        match find_entry(cat.entries.view_of(), key) {
+            .Some(i) => {
+                glotte.msg.render_diag(cat.entries[i].plan, args, render_loc, mut out, mut errs)
+                return true
+            }
+            .None => return false
+        }
+    }
+    let i: u64 = 0
+    while i < cat.fallbacks.len() {
+        if glotte.locale.equal(cat.fallbacks[i].locale, bundle_loc) {
+            match find_entry(cat.fallbacks[i].entries.view_of(), key) {
+                .Some(j) => {
+                    glotte.msg.render_diag(cat.fallbacks[i].entries[j].plan, args, render_loc, mut out, mut errs)
+                    return true
+                }
+                .None => return false
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+// ---- Translator ---------------------------------------------------------
+
+/// A locale-bound handle over a catalogue with an explicit fallback chain.
+pub struct Translator {
+    pub locale: glotte.locale.Locale,
+    pub catalog: Catalog,
+    pub fallback: Vec<glotte.locale.Locale>,
+}
+
+/// Create a translator for `locale`, defaulting to `glotte.locale.chain(locale)`.
+pub fn Translator.new(locale: glotte.locale.Locale, catalog: Catalog) -> Translator {
+    Translator {
+        locale: locale,
+        catalog: catalog.clone(),
+        fallback: glotte.locale.chain(locale),
+    }
+}
+
+/// Create a translator with an explicit ordered fallback chain.
+pub fn Translator.with_fallback(locale: glotte.locale.Locale, catalog: Catalog, fallback: [glotte.locale.Locale]) -> Translator {
+    let fb: Vec<glotte.locale.Locale> = []
+    for l in fallback {
+        fb.push(l)
+    }
+    Translator { locale: locale, catalog: catalog.clone(), fallback: fb }
+}
+
+/// True when `key` resolves in any locale of the fallback chain.
+pub fn Translator.has(tr: Translator, key: str) -> bool {
+    for fb in tr.fallback {
+        if has_in_locale(tr.catalog, fb, key) {
+            return true
+        }
+    }
+    false
+}
+
+/// Render `key`, walking the fallback chain; returns false when the key is
+/// missing everywhere. Diagnostics are appended to `errs`.
+pub fn Translator.render_diag(tr: Translator, key: str, args: [glotte.msg.Arg], mut out: std.bytes.Bytes, mut errs: Vec<glotte.msg.MsgError>) -> bool {
+    for fb in tr.fallback {
+        if render_in_locale(tr.catalog, fb, key, args, tr.locale, mut out, mut errs) {
+            return true
+        }
+    }
+    false
+}
+
+/// Render `key` into `out`, returning the first message diagnostic when any
+/// occurred. A missing key writes nothing and returns `.None`; use `has` or
+/// `render_diag` (bool) when absence matters.
+pub fn Translator.render(tr: Translator, key: str, args: [glotte.msg.Arg], mut out: std.bytes.Bytes) -> Option<glotte.msg.MsgError> {
+    let errs: Vec<glotte.msg.MsgError> = []
+    Translator.render_diag(tr, key, args, mut out, mut errs)
+    if errs.len() > 0 {
+        return .Some(errs[0])
+    }
+    .None
+}
+
+/// Render `key` to an owned string, returning `.None` when missing or when a
+/// diagnostic was produced.
+pub fn Translator.render_to_string(tr: Translator, key: str, args: [glotte.msg.Arg]) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(64)
+    let errs: Vec<glotte.msg.MsgError> = []
+    let ok = Translator.render_diag(tr, key, args, mut out, mut errs)
+    if !ok || errs.len() > 0 {
+        return .None
+    }
+    .Some(out.to_str() ?? "")
+}
+
+// ---- Audit --------------------------------------------------------------
+
+/// Classification of a catalogue audit finding.
+@derive(Copy, std.Eq)
+pub enum AuditKind {
+    MissingPluralCategory,
+    PlaceholderDrift,
+    MissingKey,
+    EmptyMessage,
+}
+
+/// Stable kebab-case code of an audit finding kind.
+pub fn audit_kind_name(k: AuditKind) -> str {
+    match k {
+        .MissingPluralCategory => "missing-plural-category"
+        .PlaceholderDrift => "placeholder-drift"
+        .MissingKey => "missing-key"
+        .EmptyMessage => "empty-message"
+    }
+}
+
+/// One catalogue defect found by `audit` / `audit_against`.
+pub struct AuditFinding {
+    pub kind: AuditKind,
+    pub locale: glotte.locale.Locale,
+    pub locale_tag: str,
+    pub key: str,
+    pub detail: str,
+}
+
+/// Convenience code for a finding.
+pub fn AuditFinding.code(f: AuditFinding) -> str {
+    audit_kind_name(f.kind)
+}
+
+/// Audit one locale bundle for empty messages and missing CLDR plural categories.
+pub fn audit(cat: Catalog, locale: glotte.locale.Locale) -> Vec<AuditFinding> {
+    let findings: Vec<AuditFinding> = []
+    if glotte.locale.equal(locale, cat.locale) {
+        audit_entries(cat.entries.view_of(), locale, mut findings)
+        return findings
+    }
+    let i: u64 = 0
+    while i < cat.fallbacks.len() {
+        if glotte.locale.equal(cat.fallbacks[i].locale, locale) {
+            audit_entries(cat.fallbacks[i].entries.view_of(), locale, mut findings)
+            return findings
+        }
+        i += 1
+    }
+    findings
+}
+
+/// Audit `cat` for `locale` against a source catalogue: missing keys, placeholder
+/// drift, empty messages, and missing plural categories.
+pub fn audit_against(cat: Catalog, source: Catalog, locale: glotte.locale.Locale) -> Vec<AuditFinding> {
+    let findings = audit(cat, locale)
+    let target_idx = bundle_index(cat, locale)
+    let src_idx = bundle_index(source, locale) ?? 0
+    let src_tag = bundle_tag(source, src_idx)
+    let n = bundle_len(source, src_idx)
+    let i: u64 = 0
+    while i < n {
+        let key = bundle_key(source, src_idx, i)
+        let src_args = bundle_args(source, src_idx, i)
+        if target_idx is .Some(ti) {
+            match bundle_arg_names(cat, ti, key) {
+                .Some(dst_args) => {
+                    if dst_args.view_of() != src_args.view_of() {
+                        let want = std.text.join(src_args, ", ")
+                        let got = std.text.join(dst_args, ", ")
+                        let detail = "expected args [$want], found [$got]"
+                        findings.push(AuditFinding {
+                            kind: .PlaceholderDrift,
+                            locale: locale,
+                            locale_tag: glotte.locale.to_str(locale),
+                            key: key.clone(),
+                            detail: detail,
+                        })
+                    }
+                }
+                .None => {
+                    let detail = "key present in source '$src_tag' is missing"
+                    findings.push(AuditFinding {
+                        kind: .MissingKey,
+                        locale: locale,
+                        locale_tag: glotte.locale.to_str(locale),
+                        key: key.clone(),
+                        detail: detail,
+                    })
+                }
+            }
+        } else {
+            let detail = "key present in source '$src_tag' is missing"
+            findings.push(AuditFinding {
+                kind: .MissingKey,
+                locale: locale,
+                locale_tag: glotte.locale.to_str(locale),
+                key: key.clone(),
+                detail: detail,
+            })
+        }
+        i += 1
+    }
+    findings
+}
+
+priv fn audit_entries(entries: [CatalogEntry], locale: glotte.locale.Locale, mut findings: Vec<AuditFinding>) {
+    let tag = glotte.locale.to_str(locale)
+    for e in entries {
+        if e.plan.src.trim().is_empty() {
+            findings.push(AuditFinding {
+                kind: .EmptyMessage,
+                locale: locale,
+                locale_tag: tag.clone(),
+                key: e.key.clone(),
+                detail: "message is empty or whitespace",
+            })
+        }
+        audit_plurals(e, locale, tag, mut findings)
+    }
+}
+
+priv fn audit_plurals(e: CatalogEntry, locale: glotte.locale.Locale, tag: str, mut findings: Vec<AuditFinding>) {
+    match e.plan.message.body {
+        .Pattern(_) => ()
+        .Matcher(mt) => {
+            let si: u64 = 0
+            while si < mt.selectors.len() {
+                let sel = mt.selectors[si]
+                if is_plural_selector(e.plan.message, sel) {
+                    let present: Vec<str> = []
+                    for v in mt.variants {
+                        if v.keys.len() > si {
+                            let k = v.keys[si]
+                            if k is .Literal(l) {
+                                if is_category_name(l.value) {
+                                    add_unique(mut present, l.value)
+                                }
+                            } else if k is .Wildcard {
+                                add_unique(mut present, "other")
+                            }
+                        }
+                    }
+                    let missing: Vec<str> = []
+                    let mask = glotte.plural.categories(locale, .Cardinal)
+                    let bit: u32 = 1
+                    let idx: u64 = 0
+                    while idx < 6 {
+                        if (mask & bit) != 0 {
+                            let cname = category_name_at(idx)
+                            if !present.contains(cname) {
+                                missing.push(cname.clone())
+                            }
+                        }
+                        bit = bit << 1
+                        idx += 1
+                    }
+                    if missing.len() > 0 {
+                        let joined = std.text.join(missing, ", ")
+                        let detail = "plural selector $$${sel} is missing categories: $joined"
+                        findings.push(AuditFinding {
+                            kind: .MissingPluralCategory,
+                            locale: locale,
+                            locale_tag: tag.clone(),
+                            key: e.key.clone(),
+                            detail: detail,
+                        })
+                    }
+                }
+                si += 1
+            }
+        }
+    }
+}
+
+priv fn is_category_name(s: str) -> bool {
+    s == "zero" || s == "one" || s == "two" || s == "few" || s == "many" || s == "other"
+}
+
+priv fn category_name_at(i: u64) -> str {
+    if i == 0 {
+        return "zero"
+    }
+    if i == 1 {
+        return "one"
+    }
+    if i == 2 {
+        return "two"
+    }
+    if i == 3 {
+        return "few"
+    }
+    if i == 4 {
+        return "many"
+    }
+    "other"
+}
+
+priv fn is_plural_selector(m: glotte.msg.Message, name: str) -> bool {
+    for d in m.decls {
+        if d.name == name {
+            if d.expr.func is .Some(f) {
+                return f == "number" || f == "integer" || f == "percent"
+            }
+        }
+    }
+    false
+}
+
+// ---- Message argument extraction ---------------------------------------
+
+priv fn add_unique(mut out: Vec<str>, name: str) {
+    let i: u64 = 0
+    while i < out.len() {
+        if out[i] == name {
+            return ()
+        }
+        i += 1
+    }
+    out.push(name.clone())
+    ()
+}
+
+priv fn collect_opt_value_refs(v: glotte.msg.OptValue, mut out: Vec<str>) {
+    if v is .Variable(n) {
+        add_unique(mut out, n)
+    }
+}
+
+priv fn collect_expr_refs(e: glotte.msg.Expr, mut out: Vec<str>) {
+    if e.operand is .Some(op) {
+        if op is .Variable(n) {
+            add_unique(mut out, n)
+        }
+    }
+    for o in e.options {
+        collect_opt_value_refs(o.value, mut out)
+    }
+    for a in e.attrs {
+        if a.value is .Some(v) {
+            collect_opt_value_refs(v, mut out)
+        }
+    }
+}
+
+priv fn collect_item_refs(items: Vec<glotte.msg.Item>, mut out: Vec<str>) {
+    for it in items {
+        match it {
+            .Text(_) => ()
+            .Expr(e) => collect_expr_refs(e, mut out)
+            .Markup(m) => {
+                for o in m.options {
+                    collect_opt_value_refs(o.value, mut out)
+                }
+                for a in m.attrs {
+                    if a.value is .Some(v) {
+                        collect_opt_value_refs(v, mut out)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// External argument names referenced by a message, sorted and deduplicated.
+/// Local declarations are excluded; inputs and direct references are included.
+pub fn message_arg_names(m: glotte.msg.Message) -> Vec<str> {
+    let refs: Vec<str> = []
+    let locals: Vec<str> = []
+    for d in m.decls {
+        if d.kind is .Local {
+            locals.push(d.name.clone())
+        }
+        collect_expr_refs(d.expr, mut refs)
+    }
+    match m.body {
+        .Pattern(items) => collect_item_refs(items, mut refs)
+        .Matcher(mt) => {
+            for s in mt.selectors {
+                add_unique(mut refs, s)
+            }
+            for v in mt.variants {
+                collect_item_refs(v.pattern, mut refs)
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for r in refs {
+        if !locals.contains(r) {
+            add_unique(mut out, r)
+        }
+    }
+    out.sort_by { a, b => std.text.cmp(a, b) }
+    out
+}
+
+// ---- Bundle accessors for audit_against --------------------------------
+
+priv fn bundle_index(cat: Catalog, loc: glotte.locale.Locale) -> Option<u64> {
+    if glotte.locale.equal(loc, cat.locale) {
+        return .Some(0)
+    }
+    let i: u64 = 0
+    while i < cat.fallbacks.len() {
+        if glotte.locale.equal(cat.fallbacks[i].locale, loc) {
+            return .Some(i + 1)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn bundle_tag(cat: Catalog, idx: u64) -> str {
+    if idx == 0 {
+        return cat.locale_tag.clone()
+    }
+    cat.fallbacks[idx - 1].locale_tag.clone()
+}
+
+priv fn bundle_len(cat: Catalog, idx: u64) -> u64 {
+    if idx == 0 {
+        return cat.entries.len()
+    }
+    cat.fallbacks[idx - 1].entries.len()
+}
+
+priv fn bundle_key(cat: Catalog, idx: u64, i: u64) -> str {
+    if idx == 0 {
+        return cat.entries[i].key.clone()
+    }
+    cat.fallbacks[idx - 1].entries[i].key.clone()
+}
+
+priv fn bundle_args(cat: Catalog, idx: u64, i: u64) -> Vec<str> {
+    if idx == 0 {
+        return message_arg_names(cat.entries[i].plan.message)
+    }
+    message_arg_names(cat.fallbacks[idx - 1].entries[i].plan.message)
+}
+
+priv fn bundle_arg_names(cat: Catalog, idx: u64, key: str) -> Option<Vec<str>> {
+    if idx == 0 {
+        match find_entry(cat.entries.view_of(), key) {
+            .Some(i) => return .Some(message_arg_names(cat.entries[i].plan.message)),
+            .None => return .None
+        }
+    }
+    let b = idx - 1
+    match find_entry(cat.fallbacks[b].entries.view_of(), key) {
+        .Some(i) => .Some(message_arg_names(cat.fallbacks[b].entries[i].plan.message)),
+        .None => .None,
+    }
+}

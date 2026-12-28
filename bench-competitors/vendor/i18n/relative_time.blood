@@ -1,0 +1,399 @@
+/// CLDR-pluralized relative-time formatting supporting `Second`, `Minute`, `Hour`, `Day`,
+/// `Week`, `Month`, and `Year` with `RelativeStyle.Always` (`"1 day ago"`) and
+/// `RelativeStyle.Auto` (`"yesterday"`, `"today"`, `"tomorrow"`, `"last week"`, etc.).
+namespace i18n
+
+/// Time unit for localized relative-time expressions (`"2 days ago"`, `"in 5 minutes"`).
+@derive(Copy, Eq, Show)
+pub enum RelativeUnit {
+    Second
+    Minute
+    Hour
+    Day
+    Week
+    Month
+    Year
+}
+
+/// Controls numeric vs natural-language relative-time phrasing (`Always`: `"1 day ago"`,
+/// `Auto`: `"yesterday"`, `"today"`, `"tomorrow"`, `"last week"`, `"next year"`).
+@derive(Copy, Eq, Show)
+pub enum RelativeStyle {
+    Always
+    Auto
+}
+
+/// Formats a relative offset in `unit` (`value < 0` = past such as `"2 days ago"`,
+/// `value >= 0` = future such as `"in 5 minutes"`), using numeric CLDR plural rules
+/// (`RelativeStyle.Always`).
+pub fn format_relative_time(locale: Locale, value: i64, unit: RelativeUnit) -> str {
+    format_relative_time_with(locale, value, unit, .Always)
+}
+
+/// Formats a relative offset in `unit` with explicit `RelativeStyle` (`Always` vs `Auto`).
+/// When `style == .Auto`, `-1`/`0`/`+1` offsets render natural localized phrases such as
+/// `"yesterday"` / `"gestern"` / `"hier"` / `"昨日"` / `"ayer"`, `"today"`, `"tomorrow"`,
+/// `"last week"`, `"next month"`, `"last year"`, and `"now"` (`0`, `.Second`).
+pub fn format_relative_time_with(
+    locale: Locale,
+    value: i64,
+    unit: RelativeUnit,
+    style: RelativeStyle,
+) -> str {
+    if style == .Auto && value >= -1i64 && value <= 1i64 {
+        if auto_relative_phrase(locale, value, unit) is .Some(phrase) {
+            return phrase
+        }
+    }
+    let past = value < 0i64
+    let mag = value.unsigned_abs()
+    let num = format_u64(locale, mag)
+    let cat = plural_cardinal(locale, PluralOperands.from_u64(mag))
+    render_relative(locale, num, cat, unit, past)
+}
+
+/// Automatically selects the most appropriate unit (`Second`, `Minute`, `Hour`, `Day`)
+/// for a signed delta in seconds (`delta_seconds < 0` = past, `>= 0` = future).
+pub fn format_relative_seconds(locale: Locale, delta_seconds: i64) -> str {
+    let mag = delta_seconds.unsigned_abs()
+    let sign: i64 = if delta_seconds < 0i64 { -1i64 } else { 1i64 }
+    if mag < 60u64 {
+        format_relative_time(locale, delta_seconds, .Second)
+    } else if mag < 3600u64 {
+        let mins = (mag / 60u64).to_i64() * sign
+        format_relative_time(locale, mins, .Minute)
+    } else if mag < 86400u64 {
+        let hrs = (mag / 3600u64).to_i64() * sign
+        format_relative_time(locale, hrs, .Hour)
+    } else {
+        let days = (mag / 86400u64).to_i64() * sign
+        format_relative_time(locale, days, .Day)
+    }
+}
+
+priv fn auto_relative_phrase(locale: Locale, value: i64, unit: RelativeUnit) -> Option<str> {
+    let lang = locale.language
+    let is_hant = lang == "zh" && locale.effective_script() == .Some("Hant")
+    if unit == .Second && value == 0i64 {
+        return .Some(match lang {
+            "es" => "ahora"
+            "zh" => if is_hant { "現在" } else { "现在" }
+            "hi" => "अभी"
+            "fr" => "maintenant"
+            "de" => "jetzt"
+            "ja" => "今"
+            "pt" => "agora"
+            "nl" => "nu"
+            "ko" => "지금"
+            "pl" => "teraz"
+            "it" => "ora"
+            "ru" => "сейчас"
+            "uk" => "зараз"
+            "tr" => "şimdi"
+            "id" => "sekarang"
+            "vi" => "bây giờ"
+            "sv" => "nu"
+            "da" => "nu"
+            "fi" => "nyt"
+            "cs" => "nyní"
+            "ro" => "acum"
+            "th" => "ขณะนี้"
+            "ar" => "الآن"
+            "he" => "עכשיו"
+            _ => "now"
+        })
+    }
+    if unit == .Day {
+        return auto_day_phrase(lang, value)
+    }
+    if unit == .Week {
+        return auto_week_phrase(lang, is_hant, value)
+    }
+    if unit == .Month {
+        return auto_month_phrase(lang, is_hant, value)
+    }
+    if unit == .Year {
+        return auto_year_phrase(lang, value)
+    }
+    .None
+}
+
+priv fn render_relative(locale: Locale, num: str, cat: PluralCategory, unit: RelativeUnit, past: bool) -> str {
+    let lang = locale.language
+    let is_hant = lang == "zh" && locale.effective_script() == .Some("Hant")
+    let u = relative_unit_word(lang, is_hant, cat, unit, past)
+    if is_hant {
+        return if past { "$num $u前" } else { "$num $u後" }
+    }
+    match lang {
+        "es" => if past { "hace $num $u" } else { "dentro de $num $u" }
+        "zh" => if past { "$num$u前" } else { "$num$u后" }
+        "hi" => if past { "$num $u पहले" } else { "$num $u में" }
+        "fr" => if past { "il y a $num $u" } else { "dans $num $u" }
+        "de" => if past { "vor $num $u" } else { "in $num $u" }
+        "ja" => if past { "$num$u前" } else { "$num$u後" }
+        "pt" => if past { "há $num $u" } else { "em $num $u" }
+        "nl" => if past { "$num $u geleden" } else { "over $num $u" }
+        "ko" => if past { "$num$u 전" } else { "$num$u 후" }
+        "pl" => if past { "$num $u temu" } else { "za $num $u" }
+        "it" => if past { "$num $u fa" } else { "tra $num $u" }
+        "ru" => if past { "$num $u назад" } else { "через $num $u" }
+        "uk" => if past { "$num $u тому" } else { "через $num $u" }
+        "tr" => if past { "$num $u önce" } else { "$num $u sonra" }
+        "id" => if past { "$num $u yang lalu" } else { "dalam $num $u" }
+        "vi" => if past { "$num $u trước" } else { "sau $num $u" }
+        "sv" => if past { "för $num $u sedan" } else { "om $num $u" }
+        "da" => if past { "for $num $u siden" } else { "om $num $u" }
+        "fi" => if past { "$num $u sitten" } else { "$num $u päästä" }
+        "cs" => if past { "před $num $u" } else { "za $num $u" }
+        "ro" => if past { "acum $num $u" } else { "peste $num $u" }
+        "th" => if past { "$num $uที่ผ่านมา" } else { "ในอีก $num $u" }
+        "ar" => if past { "قبل $num $u" } else { "خلال $num $u" }
+        "he" => if past { "לפני $num $u" } else { "בעוד $num $u" }
+        _ => if past { "$num $u ago" } else { "in $num $u" }
+    }
+}
+
+priv fn relative_unit_word(lang: str, is_hant: bool, cat: PluralCategory, unit: RelativeUnit, past: bool) -> str {
+    let one = cat == .One
+    if is_hant {
+        return match unit {
+            .Second => "秒"
+            .Minute => "分鐘"
+            .Hour => "小時"
+            .Day => "天"
+            .Week => "週"
+            .Month => "個月"
+            .Year => "年"
+        }
+    }
+    match (lang, unit) {
+        ("es", .Second) => if one { "segundo" } else { "segundos" }
+        ("es", .Minute) => if one { "minuto" } else { "minutos" }
+        ("es", .Hour) => if one { "hora" } else { "horas" }
+        ("es", .Day) => if one { "día" } else { "días" }
+        ("es", .Week) => if one { "semana" } else { "semanas" }
+        ("es", .Month) => if one { "mes" } else { "meses" }
+        ("es", .Year) => if one { "año" } else { "años" }
+
+        ("zh", .Second) => "秒"
+        ("zh", .Minute) => "分钟"
+        ("zh", .Hour) => "小时"
+        ("zh", .Day) => "天"
+        ("zh", .Week) => "周"
+        ("zh", .Month) => "个月"
+        ("zh", .Year) => "年"
+
+        ("hi", .Second) => "सेकंड"
+        ("hi", .Minute) => "मिनट"
+        ("hi", .Hour) => "घंटे"
+        ("hi", .Day) => "दिन"
+        ("hi", .Week) => "सप्ताह"
+        ("hi", .Month) => "महीने"
+        ("hi", .Year) => "वर्ष"
+
+        ("fr", .Second) => if one { "seconde" } else { "secondes" }
+        ("fr", .Minute) => if one { "minute" } else { "minutes" }
+        ("fr", .Hour) => if one { "heure" } else { "heures" }
+        ("fr", .Day) => if one { "jour" } else { "jours" }
+        ("fr", .Week) => if one { "semaine" } else { "semaines" }
+        ("fr", .Month) => "mois"
+        ("fr", .Year) => if one { "an" } else { "ans" }
+
+        ("de", .Second) => if one { "Sekunde" } else { "Sekunden" }
+        ("de", .Minute) => if one { "Minute" } else { "Minuten" }
+        ("de", .Hour) => if one { "Stunde" } else { "Stunden" }
+        ("de", .Day) => if one { "Tag" } else { "Tagen" }
+        ("de", .Week) => if one { "Woche" } else { "Wochen" }
+        ("de", .Month) => if one { "Monat" } else { "Monaten" }
+        ("de", .Year) => if one { "Jahr" } else { "Jahren" }
+
+        ("ja", .Second) => "秒"
+        ("ja", .Minute) => "分"
+        ("ja", .Hour) => "時間"
+        ("ja", .Day) => "日"
+        ("ja", .Week) => "週間"
+        ("ja", .Month) => "か月"
+        ("ja", .Year) => "年"
+
+        ("pt", .Second) => if one { "segundo" } else { "segundos" }
+        ("pt", .Minute) => if one { "minuto" } else { "minutos" }
+        ("pt", .Hour) => if one { "hora" } else { "horas" }
+        ("pt", .Day) => if one { "dia" } else { "dias" }
+        ("pt", .Week) => if one { "semana" } else { "semanas" }
+        ("pt", .Month) => if one { "mês" } else { "meses" }
+        ("pt", .Year) => if one { "ano" } else { "anos" }
+
+        ("nl", .Second) => if one { "seconde" } else { "seconden" }
+        ("nl", .Minute) => if one { "minuut" } else { "minuten" }
+        ("nl", .Hour) => "uur"
+        ("nl", .Day) => if one { "dag" } else { "dagen" }
+        ("nl", .Week) => if one { "week" } else { "weken" }
+        ("nl", .Month) => if one { "maand" } else { "maanden" }
+        ("nl", .Year) => "jaar"
+
+        ("ko", .Second) => "초"
+        ("ko", .Minute) => "분"
+        ("ko", .Hour) => "시간"
+        ("ko", .Day) => "일"
+        ("ko", .Week) => "주"
+        ("ko", .Month) => "개월"
+        ("ko", .Year) => "년"
+
+        ("pl", .Second) => match cat { .One => "sekundę", .Few => "sekundy", _ => "sekund" }
+        ("pl", .Minute) => match cat { .One => "minutę", .Few => "minuty", _ => "minut" }
+        ("pl", .Hour) => match cat { .One => "godzinę", .Few => "godziny", _ => "godzin" }
+        ("pl", .Day) => match cat { .One => "dzień", _ => "dni" }
+        ("pl", .Week) => match cat { .One => "tydzień", .Few => "tygodnie", _ => "tygodni" }
+        ("pl", .Month) => match cat { .One => "miesiąc", .Few => "miesiące", _ => "miesięcy" }
+        ("pl", .Year) => match cat { .One => "rok", .Few => "lata", _ => "lat" }
+
+        ("it", .Second) => if one { "secondo" } else { "secondi" }
+        ("it", .Minute) => if one { "minuto" } else { "minuti" }
+        ("it", .Hour) => if one { "ora" } else { "ore" }
+        ("it", .Day) => if one { "giorno" } else { "giorni" }
+        ("it", .Week) => if one { "settimana" } else { "settimane" }
+        ("it", .Month) => if one { "mese" } else { "mesi" }
+        ("it", .Year) => if one { "anno" } else { "anni" }
+
+        ("ru", .Second) => match cat { .One => "секунду", .Few => "секунды", _ => "секунд" }
+        ("ru", .Minute) => match cat { .One => "минуту", .Few => "минуты", _ => "минут" }
+        ("ru", .Hour) => match cat { .One => "час", .Few => "часа", _ => "часов" }
+        ("ru", .Day) => match cat { .One => "день", .Few => "дня", _ => "дней" }
+        ("ru", .Week) => match cat { .One => "неделю", .Few => "недели", _ => "недель" }
+        ("ru", .Month) => match cat { .One => "месяц", .Few => "месяца", _ => "месяцев" }
+        ("ru", .Year) => match cat { .One => "год", .Few => "года", _ => "лет" }
+
+        ("uk", .Second) => match cat { .One => "секунду", .Few => "секунди", _ => "секунд" }
+        ("uk", .Minute) => match cat { .One => "хвилину", .Few => "хвилини", _ => "хвилин" }
+        ("uk", .Hour) => match cat { .One => "годину", .Few => "години", _ => "годин" }
+        ("uk", .Day) => match cat { .One => "день", .Few => "дні", _ => "днів" }
+        ("uk", .Week) => match cat { .One => "тиждень", .Few => "тижні", _ => "тижнів" }
+        ("uk", .Month) => match cat { .One => "місяць", .Few => "місяці", _ => "місяців" }
+        ("uk", .Year) => match cat { .One => "рік", .Few => "роки", _ => "років" }
+
+        ("tr", .Second) => "saniye"
+        ("tr", .Minute) => "dakika"
+        ("tr", .Hour) => "saat"
+        ("tr", .Day) => "gün"
+        ("tr", .Week) => "hafta"
+        ("tr", .Month) => "ay"
+        ("tr", .Year) => "yıl"
+
+        ("id", .Second) => "detik"
+        ("id", .Minute) => "menit"
+        ("id", .Hour) => "jam"
+        ("id", .Day) => "hari"
+        ("id", .Week) => "minggu"
+        ("id", .Month) => "bulan"
+        ("id", .Year) => "tahun"
+
+        ("vi", .Second) => "giây"
+        ("vi", .Minute) => "phút"
+        ("vi", .Hour) => "giờ"
+        ("vi", .Day) => "ngày"
+        ("vi", .Week) => "tuần"
+        ("vi", .Month) => "tháng"
+        ("vi", .Year) => "năm"
+
+        ("sv", .Second) => if one { "sekund" } else { "sekunder" }
+        ("sv", .Minute) => if one { "minut" } else { "minuter" }
+        ("sv", .Hour) => if one { "timme" } else { "timmar" }
+        ("sv", .Day) => if one { "dag" } else { "dagar" }
+        ("sv", .Week) => if one { "vecka" } else { "veckor" }
+        ("sv", .Month) => if one { "månad" } else { "månader" }
+        ("sv", .Year) => "år"
+
+        ("da", .Second) => if one { "sekund" } else { "sekunder" }
+        ("da", .Minute) => if one { "minut" } else { "minutter" }
+        ("da", .Hour) => if one { "time" } else { "timer" }
+        ("da", .Day) => if one { "dag" } else { "dage" }
+        ("da", .Week) => if one { "uge" } else { "uger" }
+        ("da", .Month) => if one { "måned" } else { "måneder" }
+        ("da", .Year) => "år"
+
+        ("fi", .Second) => if !past { "sekunnin" } else if one { "sekunti" } else { "sekuntia" }
+        ("fi", .Minute) => if !past { "minuutin" } else if one { "minuutti" } else { "minuuttia" }
+        ("fi", .Hour) => if !past { "tunnin" } else if one { "tunti" } else { "tuntia" }
+        ("fi", .Day) => if !past { "päivän" } else if one { "päivä" } else { "päivää" }
+        ("fi", .Week) => if !past { "viikon" } else if one { "viikko" } else { "viikkoa" }
+        ("fi", .Month) => if !past { "kuukauden" } else if one { "kuukausi" } else { "kuukautta" }
+        ("fi", .Year) => if !past { "vuoden" } else if one { "vuosi" } else { "vuotta" }
+
+        ("cs", .Second) => if past {
+            match cat { .One => "sekundou", _ => "sekundami" }
+        } else {
+            match cat { .One => "sekundu", .Few => "sekundy", _ => "sekund" }
+        }
+        ("cs", .Minute) => if past {
+            match cat { .One => "minutou", _ => "minutami" }
+        } else {
+            match cat { .One => "minutu", .Few => "minuty", _ => "minut" }
+        }
+        ("cs", .Hour) => if past {
+            match cat { .One => "hodinou", _ => "hodinami" }
+        } else {
+            match cat { .One => "hodinu", .Few => "hodiny", _ => "hodin" }
+        }
+        ("cs", .Day) => if past {
+            match cat { .One => "dnem", _ => "dny" }
+        } else {
+            match cat { .One => "den", .Few => "dny", _ => "dní" }
+        }
+        ("cs", .Week) => if past {
+            match cat { .One => "týdnem", _ => "týdny" }
+        } else {
+            match cat { .One => "týden", .Few => "týdny", _ => "týdnů" }
+        }
+        ("cs", .Month) => if past {
+            match cat { .One => "měsícem", _ => "měsíci" }
+        } else {
+            match cat { .One => "měsíc", .Few => "měsíce", _ => "měsíců" }
+        }
+        ("cs", .Year) => if past {
+            match cat { .One => "rokem", _ => "lety" }
+        } else {
+            match cat { .One => "rok", .Few => "roky", _ => "let" }
+        }
+
+        ("ro", .Second) => match cat { .One => "secundă", .Few => "secunde", _ => "de secunde" }
+        ("ro", .Minute) => match cat { .One => "minut", .Few => "minute", _ => "de minute" }
+        ("ro", .Hour) => match cat { .One => "oră", .Few => "ore", _ => "de ore" }
+        ("ro", .Day) => match cat { .One => "zi", .Few => "zile", _ => "de zile" }
+        ("ro", .Week) => match cat { .One => "săptămână", .Few => "săptămâni", _ => "de săptămâni" }
+        ("ro", .Month) => match cat { .One => "lună", .Few => "luni", _ => "de luni" }
+        ("ro", .Year) => match cat { .One => "an", .Few => "ani", _ => "de ani" }
+
+        ("th", .Second) => "วินาที"
+        ("th", .Minute) => "นาที"
+        ("th", .Hour) => "ชั่วโมง"
+        ("th", .Day) => "วัน"
+        ("th", .Week) => "สัปดาห์"
+        ("th", .Month) => "เดือน"
+        ("th", .Year) => "ปี"
+
+        ("ar", .Second) => match cat { .Two => "ثانيتين", .Few => "ثوانٍ", _ => "ثانية" }
+        ("ar", .Minute) => match cat { .Two => "دقيقتين", .Few => "دقائق", _ => "دقيقة" }
+        ("ar", .Hour) => match cat { .Two => "ساعتين", .Few => "ساعات", _ => "ساعة" }
+        ("ar", .Day) => match cat { .Two => "يومين", .Few => "أيام", .Many => "يومًا", _ => "يوم" }
+        ("ar", .Week) => match cat { .Two => "أسبوعين", .Few => "أسابيع", .Many => "أسبوعًا", _ => "أسبوع" }
+        ("ar", .Month) => match cat { .Two => "شهرين", .Few => "أشهر", .Many => "شهرًا", _ => "شهر" }
+        ("ar", .Year) => match cat { .Two => "سنتين", .Few => "سنوات", _ => "سنة" }
+
+        ("he", .Second) => if one { "שנייה" } else { "שניות" }
+        ("he", .Minute) => if one { "דקה" } else { "דקות" }
+        ("he", .Hour) => if one { "שעה" } else { "שעות" }
+        ("he", .Day) => if one { "יום" } else { "ימים" }
+        ("he", .Week) => if one { "שבוע" } else { "שבועות" }
+        ("he", .Month) => if one { "חודש" } else { "חודשים" }
+        ("he", .Year) => if one { "שנה" } else { "שנים" }
+
+        (_, .Second) => if one { "second" } else { "seconds" }
+        (_, .Minute) => if one { "minute" } else { "minutes" }
+        (_, .Hour) => if one { "hour" } else { "hours" }
+        (_, .Day) => if one { "day" } else { "days" }
+        (_, .Week) => if one { "week" } else { "weeks" }
+        (_, .Month) => if one { "month" } else { "months" }
+        (_, .Year) => if one { "year" } else { "years" }
+    }
+}

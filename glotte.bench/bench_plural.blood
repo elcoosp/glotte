@@ -9,3 +9,35 @@ pub fn bench_plural_category(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+pub fn bench_plural_ar_sl_lt(mut b: std.perf.Bencher) -> u64 {
+    let ar = locale_of("ar")
+    let sl = locale_of("sl")
+    let lt = locale_of("lt")
+    let acc: u64 = 0u64
+    while b.step() {
+        let a = glotte.plural.category_i64(ar, 103i64, .Cardinal)
+        let s = glotte.plural.category_i64(sl, 102i64, .Cardinal)
+        let l = glotte.plural.category_i64(lt, 11i64, .Cardinal)
+        acc = acc.wrapping_add(glotte.plural.category_index(a).to_u64())
+        acc = acc.wrapping_add(glotte.plural.category_index(s).to_u64())
+        acc = acc.wrapping_add(glotte.plural.category_index(l).to_u64())
+    }
+    acc
+}
+
+pub fn bench_plural_pl_ru_fr(mut b: std.perf.Bencher) -> u64 {
+    let pl = locale_of("pl")
+    let ru = locale_of("ru")
+    let fr = locale_of("fr")
+    let acc: u64 = 0u64
+    while b.step() {
+        let p = glotte.plural.category_i64(pl, 23i64, .Cardinal)
+        let r = glotte.plural.category_i64(ru, 21i64, .Cardinal)
+        let f = glotte.plural.category_i64(fr, 1_000_000i64, .Cardinal)
+        acc = acc.wrapping_add(glotte.plural.category_index(p).to_u64())
+        acc = acc.wrapping_add(glotte.plural.category_index(r).to_u64())
+        acc = acc.wrapping_add(glotte.plural.category_index(f).to_u64())
+    }
+    acc
+}

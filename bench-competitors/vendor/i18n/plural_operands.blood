@@ -1,0 +1,204 @@
+/// Exact Unicode LDML Part 3 §5.1.1 plural operands (`i`, `v`, `w`, `f`, `t`, `c`)
+/// derived from integers, exact `decimal.Decimal` values, or decimal strings.
+namespace i18n
+
+/// Exact Unicode LDML Part 3 §5.1.1 plural operands (`i`, `v`, `w`, `f`, `t`, `c`).
+@derive(Copy, Eq, Show)
+pub struct PluralOperands {
+    pub neg: bool
+    pub i: u64
+    pub v: u32
+    pub w: u32
+    pub f: u64
+    pub t: u64
+    pub c: u32
+    priv i_big: bool
+    priv i_mod_1m: u64
+    priv f_nonzero: bool
+}
+
+/// Builds exact plural operands from a signed 64-bit integer (overflow-safe for `i64.MIN`).
+pub fn PluralOperands.from_i64(n: i64) -> PluralOperands {
+    let mag = n.unsigned_abs()
+    PluralOperands {
+        neg: n < 0i64
+        i: mag
+        v: 0u32
+        w: 0u32
+        f: 0u64
+        t: 0u64
+        c: 0u32
+        i_big: false
+        i_mod_1m: mag % 1_000_000u64
+        f_nonzero: false
+    }
+}
+
+/// Builds exact plural operands from an unsigned 64-bit integer.
+pub fn PluralOperands.from_u64(n: u64) -> PluralOperands {
+    PluralOperands {
+        neg: false
+        i: n
+        v: 0u32
+        w: 0u32
+        f: 0u64
+        t: 0u64
+        c: 0u32
+        i_big: false
+        i_mod_1m: n % 1_000_000u64
+        f_nonzero: false
+    }
+}
+
+/// Builds exact plural operands from a `decimal.Decimal`, preserving visible trailing
+/// fraction digits (`scale` -> `v`, `f`) with zero heap allocations.
+pub fn PluralOperands.from_decimal(d: decimal.Decimal) -> PluralOperands {
+    PluralOperands.from_decimal_compact(d, 0u32)
+}
+
+/// Builds exact plural operands from a `decimal.Decimal` and compact decimal exponent `c`.
+/// `d` is the significand before multiplying by `10^c` (e.g. `d = 1.2, c = 6` represents `1.2M`).
+pub fn PluralOperands.from_decimal_compact(d: decimal.Decimal, c: u32) -> PluralOperands {
+    let buf = [0u8; 64]
+    let n = (try d.format_into(mut buf)).ok() ?? 0u64
+    let parsed = (try parse_operands_bytes_with_exp(buf[0u64..n], c)).ok()
+    match parsed {
+        .Some(op) => op
+        .None => PluralOperands.from_u64(0u64)
+    }
+}
+
+/// Parses a decimal string (e.g. `"1"`, `"1.50"`, `"-2.0"`, `"1.2c6"`) into exact `PluralOperands`.
+pub fn PluralOperands.parse(s: str) -> PluralOperands fails { Error } {
+    if s.is_empty() || s.len() > 64u64 {
+        fail Error.InvalidTemplate { at: 0u64, detail: "invalid plural operand" }
+    }
+    let raw: [u8] = s
+    parse_operands_bytes_with_exp(raw, 0u32)?
+}
+
+priv fn parse_operands_bytes_with_exp(raw: [u8], base_exp: u32) -> PluralOperands fails { Error } {
+    let n = raw.len()
+    if n == 0u64 {
+        fail Error.InvalidTemplate { at: 0u64, detail: "empty plural operand" }
+    }
+    let idx = 0u64
+    let neg = false
+    if raw[idx] == 45u8 {
+        neg = true
+        idx = idx + 1u64
+    } else if raw[idx] == 43u8 {
+        idx = idx + 1u64
+    }
+    if idx >= n {
+        fail Error.InvalidTemplate { at: idx, detail: "missing digits in plural operand" }
+    }
+
+    let int_start = idx
+    while idx < n && is_ascii_digit(raw[idx]) {
+        idx = idx + 1u64
+    }
+    let int_end = idx
+    if int_end == int_start {
+        fail Error.InvalidTemplate { at: idx, detail: "missing integer digits" }
+    }
+
+    let frac_start = idx
+    let frac_end = idx
+    if idx < n && raw[idx] == 46u8 {
+        idx = idx + 1u64
+        frac_start = idx
+        while idx < n && is_ascii_digit(raw[idx]) {
+            idx = idx + 1u64
+        }
+        frac_end = idx
+        if frac_end == frac_start {
+            fail Error.InvalidTemplate { at: idx, detail: "trailing decimal point" }
+        }
+    }
+
+    let parsed_c = 0u32
+    if idx < n && (raw[idx] == 99u8 || raw[idx] == 101u8 || raw[idx] == 67u8 || raw[idx] == 69u8) {
+        idx = idx + 1u64
+        if idx >= n || !is_ascii_digit(raw[idx]) {
+            fail Error.InvalidTemplate { at: idx, detail: "invalid compact exponent" }
+        }
+        while idx < n && is_ascii_digit(raw[idx]) {
+            let d = (raw[idx] - 48u8).to_u32()
+            if parsed_c > 100u32 {
+                fail Error.InvalidTemplate { at: idx, detail: "compact exponent overflow" }
+            }
+            parsed_c = parsed_c * 10u32 + d
+            idx = idx + 1u64
+        }
+    }
+    if idx != n {
+        fail Error.InvalidTemplate { at: idx, detail: "unexpected trailing bytes in plural operand" }
+    }
+
+    let c = if base_exp > std.u32.MAX - parsed_c { std.u32.MAX } else { base_exp + parsed_c }
+    let frac_len = frac_end - frac_start
+    let shift = std.num.min<u64>(c.to_u64(), frac_len)
+    let pad_zeros = c.to_u64() - shift
+
+    let acc = IntAcc { val: 0u64, big: false, mod_1m: 0u64 }
+    let p = int_start
+    while p < int_end { push_int_digit(mut acc, (raw[p] - 48u8).to_u64()); p = p + 1u64 }
+    let si = 0u64
+    while si < shift { push_int_digit(mut acc, (raw[frac_start + si] - 48u8).to_u64()); si = si + 1u64 }
+    if pad_zeros >= 20u64 {
+        if acc.big || acc.val > 0u64 { acc.big = true; acc.val = std.u64.MAX; acc.mod_1m = 0u64 }
+    } else {
+        let zi = 0u64
+        while zi < pad_zeros { push_int_digit(mut acc, 0u64); zi = zi + 1u64 }
+    }
+
+    // Remaining fraction digits [frac_start + shift .. frac_end].
+    let rem_start = frac_start + shift
+    let v = 0u32
+    let w = 0u32
+    let f = 0u64
+    let t = 0u64
+    let f_nonzero = false
+    let fp = rem_start
+    while fp < frac_end {
+        let d = (raw[fp] - 48u8).to_u64()
+        v = v + 1u32
+        if d != 0u64 {
+            f_nonzero = true
+            w = v
+        }
+        if f <= (std.u64.MAX - d) / 10u64 {
+            f = f * 10u64 + d
+        }
+        fp = fp + 1u64
+    }
+    let ti = 0u32
+    while ti < w {
+        let d = (raw[rem_start + ti.to_u64()] - 48u8).to_u64()
+        if t <= (std.u64.MAX - d) / 10u64 {
+            t = t * 10u64 + d
+        }
+        ti = ti + 1u32
+    }
+
+    PluralOperands {
+        neg, i: acc.val, v, w, f, t, c,
+        i_big: acc.big, i_mod_1m: acc.mod_1m, f_nonzero,
+    }
+}
+
+@derive(Copy)
+priv struct IntAcc { val: u64, big: bool, mod_1m: u64 }
+
+priv fn push_int_digit(mut acc: IntAcc, d: u64) {
+    acc.mod_1m = (acc.mod_1m * 10u64 + d) % 1_000_000u64
+    if !acc.big {
+        if acc.val > (std.u64.MAX - d) / 10u64 {
+            acc.big = true
+            acc.val = std.u64.MAX
+        } else {
+            acc.val = acc.val * 10u64 + d
+        }
+    }
+}

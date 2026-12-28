@@ -7,6 +7,11 @@
 - **Dates** (`glotte.date`) and **lists** (`glotte.list`)
 - **MessageFormat 2** (`glotte.msg`) compiled to baked plans, 462/462 official suite
 - **Collation** (`glotte.collate`, UCA/Ducet) with zero-alloc compare and sort keys
+- **Rich text**: XSS-safe MF2 HTML rendering + message part spans (`glotte.msg.render_html` / `render_parts`)
+- **Catalogues**: JSON catalogue loader, audit, Translator handle (`glotte.catalog`)
+- **15 locales**: en, fr, ar, ja, ru, de, es, it, pt, zh, ko, hi, pl, tr, id (+ sl/lt plural rules)
+- **RTL, RFC 4647 lookup/filter, POSIX env detection** in `glotte.locale`
+- **Currency minor units + accounting style, SI/IEC byte units** in `glotte.num`
 
 All data is baked at build time by `glotte.gen` into `glotte.data`; the runtime never parses
 CLDR, JSON, or message source. The core package is pure (`caps: []`, no `needs`), so it behaves

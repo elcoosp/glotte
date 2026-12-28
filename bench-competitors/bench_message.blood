@@ -1,0 +1,109 @@
+namespace bench_competitors
+
+@derive(Copy, Eq, parla.Locale) pub enum ParlaMsgLocales { En, Fr, Ar, Ja, Ru }
+
+pub struct ParlaItemsEn { items: str = "{count, plural, one {# item} other {# items}}" }
+pub struct ParlaItemsFr { items: str = "{count, plural, one {# article} other {# articles}}" }
+pub struct ParlaItemsAr { items: str = "{count, plural, one {# عنصر} other {# عناصر}}" }
+pub struct ParlaItemsJa { items: str = "{count, plural, other {# 項目}}" }
+pub struct ParlaItemsRu { items: str = "{count, plural, one {# предмет} few {# предмета} many {# предметов} other {# предмета}}" }
+
+@derive(parla.Icu) pub struct ParlaItems {
+    locale: ParlaMsgLocales,
+    en: ParlaItemsEn,
+    fr: ParlaItemsFr,
+    ar: ParlaItemsAr,
+    ja: ParlaItemsJa,
+    ru: ParlaItemsRu,
+}
+
+pub fn bench_message_plural_html_i18n(mut b: std.perf.Bencher) -> u64 {
+    let en = i_loc("en-US")
+    let tpl = "Saved {count, plural, =0 {no items} one {# item} other {# items}} for {user}."
+    let args = [i18n.arg_i64("count", 42i64), i18n.arg_str("user", "Ada <admin>")]
+    let acc = 0u64
+    while b.step() {
+        if (try i18n.format_message_html(en, tpl, args)).ok() is .Some(h) {
+            acc = acc.wrapping_add(h.as_str().len())
+        }
+    }
+    acc
+}
+
+pub fn bench_message_plural_glotte(mut b: std.perf.Bencher) -> u64 {
+    let en = g_loc("en-US")
+    let plan = glotte.msg.compile(r".input {$count :number}
+.match $count
+0 {{Saved no items for {$user}.}}
+one {{Saved {$count} item for {$user}.}}
+* {{Saved {$count} items for {$user}.}}")
+    let args: [glotte.msg.Arg] = [
+        glotte.msg.Arg { name: "count", value: .Number("42") },
+        glotte.msg.Arg { name: "user", value: .Str("Ada <admin>") },
+    ]
+    let out = std.bytes.Bytes.with_capacity(64)
+    let acc = 0u64
+    while b.step() {
+        out.clear()
+        let e = glotte.msg.render(plan, args, en, mut out)
+        acc = acc.wrapping_add(out.len())
+        if e is .Some(_) {
+            acc = acc.wrapping_add(1)
+        }
+    }
+    acc
+}
+
+pub fn bench_message_mf2_markup_i18n(mut b: std.perf.Bencher) -> u64 {
+    let en = i_loc("en-US")
+    let tpl = r#".input {$count :number}
+.match $count
+0 {{No files}}
+one {{Saved {#bold}{$count} file{/bold}}}
+* {{Saved {#bold}{$count} files{/bold} ({$size :bytes})}}"#
+    let args = [i18n.arg_i64("count", 42i64), i18n.arg_u64("size", 12_400_000u64)]
+    let acc = 0u64
+    while b.step() {
+        if (try i18n.format_mf2_html(en, tpl, args)).ok() is .Some(h) {
+            acc = acc.wrapping_add(h.as_str().len())
+        }
+    }
+    acc
+}
+
+pub fn bench_message_mf2_markup_glotte(mut b: std.perf.Bencher) -> u64 {
+    let en = g_loc("en-US")
+    let plan = glotte.msg.compile(r#".input {$count :number}
+.match $count
+0 {{No files}}
+one {{Saved {#bold}{$count} file{/bold}}}
+* {{Saved {#bold}{$count} files{/bold} ({$size :number})}}"#)
+    let args: [glotte.msg.Arg] = [
+        glotte.msg.Arg { name: "count", value: .Number("42") },
+        glotte.msg.Arg { name: "size", value: .Number("12400000") },
+    ]
+    let out = std.bytes.Bytes.with_capacity(64)
+    let acc = 0u64
+    while b.step() {
+        out.clear()
+        let e = glotte.msg.render(plan, args, en, mut out)
+        acc = acc.wrapping_add(out.len())
+        if e is .Some(_) {
+            acc = acc.wrapping_add(1)
+        }
+    }
+    acc
+}
+
+pub fn bench_message_plural_parla(mut b: std.perf.Bencher) -> u64 {
+    let n = 42i64
+    let acc = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(ParlaItems.Message.Items { count: n }.text(.En).len())
+        acc = acc.wrapping_add(ParlaItems.Message.Items { count: n }.text(.Fr).len())
+        acc = acc.wrapping_add(ParlaItems.Message.Items { count: n }.text(.Ar).len())
+        acc = acc.wrapping_add(ParlaItems.Message.Items { count: n }.text(.Ja).len())
+        acc = acc.wrapping_add(ParlaItems.Message.Items { count: n }.text(.Ru).len())
+    }
+    acc
+}

@@ -1,0 +1,498 @@
+/// Unicode MessageFormat 2.0 (LDML Part 9) runtime evaluator, multi-selector `.match`
+/// resolver, inline markup (`MessagePart`) emitter, and `CatalogAudit` extractors.
+namespace i18n
+
+/// Formats a Unicode MessageFormat 2.0 template into plain text.
+pub fn format_mf2(locale: Locale, template: str, args: [ArgEntry]) -> str fails { Error } {
+    let parts = format_mf2_parts(locale, template, args)?
+    parts_to_plain_text(parts.view_of())
+}
+
+/// Formats a Unicode MessageFormat 2.0 template into structured `MessagePart` segments
+/// preserving inline markup spans (`{#bold}...{/bold}`, `{#link href=$url}...{/link}`, `{#br/}`).
+pub fn format_mf2_parts(
+    locale: Locale,
+    template: str,
+    args: [ArgEntry],
+) -> Vec<MessagePart> fails { Error } {
+    let msg = parse_mf2_message(template)?
+    let env = eval_mf2_decls(locale, msg.decls.view_of(), args)
+    let raw: [u8] = template
+    let parts: Vec<MessagePart> = []
+    let names: Vec<str> = []
+
+    if !msg.selectors.is_empty() {
+        let chosen = select_mf2_variant(locale, msg.selectors.view_of(), msg.variants.view_of(), env.view_of(), args)
+        let vi = 0u64
+        while vi < msg.variants.len() {
+            let v = msg.variants[vi]
+            eval_mf2_pattern(
+                locale, template, raw, v.body_start, v.body_end,
+                env.view_of(), args, vi == chosen, mut parts, mut names,
+            )?
+            vi = vi + 1u64
+        }
+        return parts
+    }
+
+    eval_mf2_pattern(
+        locale, template, raw, msg.pattern_start, msg.pattern_end,
+        env.view_of(), args, true, mut parts, mut names,
+    )?
+    parts
+}
+
+/// Formats a Unicode MessageFormat 2.0 template into a sealed, XSS-safe `html.Html` value,
+/// rendering allowlisted inline markup safely and HTML-escaping all text and interpolated values.
+pub fn format_mf2_html(locale: Locale, template: str, args: [ArgEntry]) -> html.Html fails { Error } {
+    let parts = format_mf2_parts(locale, template, args)?
+    parts_to_html(parts.view_of())
+}
+
+/// Validates an MF2 template strictly and returns sorted, deduplicated external placeholder names.
+priv fn validate_and_extract_mf2(template: str) -> Vec<str> fails { Error } {
+    let msg = parse_mf2_message(template)?
+    let raw: [u8] = template
+    let locals: Vec<str> = []
+    let names: Vec<str> = []
+    let empty_env: Vec<Mf2Binding> = []
+    let empty_args: Vec<ArgEntry> = []
+    let dummy_parts: Vec<MessagePart> = []
+    let fallback_loc = Locale { language: "en", script: .None, r#region: .None, variants: [] }
+
+    for d in msg.decls {
+        collect_expr_external_vars(d.expr, locals.view_of(), mut names)
+        if d.is_local { locals.push(d.name.clone()) }
+    }
+    for sel in msg.selectors {
+        if !locals.contains(sel) { names.push(sel.clone()) }
+    }
+
+    if !msg.selectors.is_empty() {
+        for v in msg.variants {
+            let v_names: Vec<str> = []
+            eval_mf2_pattern(
+                fallback_loc, template, raw, v.body_start, v.body_end,
+                empty_env.view_of(), empty_args.view_of(), false, mut dummy_parts, mut v_names,
+            )?
+            for vn in v_names {
+                if !locals.contains(vn) { names.push(vn.clone()) }
+            }
+        }
+    } else {
+        let p_names: Vec<str> = []
+        eval_mf2_pattern(
+            fallback_loc, template, raw, msg.pattern_start, msg.pattern_end,
+            empty_env.view_of(), empty_args.view_of(), false, mut dummy_parts, mut p_names,
+        )?
+        for pn in p_names {
+            if !locals.contains(pn) { names.push(pn.clone()) }
+        }
+    }
+
+    names.sort()
+    dedup_sorted_strings(names)
+}
+
+/// Extracts plural branch coverage specs from an MF2 `.match` message for `CatalogAudit`.
+/// Multi-selector aware: checks every catch-all context `(..., *, ...)` so shadowed
+/// fallback branches (e.g. `female *` shadowing `* few` / `* many`) are flagged accurately.
+priv fn extract_mf2_plural_specs(template: str) -> Vec<PluralSpec> fails { Error } {
+    let msg = parse_mf2_message(template)?
+    let specs: Vec<PluralSpec> = []
+    if msg.selectors.is_empty() { return specs }
+    let si = 0u64
+    while si < msg.selectors.len() {
+        let sel_name = msg.selectors[si]
+        let (is_plural, is_ordinal) = classify_mf2_selector_decl(sel_name, msg.decls.view_of(), msg.variants.view_of(), si)
+        if is_plural {
+            for v in msg.variants {
+                if si < v.keys.len() && is_catchall_key(v.keys[si], v.key_quoted[si]) {
+                    let present: Vec<PluralCategory> = [.Other]
+                    for u in msg.variants {
+                        if variant_covers_context(v, u, si) && !is_catchall_key(u.keys[si], u.key_quoted[si]) {
+                            if parse_plural_category_exact(u.keys[si]) is .Some(cat) {
+                                if !present.contains(cat) { present.push(cat) }
+                            }
+                        }
+                    }
+                    specs.push(PluralSpec { var_name: sel_name.clone(), ordinal: is_ordinal, present: move present })
+                }
+            }
+        }
+        si = si + 1u64
+    }
+    specs
+}
+
+priv fn variant_covers_context(base: Mf2Variant, cand: Mf2Variant, sel_idx: u64) -> bool {
+    if base.keys.len() != cand.keys.len() { return false }
+    let j = 0u64
+    while j < base.keys.len() {
+        if j != sel_idx {
+            let b_star = is_catchall_key(base.keys[j], base.key_quoted[j])
+            let c_star = is_catchall_key(cand.keys[j], cand.key_quoted[j])
+            let exact_same = cand.keys[j] == base.keys[j] && c_star == b_star
+            if j < sel_idx {
+                if !exact_same { return false }
+            } else {
+                if !c_star && !exact_same { return false }
+            }
+        }
+        j = j + 1u64
+    }
+    true
+}
+
+priv fn classify_mf2_selector_decl(
+    sel_name: str,
+    decls: [Mf2Decl],
+    variants: [Mf2Variant],
+    sel_idx: u64,
+) -> (bool, bool) {
+    let cur_name = sel_name.clone()
+    let hops = 0u64
+    while hops < MAX_MF2_DECLS {
+        let found = false
+        let i = 0u64
+        while i < decls.len() {
+            if decls[i].name == cur_name {
+                found = true
+                let f = decls[i].expr.func
+                if f.is_none() {
+                    if decls[i].expr.operand is .Var(next_var) {
+                        if next_var != cur_name {
+                            cur_name = next_var.clone()
+                            break
+                        }
+                        found = false
+                        break
+                    }
+                    return (false, false)
+                }
+                let opts = decls[i].expr.options.view_of()
+                if has_static_option_eq(opts, "select", "exact") { return (false, false) }
+                let ord = f == .Some("ordinal") || has_static_option_eq(opts, "select", "ordinal")
+                if is_numeric_mf2_selector_func(f) { return (true, ord) }
+                if f == .Some("string") { return (false, false) }
+                return (false, false)
+            }
+            i = i + 1u64
+        }
+        if !found { break }
+        hops = hops + 1u64
+    }
+    for v in variants {
+        if sel_idx < v.keys.len() && !is_catchall_key(v.keys[sel_idx], v.key_quoted[sel_idx]) {
+            match v.keys[sel_idx] {
+                "zero" | "one" | "two" | "few" | "many" => return (true, false)
+                _ => ()
+            }
+        }
+    }
+    (false, false)
+}
+
+priv struct Mf2Binding {
+    name: str
+    is_local: bool
+    raw_arg: Option<MessageArg>
+    formatted: str
+    func: Option<str>
+    options: Vec<Mf2Option>
+}
+
+priv fn eval_mf2_decls(locale: Locale, decls: [Mf2Decl], args: [ArgEntry]) -> Vec<Mf2Binding> {
+    let env: Vec<Mf2Binding> = []
+    for d in decls {
+        let raw_arg = resolve_expr_raw_arg(d.expr.operand, env.view_of(), args)
+        let formatted = format_mf2_expr(locale, d.expr, env.view_of(), args)
+        let eff_func = d.expr.func.clone()
+        let eff_opts = d.expr.options.clone()
+        if eff_func.is_none() {
+            if d.expr.operand is .Var(vn) {
+                if lookup_binding(vn, env.view_of()) is .Some(prev) {
+                    eff_func = prev.func.clone()
+                    eff_opts = prev.options.clone()
+                }
+            }
+        }
+        env.push(Mf2Binding {
+            name: d.name.clone()
+            is_local: d.is_local
+            raw_arg: move raw_arg
+            formatted: move formatted
+            func: move eff_func
+            options: move eff_opts
+        })
+    }
+    env
+}
+
+priv fn lookup_binding(name: str, env: [Mf2Binding]) -> Option<Mf2Binding> {
+    let i = 0u64
+    while i < env.len() {
+        if env[i].name == name { return .Some(env[i].clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn select_mf2_variant(
+    locale: Locale,
+    selectors: [str],
+    variants: [Mf2Variant],
+    env: [Mf2Binding],
+    args: [ArgEntry],
+) -> u64 {
+    let best_idx = 0u64
+    let best_ranks: Vec<u8> = []
+    let found_any = false
+    let vi = 0u64
+    while vi < variants.len() {
+        let v = variants[vi]
+        let ranks: Vec<u8> = []
+        let matched = true
+        let si = 0u64
+        while si < selectors.len() {
+            let r = score_selector_key(locale, selectors[si], v.keys[si], v.key_quoted[si], env, args)
+            if r == 0u8 { matched = false; break }
+            ranks.push(r)
+            si = si + 1u64
+        }
+        if matched && (!found_any || ranks_greater(ranks.view_of(), best_ranks.view_of())) {
+            found_any = true
+            best_idx = vi
+            best_ranks = move ranks
+        }
+        vi = vi + 1u64
+    }
+    best_idx
+}
+
+priv fn ranks_greater(a: [u8], b: [u8]) -> bool {
+    let i = 0u64
+    while i < a.len() && i < b.len() {
+        if a[i] > b[i] { return true }
+        if a[i] < b[i] { return false }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn parse_plural_category_exact(s: str) -> Option<PluralCategory> {
+    match s {
+        "zero" => .Some(.Zero), "one" => .Some(.One), "two" => .Some(.Two)
+        "few" => .Some(.Few), "many" => .Some(.Many), "other" => .Some(.Other)
+        _ => .None
+    }
+}
+
+priv fn is_numeric_mf2_selector_func(func: Option<str>) -> bool {
+    match func {
+        .Some("number") | .Some("integer") | .Some("decimal") | .Some("ordinal") | .Some("compact") | .Some("percent") | .Some("currency") | .Some("bytes") => true
+        _ => false
+    }
+}
+
+priv fn score_selector_key(
+    locale: Locale,
+    sel_name: str,
+    key: str,
+    quoted: bool,
+    env: [Mf2Binding],
+    args: [ArgEntry],
+) -> u8 {
+    if is_catchall_key(key, quoted) { return 1u8 }
+    let binding = lookup_binding(sel_name, env)
+    let raw_arg = match binding {
+        .Some(b) => b.raw_arg.clone()
+        .None => lookup_arg(sel_name, args)
+    }
+    if raw_arg.is_none() { return 0u8 }
+    let sel_func: Option<str> = match binding {
+        .Some(b) => b.func.clone()
+        .None => .None
+    }
+    let sel_opts: Vec<Mf2Option> = match binding {
+        .Some(b) => b.options.clone()
+        .None => []
+    }
+    let is_ord = sel_func == .Some("ordinal") || has_option_eq(sel_opts.view_of(), "select", "ordinal", env, args)
+    let is_num = if is_numeric_mf2_selector_func(sel_func) { true } else if sel_func == .Some("string") { false } else { is_numeric_arg(raw_arg) }
+
+    if is_num {
+        let .Some((dec, op)) = selector_decimal_and_operands(locale, raw_arg, sel_func, sel_opts.view_of(), env, args) else {
+            return 0u8
+        }
+        let key_dec: Option<decimal.Decimal> = try decimal.Decimal.parse(key)
+        if key_dec == .Some(dec) { return 3u8 }
+        if !has_option_eq(sel_opts.view_of(), "select", "exact", env, args) {
+            if parse_plural_category_exact(key) is .Some(want_cat) {
+                let got_cat = if is_ord { plural_ordinal(locale, op) } else { plural_cardinal(locale, op) }
+                if got_cat == want_cat { return 2u8 }
+            }
+        }
+        return 0u8
+    }
+
+    let val_str = match binding {
+        .Some(b) => if b.is_local { b.formatted.clone() } else { arg_to_raw_str(raw_arg) }
+        .None => arg_to_raw_str(raw_arg)
+    }
+    if val_str == key { 3u8 } else { 0u8 }
+}
+
+priv fn eval_mf2_pattern(
+    locale: Locale,
+    src: str,
+    raw: [u8],
+    start: u64,
+    end: u64,
+    env: [Mf2Binding],
+    args: [ArgEntry],
+    emit: bool,
+    mut parts: Vec<MessagePart>,
+    mut names: Vec<str>,
+) -> () fails { Error } {
+    let i = start
+    let lit_start = start
+    let tag_stack: Vec<str> = []
+
+    while i < end {
+        let b = raw[i]
+        if b == 92u8 {
+            if i + 1u64 >= end { fail Error.InvalidTemplate { at: i, detail: "dangling backslash escape in MF2 pattern" } }
+            let next = raw[i + 1u64]
+            if next != 92u8 && next != 123u8 && next != 125u8 && next != 124u8 {
+                fail Error.InvalidTemplate { at: i, detail: "invalid MF2 escape sequence" }
+            }
+            if emit && i > lit_start { push_text_part(mut parts, src[lit_start..i].clone()) }
+            if emit {
+                let ch_arr = [next]
+                push_text_part(mut parts, (try std.text.from_utf8_slice(ch_arr)).ok() ?? "")
+            }
+            i = i + 2u64
+            lit_start = i
+            continue
+        }
+        if b == 125u8 { fail Error.InvalidTemplate { at: i, detail: "unmatched '}' in MF2 pattern" } }
+        if b == 123u8 {
+            if emit && i > lit_start { push_text_part(mut parts, src[lit_start..i].clone()) }
+            let after_ws = skip_ws(raw, i + 1u64, end)
+            if after_ws >= end { fail Error.InvalidTemplate { at: i, detail: "unclosed '{' in MF2 pattern" } }
+            if raw[after_ws] == 35u8 {
+                let (mname, mattrs, standalone, after_tag) = parse_mf2_open_markup(
+                    src, raw, after_ws, end, env, args, emit, mut names,
+                )?
+                if standalone {
+                    if emit { parts.push(.StandaloneTag { name: move mname, attrs: move mattrs }) }
+                } else {
+                    if tag_stack.len() >= MAX_TEMPLATE_DEPTH {
+                        fail Error.TemplateDepthExceeded { max_depth: MAX_TEMPLATE_DEPTH }
+                    }
+                    tag_stack.push(mname.clone())
+                    if emit { parts.push(.OpenTag { name: move mname, attrs: move mattrs }) }
+                }
+                i = after_tag
+                lit_start = i
+                continue
+            }
+            if raw[after_ws] == 47u8 {
+                let (cname, after_tag) = parse_mf2_close_markup(src, raw, after_ws, end)?
+                if tag_stack.is_empty() || tag_stack[tag_stack.len() - 1u64] != cname {
+                    fail Error.InvalidTemplate { at: i, detail: "mismatched closing markup tag '{/$cname}'" }
+                }
+                let _ = (try tag_stack.pop()).ok()
+                if emit { parts.push(.CloseTag { name: move cname }) }
+                i = after_tag
+                lit_start = i
+                continue
+            }
+            let (expr, after_expr) = parse_mf2_expr(src, raw, i, end)?
+            collect_expr_external_vars(expr, [], mut names)
+            if emit {
+                let text = format_mf2_expr(locale, expr, env, args)
+                push_text_part(mut parts, text)
+            }
+            i = after_expr
+            lit_start = i
+            continue
+        }
+        i = i + 1u64
+    }
+
+    if !tag_stack.is_empty() { fail Error.InvalidTemplate { at: end, detail: "unclosed inline markup tag" } }
+    if emit && end > lit_start { push_text_part(mut parts, src[lit_start..end].clone()) }
+    ()
+}
+
+priv fn parse_mf2_open_markup(
+    src: str,
+    raw: [u8],
+    hash_pos: u64,
+    limit: u64,
+    env: [Mf2Binding],
+    args: [ArgEntry],
+    emit: bool,
+    mut names: Vec<str>,
+) -> (str, Vec<TagAttr>, bool, u64) fails { Error } {
+    let ns = hash_pos + 1u64
+    let i = ns
+    while i < limit && is_ident_byte(raw[i], i == ns) { i = i + 1u64 }
+    if i == ns || i - ns > 48u64 {
+        fail Error.InvalidTemplate { at: hash_pos, detail: "expected markup tag name after '#'" }
+    }
+    let name = src[ns..i].clone()
+    let prev_end = i
+    let pos = skip_ws(raw, i, limit)
+    let attrs: Vec<TagAttr> = []
+    let seen_names: Vec<str> = []
+    let standalone = false
+
+    while pos < limit && raw[pos] != 125u8 {
+        if raw[pos] == 47u8 {
+            standalone = true
+            pos = skip_ws(raw, pos + 1u64, limit)
+            break
+        }
+        if pos == prev_end {
+            fail Error.InvalidTemplate { at: pos, detail: "expected whitespace before markup attribute" }
+        }
+        if seen_names.len() >= 16u64 {
+            fail Error.InvalidTemplate { at: pos, detail: "too many attributes on markup tag" }
+        }
+        let (opt, after_opt) = parse_mf2_option(src, raw, pos, limit)?
+        if seen_names.contains(opt.name) {
+            fail Error.InvalidTemplate { at: pos, detail: "duplicate markup attribute name" }
+        }
+        seen_names.push(opt.name.clone())
+        if opt.is_var { names.push(opt.value.clone()) }
+        if emit {
+            let resolved = resolve_option_str(opt, env, args)
+            attrs.push(TagAttr { name: move opt.name, value: move resolved })
+        }
+        prev_end = after_opt
+        pos = skip_ws(raw, after_opt, limit)
+    }
+
+    if pos >= limit || raw[pos] != 125u8 {
+        fail Error.InvalidTemplate { at: pos, detail: "expected '}' closing markup tag" }
+    }
+    (move name, move attrs, standalone, pos + 1u64)
+}
+
+priv fn parse_mf2_close_markup(src: str, raw: [u8], slash_pos: u64, limit: u64) -> (str, u64) fails { Error } {
+    let ns = slash_pos + 1u64
+    let i = ns
+    while i < limit && is_ident_byte(raw[i], i == ns) { i = i + 1u64 }
+    if i == ns || i - ns > 48u64 {
+        fail Error.InvalidTemplate { at: slash_pos, detail: "expected markup tag name after '/'" }
+    }
+    let name = src[ns..i].clone()
+    let pos = skip_ws(raw, i, limit)
+    if pos >= limit || raw[pos] != 125u8 {
+        fail Error.InvalidTemplate { at: pos, detail: "expected '}' closing markup end tag" }
+    }
+    (move name, pos + 1u64)
+}

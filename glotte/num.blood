@@ -10,6 +10,12 @@ namespace glotte.num
     Unit,
 }
 
+/// Rendering style for a currency amount expressed in minor units.
+@derive(Copy, std.Eq) pub enum CurrencyStyle {
+    Standard,
+    Accounting,
+}
+
 /// When to insert group separators in the integer part.
 @derive(Copy, std.Eq) pub enum Grouping {
     Auto,
@@ -178,6 +184,205 @@ pub fn format_unit(
     format(d, loc, with_unit(o, unit_id), mut out)
 }
 
+priv fn emit_marker_text(pat: str, sym: str, mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    let n = pat.len()
+    while i < n {
+        if i + 1 < n && pat.byte(i) == 0xC2 && pat.byte(i + 1) == 0xA4 {
+            out.push_str(sym)
+            i += 2
+        } else {
+            out.push_byte(pat.byte(i))
+            i += 1
+        }
+    }
+}
+
+priv fn emit_currency_standard(
+    v: decimal.Decimal,
+    li: u64,
+    row: u64,
+    o: NumberOptions,
+    sym: str,
+    negative: bool,
+    mut out: std.bytes.Bytes,
+) {
+    if negative {
+        out.push_str(glotte.data.num.minus_sign(row))
+    }
+    out.push_str(glotte.data.num.currency_prefix(li))
+    let before = glotte.data.num.currency_code_before(li)
+    if before {
+        out.push_str(sym)
+    }
+    let ok = emit_number_body(v, li, row, o, o.min_fraction, o.max_fraction, mut out)
+    if !ok {
+        let arab = glotte.data.num.digits_index(row) == 1
+        push_int_digit('0', arab, mut out)
+    }
+    out.push_str(glotte.data.num.currency_suffix(li))
+    if !before {
+        out.push_str(sym)
+    }
+}
+
+/// Format a signed amount given in the currency's minor unit, zero-alloc.
+pub fn format_currency_minor(
+    minor: i64,
+    currency: str,
+    loc: glotte.locale.Locale,
+    style: CurrencyStyle,
+    mut out: std.bytes.Bytes,
+) {
+    let li = locale_of(loc)
+    let row = glotte.data.num.system_row(li, true)
+    let ci = glotte.data.num.currency_lookup(currency)
+    let digits = glotte.data.num.currency_digits(ci)
+    let sym0 = glotte.data.num.currency_symbol_for(ci, li)
+    let sym = if sym0.is_empty() { currency } else { sym0 }
+    let negative = minor < 0
+    let mag = if negative {
+        let x: i64 = -(minor + 1)
+        x.to_u64() + 1
+    } else {
+        minor.to_u64()
+    }
+    let v = scale_down(decimal.Decimal.from_u64(mag), digits)
+    let d8 = digits.to_u8()
+    let o = NumberOptions {
+        style: .Currency,
+        min_fraction: d8,
+        max_fraction: d8,
+    }
+    if negative && style == .Accounting {
+        if glotte.data.num.accounting_has(li) {
+            emit_marker_text(glotte.data.num.accounting_prefix(li), sym, mut out)
+            let ok = emit_number_body(v, li, row, o, d8, d8, mut out)
+            if !ok {
+                let arab = glotte.data.num.digits_index(row) == 1
+                push_int_digit('0', arab, mut out)
+            }
+            emit_marker_text(glotte.data.num.accounting_suffix(li), sym, mut out)
+        } else {
+            out.push_byte('(')
+            emit_currency_standard(v, li, row, o, sym, false, mut out)
+            out.push_byte(')')
+        }
+        return
+    }
+    emit_currency_standard(v, li, row, o, sym, negative, mut out)
+}
+
+priv fn emit_space_prefix(s: str, mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    let n = s.len()
+    let done = false
+    while i < n && !done {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' {
+            out.push_byte(b)
+            i += 1
+        } else if b == 0xC2 && i + 1 < n && s.byte(i + 1) == 0xA0 {
+            out.push_byte(0xC2)
+            out.push_byte(0xA0)
+            i += 2
+        } else if b == 0xE2 && i + 2 < n && s.byte(i + 1) == 0x80 && s.byte(i + 2) == 0xAF {
+            out.push_byte(0xE2)
+            out.push_byte(0x80)
+            out.push_byte(0xAF)
+            i += 3
+        } else {
+            done = true
+        }
+    }
+}
+
+/// Format a byte count with SI (1000) or IEC (1024) scaling, zero-alloc.
+pub fn format_bytes(value: u64, loc: glotte.locale.Locale, binary: bool, mut out: std.bytes.Bytes) {
+    let li = locale_of(loc)
+    let row = glotte.data.num.system_row(li, true)
+    let base: u64 = if binary { 1024 } else { 1000 }
+    let exp: u64 = 0
+    let div: u64 = 1
+    while exp < 6 && value / div >= base {
+        div = div * base
+        exp += 1
+    }
+    let scaled = if exp == 0 {
+        decimal.Decimal.from_u64(value)
+    } else if !binary {
+        decimal.Decimal.from_parts(value, 0, false, (3 * exp).to_u8()) catch {
+            _ => decimal.Decimal.from_u64(value)
+        }
+    } else {
+        decimal.Decimal.from_u64(value).checked_div(decimal.Decimal.from_u64(div)) catch {
+            _ => decimal.Decimal.from_u64(value)
+        }
+    }
+    if exp == 0 {
+        let o = NumberOptions { min_fraction: 0, max_fraction: 0 }
+        let cat = glotte.plural.category_index(glotte.plural.category_u64(loc, value, .Cardinal)).to_u64()
+        let pat = glotte.data.num.unit_pattern(glotte.data.num.unit_lookup("digital-byte"), li, true, cat)
+        out.push_str(pat.prefix)
+        let ok = emit_number_body(scaled, li, row, o, 0, 0, mut out)
+        if !ok {
+            let arab = glotte.data.num.digits_index(row) == 1
+            push_int_digit('0', arab, mut out)
+        }
+        out.push_str(pat.suffix)
+        return
+    }
+    if !binary && exp <= 5 {
+        let uid = if exp == 1 {
+            "digital-kilobyte"
+        } else if exp == 2 {
+            "digital-megabyte"
+        } else if exp == 3 {
+            "digital-gigabyte"
+        } else if exp == 4 {
+            "digital-terabyte"
+        } else {
+            "digital-petabyte"
+        }
+        let o = NumberOptions {
+            min_fraction: 0,
+            max_fraction: 2,
+            unit: glotte.data.num.unit_lookup(uid),
+            unit_long: false,
+        }
+        emit_unit(scaled, li, row, loc, o, 0, 2, mut out)
+        return
+    }
+    let label = if binary {
+        if exp == 1 {
+            "KiB"
+        } else if exp == 2 {
+            "MiB"
+        } else if exp == 3 {
+            "GiB"
+        } else if exp == 4 {
+            "TiB"
+        } else if exp == 5 {
+            "PiB"
+        } else {
+            "EiB"
+        }
+    } else {
+        "EB"
+    }
+    let o = NumberOptions { min_fraction: 0, max_fraction: 2 }
+    let cat = glotte.plural.category_index(glotte.plural.category(loc, scaled, .Cardinal)).to_u64()
+    let pat = glotte.data.num.unit_pattern(glotte.data.num.unit_lookup("digital-kilobyte"), li, false, cat)
+    out.push_str(pat.prefix)
+    let ok = emit_number_body(scaled, li, row, o, 0, 2, mut out)
+    if !ok {
+        let arab = glotte.data.num.digits_index(row) == 1
+        push_int_digit('0', arab, mut out)
+    }
+    emit_space_prefix(pat.suffix, mut out)
+    out.push_str(label)
+}
+
 priv fn locale_of(loc: glotte.locale.Locale) -> u64 {
     if loc.len >= 2 {
         glotte.data.num.locale_index(loc.buf[0], loc.buf[1])
@@ -248,11 +453,45 @@ priv fn emit_suffix(li: u64, row: u64, o: NumberOptions, mut out: std.bytes.Byte
     }
 }
 
-priv fn push_int_digit(row: u64, b: u8, arab: bool, mut out: std.bytes.Bytes) {
+priv fn push_int_digit(b: u8, arab: bool, mut out: std.bytes.Bytes) {
     if arab {
-        out.push_str(glotte.data.num.digit(row, b - '0'))
+        out.push_byte(0xD9)
+        out.push_byte(0xA0 + (b - '0'))
     } else {
         out.push_byte(b)
+    }
+}
+
+priv fn emit_latn_digits(
+    buf: [u8],
+    start: u64,
+    count: u64,
+    grouped: bool,
+    p: u64,
+    s: u64,
+    group_s: str,
+    mut out: std.bytes.Bytes,
+) {
+    if !grouped {
+        out.push_bytes(buf[start..start + count])
+        return
+    }
+    let ss = if s == 0 { p } else { s }
+    let off = start
+    let left = count
+    while left > 0 {
+        let chunk = if left > p {
+            let b = p + ((left - 1 - p) / ss) * ss
+            left - b
+        } else {
+            left
+        }
+        out.push_bytes(buf[off..off + chunk])
+        off += chunk
+        left -= chunk
+        if left > 0 {
+            out.push_str(group_s)
+        }
     }
 }
 
@@ -265,34 +504,40 @@ priv fn emit_uint_decimal(
     mut out: std.bytes.Bytes,
 ) {
     let tmp: [u8; 20] = [0u8; 20]
-    let count: u64 = 0
+    let pos: u64 = 20
     if mag == 0 {
-        tmp[0] = '0'
-        count = 1
+        pos = 19
+        tmp[19] = '0'
     } else {
         let x = mag
         while x > 0 {
-            tmp[count] = '0' + (x % 10).to_u8()
+            pos -= 1
+            tmp[pos] = '0' + (x % 10).to_u8()
             x = x / 10
-            count += 1
         }
     }
+    let count = 20 - pos
     if negative {
         out.push_str(glotte.data.num.minus_sign(row))
     }
-    let arab = glotte.data.num.digits_index(row) == 1
-    let p = glotte.data.num.group_primary(li)
-    let s = glotte.data.num.group_secondary(li)
-    let mgd = glotte.data.num.min_grouping_digits(li)
+    let gp = glotte.data.num.group_params(li)
+    let p = gp >> 16
+    let s = (gp >> 8) & 255
+    let mgd = gp & 255
     let grouped = grouping_enabled(o, count, p, mgd)
-    let gi: u64 = 0
-    while gi < count {
-        if grouped && gi > 0 && group_boundary(count - gi, p, s) {
-            out.push_str(glotte.data.num.group_sep(row))
+    if glotte.data.num.digits_index(row) == 1 {
+        let group_s = glotte.data.num.group_sep(row)
+        let gi: u64 = 0
+        while gi < count {
+            if grouped && gi > 0 && group_boundary(count - gi, p, s) {
+                out.push_str(group_s)
+            }
+            push_int_digit(tmp[pos + gi], true, mut out)
+            gi += 1
         }
-        push_int_digit(row, tmp[count - 1 - gi], arab, mut out)
-        gi += 1
+        return
     }
+    emit_latn_digits(tmp, pos, count, grouped, p, s, glotte.data.num.group_sep(row), mut out)
 }
 
 priv fn int_digit_count(buf: [u8], n: u64) -> u64 {
@@ -471,6 +716,110 @@ priv fn emit_unit(
     out.push_str(pat.suffix)
 }
 
+priv fn emit_number_body(
+    v: decimal.Decimal,
+    li: u64,
+    row: u64,
+    o: NumberOptions,
+    min_f: u8,
+    max_f: u8,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let arab = glotte.data.num.digits_index(row) == 1
+    let buf: [u8; 64] = [0u8; 64]
+    let scale = decimal.Decimal.scale(v)
+    let exact = scale <= max_f
+    let n = if exact {
+        decimal.Decimal.format_into(v, mut buf) catch {
+            _ => return false
+        }
+    } else {
+        decimal.Decimal.format_fixed_into(v, max_f, o.rounding, mut buf) catch {
+            _ => return false
+        }
+    }
+    let start: u64 = if n > 0 && buf[0] == '-' { 1 } else { 0 }
+    let raw_frac: u64 = if exact { scale.to_u64() } else { max_f.to_u64() }
+    let dot_pos: u64 = 0
+    let has_dot: bool = false
+    if raw_frac > 0 && n > raw_frac {
+        let cand = n - raw_frac - 1
+        if cand >= start && buf[cand] == '.' {
+            dot_pos = cand
+            has_dot = true
+        }
+    }
+    if raw_frac > 0 && !has_dot {
+        let i0: u64 = start
+        while i0 < n && !has_dot {
+            if buf[i0] == '.' {
+                dot_pos = i0
+                has_dot = true
+            }
+            i0 += 1
+        }
+    }
+    let int_len = if has_dot { dot_pos - start } else { n - start }
+    let frac_start = if has_dot { dot_pos + 1 } else { n }
+    let frac_len = if has_dot { n - frac_start } else { 0 }
+    let min_u = min_f.to_u64()
+    while frac_len > min_u && buf[frac_start + frac_len - 1] == '0' {
+        frac_len -= 1
+    }
+    let pad = if frac_len < min_u { min_u - frac_len } else { 0 }
+    if int_len == 0 {
+        if arab {
+            push_int_digit('0', true, mut out)
+        } else {
+            out.push_byte('0')
+        }
+    } else {
+        let gp = glotte.data.num.group_params(li)
+        let p = gp >> 16
+        let s = (gp >> 8) & 255
+        let mgd = gp & 255
+        let grouped = grouping_enabled(o, int_len, p, mgd)
+        let group_s = glotte.data.num.group_sep(row)
+        if arab {
+            let gi: u64 = 0
+            while gi < int_len {
+                if grouped && gi > 0 && group_boundary(int_len - gi, p, s) {
+                    out.push_str(group_s)
+                }
+                push_int_digit(buf[start + gi], true, mut out)
+                gi += 1
+            }
+        } else {
+            emit_latn_digits(buf, start, int_len, grouped, p, s, group_s, mut out)
+        }
+    }
+    if frac_len > 0 || pad > 0 {
+        out.push_str(glotte.data.num.decimal_sep(row))
+        if arab {
+            let fi: u64 = 0
+            while fi < frac_len {
+                push_int_digit(buf[frac_start + fi], true, mut out)
+                fi += 1
+            }
+            let zi: u64 = 0
+            while zi < pad {
+                push_int_digit('0', true, mut out)
+                zi += 1
+            }
+        } else {
+            if frac_len > 0 {
+                out.push_bytes(buf[frac_start..frac_start + frac_len])
+            }
+            let zi: u64 = 0
+            while zi < pad {
+                out.push_byte('0')
+                zi += 1
+            }
+        }
+    }
+    true
+}
+
 priv fn emit_fixed(
     v: decimal.Decimal,
     li: u64,
@@ -482,67 +831,11 @@ priv fn emit_fixed(
 ) {
     let zero = v.is_zero()
     let negative = v.is_negative() && !zero
-    let arab = glotte.data.num.digits_index(row) == 1
-    let buf: [u8; 64] = [0u8; 64]
-    let n = decimal.Decimal.format_fixed_into(v, max_f, o.rounding, mut buf) catch {
-        _ => {
-            emit_sign_and_prefix(li, row, o, negative, mut out)
-            push_int_digit(row, '0', arab, mut out)
-            emit_suffix(li, row, o, mut out)
-            return
-        }
-    }
-    let start: u64 = if n > 0 && buf[0] == '-' { 1 } else { 0 }
-    let dot_pos: u64 = 0
-    let has_dot: bool = false
-    let i0: u64 = start
-    while i0 < n {
-        if buf[i0] == '.' {
-            dot_pos = i0
-            has_dot = true
-            break
-        }
-        i0 += 1
-    }
-    let int_len = if has_dot {
-        dot_pos - start
-    } else {
-        n - start
-    }
-    let frac_len = if has_dot { n - dot_pos - 1 } else { 0 }
-    let frac_start = if has_dot { dot_pos + 1 } else { n }
-    while frac_len > min_f.to_u64() && frac_len > 0 && buf[frac_start + frac_len - 1] == '0' {
-        frac_len -= 1
-    }
-    if int_len == 0 {
-        int_len = 1
-    }
     emit_sign_and_prefix(li, row, o, negative, mut out)
-    let p = glotte.data.num.group_primary(li)
-    let s = glotte.data.num.group_secondary(li)
-    let mgd = glotte.data.num.min_grouping_digits(li)
-    let grouped = grouping_enabled(o, int_len, p, mgd)
-    let group_s = glotte.data.num.group_sep(row)
-    let gi: u64 = 0
-    while gi < int_len {
-        if grouped && gi > 0 && group_boundary(int_len - gi, p, s) {
-            out.push_str(group_s)
-        }
-        let b = if has_dot && gi >= dot_pos - start {
-            '0'
-        } else {
-            buf[start + gi]
-        }
-        push_int_digit(row, b, arab, mut out)
-        gi += 1
-    }
-    if frac_len > 0 {
-        out.push_str(glotte.data.num.decimal_sep(row))
-        let fi: u64 = 0
-        while fi < frac_len {
-            push_int_digit(row, buf[frac_start + fi], arab, mut out)
-            fi += 1
-        }
+    let ok = emit_number_body(v, li, row, o, min_f, max_f, mut out)
+    if !ok {
+        let arab = glotte.data.num.digits_index(row) == 1
+        push_int_digit('0', arab, mut out)
     }
     emit_suffix(li, row, o, mut out)
 }

@@ -49,3 +49,37 @@ pub fn bench_msg_render_select(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+pub fn bench_msg_render_html(mut b: std.perf.Bencher) -> u64 {
+    let en = locale_of("en")
+    let plan = glotte.msg.compile(r"{#bold}Hello{/bold}, {$who}! <tag> & more")
+    let args: [glotte.msg.Arg] = [glotte.msg.Arg { name: "who", value: .Str("Ada") }]
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    let acc: u64 = 0u64
+    while b.step() {
+        out.clear()
+        let e = glotte.msg.render_html(plan, args, en, mut out)
+        acc = acc.wrapping_add(out.len())
+        if e is .Some(_) {
+            acc = acc.wrapping_add(1)
+        }
+    }
+    acc
+}
+
+pub fn bench_msg_render_parts(mut b: std.perf.Bencher) -> u64 {
+    let en = locale_of("en")
+    let plan = glotte.msg.compile(r"{#bold}Hello{/bold}, {$who}! <tag> & more")
+    let args: [glotte.msg.Arg] = [glotte.msg.Arg { name: "who", value: .Str("Ada") }]
+    let parts: Vec<glotte.msg.Part> = []
+    let acc: u64 = 0u64
+    while b.step() {
+        parts.clear()
+        let e = glotte.msg.render_parts(plan, args, en, mut parts)
+        acc = acc.wrapping_add(parts.len())
+        if e is .Some(_) {
+            acc = acc.wrapping_add(1)
+        }
+    }
+    acc
+}

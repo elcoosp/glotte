@@ -18,6 +18,8 @@ priv struct Tok {
 priv struct RuleRec {
     cat: u8,
     bytes: Vec<u8>,
+    cond: str,
+    mods: Vec<u64>,
 }
 
 priv struct RuleSet {
@@ -26,6 +28,9 @@ priv struct RuleSet {
     program: Vec<u8>,
     mask: u32,
     rules: u64,
+    conds: Vec<str>,
+    cats: Vec<u8>,
+    mods: Vec<u64>,
 }
 
 priv fn is_digit(b: u8) -> bool {
@@ -321,6 +326,248 @@ priv fn compile_rule(text: str) -> Vec<u8> fails { glotte.gen.Error } {
     out
 }
 
+priv fn fast_val(
+    opid: i8,
+    has_mod: bool,
+    divisor: u64,
+    mut mods: Vec<u64>,
+) -> (str, bool) {
+    if opid == 0 || opid == 1 {
+        if has_mod {
+            if divisor == 0 {
+                return ("0", true)
+            }
+            if !mods.contains(divisor) {
+                mods.push(divisor)
+            }
+            return ("m${divisor}", false)
+        }
+        return ("value", false)
+    }
+    if has_mod && divisor == 0 {
+        return ("0", true)
+    }
+    ("0", false)
+}
+
+priv fn fast_relation(
+    src: str,
+    toks: [Tok],
+    mut pos: u64,
+    mut mods: Vec<u64>,
+) -> (u64, str) fails { glotte.gen.Error } {
+    let neg = false
+    if pos < toks.len() && toks[pos].kind == .Word && tok_is(src, toks[pos], "not") {
+        if pos + 1 < toks.len() && operand_id(src, toks[pos + 1]) >= 0 {
+            neg = true
+            pos += 1
+        }
+    }
+    if pos >= toks.len() {
+        fail .Bad
+    }
+    let opid = operand_id(src, toks[pos])
+    if opid < 0 {
+        fail .Bad
+    }
+    pos += 1
+    let has_mod = false
+    let divisor: u64 = 0
+    if pos < toks.len() && toks[pos].kind == .Sym && tok_is(src, toks[pos], "%") {
+        pos += 1
+        if pos >= toks.len() || toks[pos].kind != .Number {
+            fail .Bad
+        }
+        has_mod = true
+        divisor = toks[pos].num
+        pos += 1
+    }
+    if pos >= toks.len() {
+        fail .Bad
+    }
+    let rel: i8 = -1
+    let t = toks[pos]
+    if t.kind == .Sym {
+        if tok_is(src, t, "=") {
+            rel = 0
+            pos += 1
+        } else if tok_is(src, t, "!=") {
+            rel = 1
+            pos += 1
+        } else {
+            fail .Bad
+        }
+    } else if t.kind == .Word {
+        if tok_is(src, t, "in") {
+            rel = 0
+            pos += 1
+        } else if tok_is(src, t, "within") {
+            rel = 2
+            pos += 1
+        } else if tok_is(src, t, "is") {
+            pos += 1
+            rel = 0
+            if pos < toks.len() && toks[pos].kind == .Word && tok_is(src, toks[pos], "not") {
+                rel = 1
+                pos += 1
+            }
+        } else if tok_is(src, t, "not") {
+            pos += 1
+            if pos >= toks.len() || toks[pos].kind != .Word {
+                fail .Bad
+            }
+            if tok_is(src, toks[pos], "in") {
+                rel = 1
+                pos += 1
+            } else if tok_is(src, toks[pos], "within") {
+                rel = 3
+                pos += 1
+            } else {
+                fail .Bad
+            }
+        } else {
+            fail .Bad
+        }
+    } else {
+        fail .Bad
+    }
+    let lows: Vec<u64> = []
+    let highs: Vec<u64> = []
+    if pos >= toks.len() || toks[pos].kind != .Number {
+        fail .Bad
+    }
+    let more = true
+    while more {
+        if pos >= toks.len() || toks[pos].kind != .Number {
+            fail .Bad
+        }
+        let lo = toks[pos].num
+        pos += 1
+        let hi = lo
+        if pos < toks.len() && toks[pos].kind == .Sym && tok_is(src, toks[pos], "..") {
+            pos += 1
+            if pos >= toks.len() || toks[pos].kind != .Number {
+                fail .Bad
+            }
+            hi = toks[pos].num
+            pos += 1
+        }
+        lows.push(lo)
+        highs.push(hi)
+        if pos < toks.len() && toks[pos].kind == .Sym && tok_is(src, toks[pos], ",") {
+            pos += 1
+        } else {
+            more = false
+        }
+    }
+    let vr = fast_val(opid, has_mod, divisor, mut mods)
+    let val = vr.0
+    let force = vr.1
+    if opid != 0 && opid != 1 {
+        let hit = false
+        let j: u64 = 0
+        while j < lows.len() {
+            if 0 >= lows[j] && 0 <= highs[j] {
+                hit = true
+            }
+            j += 1
+        }
+        let raw = if force {
+            false
+        } else {
+            if rel == 0 || rel == 2 {
+                hit
+            } else {
+                !hit
+            }
+        }
+        let final = if neg { !raw } else { raw }
+        let r = if final { "true" } else { "false" }
+        return (pos, r)
+    }
+    if force {
+        let r = if neg { "true" } else { "false" }
+        return (pos, r)
+    }
+    let found: str = "false"
+    let i: u64 = 0
+    while i < lows.len() {
+        let lo = lows[i]
+        let hi = highs[i]
+        let part = if lo == hi {
+            "${val} == ${lo}"
+        } else {
+            "(${val} >= ${lo} && ${val} <= ${hi})"
+        }
+        if i == 0 {
+            found = part
+        } else {
+            found = "(${found} || ${part})"
+        }
+        i += 1
+    }
+    let positive = rel == 0 || rel == 2
+    let invert = if positive { neg } else { !neg }
+    let expr = if invert { "!(${found})" } else { "(${found})" }
+    (pos, expr)
+}
+
+priv fn fast_and(
+    src: str,
+    toks: [Tok],
+    mut pos: u64,
+    mut mods: Vec<u64>,
+) -> (u64, str) fails { glotte.gen.Error } {
+    let r = fast_relation(src, toks, mut pos, mut mods)?
+    pos = r.0
+    let acc = r.1
+    while pos < toks.len() && toks[pos].kind == .Word && tok_is(src, toks[pos], "and") {
+        pos += 1
+        if pos >= toks.len() {
+            fail .Bad
+        }
+        let rhs = fast_relation(src, toks, mut pos, mut mods)?
+        pos = rhs.0
+        acc = "(${acc} && ${rhs.1})"
+    }
+    (pos, acc)
+}
+
+priv fn fast_or(
+    src: str,
+    toks: [Tok],
+    mut pos: u64,
+    mut mods: Vec<u64>,
+) -> (u64, str) fails { glotte.gen.Error } {
+    let r = fast_and(src, toks, mut pos, mut mods)?
+    pos = r.0
+    let acc = r.1
+    while pos < toks.len() && toks[pos].kind == .Word && tok_is(src, toks[pos], "or") {
+        pos += 1
+        if pos >= toks.len() {
+            fail .Bad
+        }
+        let rhs = fast_and(src, toks, mut pos, mut mods)?
+        pos = rhs.0
+        acc = "(${acc} || ${rhs.1})"
+    }
+    (pos, acc)
+}
+
+priv fn compile_fast_rule(text: str) -> (str, Vec<u64>) fails { glotte.gen.Error } {
+    let toks = lex(text)
+    let mods: Vec<u64> = []
+    if toks.len() == 0 {
+        return ("true", mods)
+    }
+    let pos0: u64 = 0
+    let r = fast_or(text, toks, mut pos0, mut mods)?
+    if r.0 != toks.len() {
+        fail .Bad
+    }
+    (r.1, mods)
+}
+
 priv fn extract_kind(src: str, table_key: str, loc: str) -> Vec<RuleRec> fails { glotte.gen.Error } {
     let bytes = std.bytes.of_str(src)
     let doc = std.json.Cursor.new(bytes)
@@ -346,7 +593,8 @@ priv fn extract_kind(src: str, table_key: str, loc: str) -> Vec<RuleRec> fails {
                 _ => fail .Bad
             }
             let body = compile_rule(text)?
-            out.push(RuleRec { cat: i.to_u8(), bytes: body })
+            let fast = compile_fast_rule(text)?
+            out.push(RuleRec { cat: i.to_u8(), bytes: body, cond: fast.0, mods: fast.1 })
         }
         i += 1
     }
@@ -364,14 +612,33 @@ priv fn collect(
         let recs = extract_kind(src, table_key, loc)?
         let program: Vec<u8> = []
         let mask: u32 = 0
+        let conds: Vec<str> = []
+        let cats: Vec<u8> = []
+        let mods: Vec<u64> = []
         for rec in recs {
             mask = mask | (1 << rec.cat.to_u64()).to_u32()
             program.push(rec.cat)
             for b in rec.bytes {
                 program.push(b)
             }
+            cats.push(rec.cat)
+            conds.push(rec.cond.clone())
+            for d in rec.mods {
+                if !mods.contains(d) {
+                    mods.push(d)
+                }
+            }
         }
-        sets.push(RuleSet { loc: loc.clone(), kind: kind, program: program, mask: mask, rules: recs.len() })
+        sets.push(RuleSet {
+            loc: loc.clone(),
+            kind: kind,
+            program: program,
+            mask: mask,
+            rules: recs.len(),
+            conds: conds,
+            cats: cats,
+            mods: mods,
+        })
     }
 }
 
@@ -403,6 +670,28 @@ priv fn emit_bytes(mut out: std.bytes.Bytes, bytes: [u8]) {
         }
         out.push_u64(bytes[i].to_u64())
         i += 1
+    }
+}
+
+priv fn emit_fast_body(mut out: std.bytes.Bytes, s: RuleSet) {
+    for d in s.mods {
+        out.push_str("                let m${d} = value % ${d}\n")
+    }
+    let i: u64 = 0
+    let stopped = false
+    while i < s.conds.len() && !stopped {
+        let cond = s.conds[i]
+        let cat = s.cats[i]
+        if cond == "true" {
+            out.push_str("                return ${cat}\n")
+            stopped = true
+        } else {
+            out.push_str("                if ${cond} {\n                    return ${cat}\n                }\n")
+        }
+        i += 1
+    }
+    if !stopped {
+        out.push_str("                return 5\n")
     }
 }
 
@@ -490,6 +779,28 @@ pub fn generate(ctx: glotte.gen.Context) -> str needs { std.sys.Fs } fails { glo
     }
     out.push_str("    }\n")
     out.push_str("    BIT_OTHER\n")
+    out.push_str("}\n\n")
+
+    let nloc = locs.len()
+    out.push_str("/// Integer fast path for specialised locales: category index, or 255 when not specialised.\n")
+    out.push_str("pub fn fast_category(code: u64, kind: u8, value: u64) -> u8 {\n")
+    out.push_str("    match code {\n")
+    let li: u64 = 0
+    while li < nloc {
+        let sc = sets[li]
+        let so = sets[nloc + li]
+        let code = sc.loc.byte(0).to_u64() * 256 + sc.loc.byte(1).to_u64()
+        out.push_str("        ${code} => {\n")
+        out.push_str("            if kind == 0 {\n")
+        emit_fast_body(mut out, sc)
+        out.push_str("            } else {\n")
+        emit_fast_body(mut out, so)
+        out.push_str("            }\n")
+        out.push_str("        },\n")
+        li += 1
+    }
+    out.push_str("        _ => 255,\n")
+    out.push_str("    }\n")
     out.push_str("}\n\n")
 
     out.push_str("/// Packed bytecode for a locale language tag and plural kind (compatibility wrapper).\n")

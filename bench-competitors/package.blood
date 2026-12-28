@@ -1,0 +1,12 @@
+Package {
+    name: "bench-competitors"
+    version: "0.1.0"
+    caps: [.Clock]
+    deps: [
+        Dep { name: "glotte", caps: [] }
+        Dep { name: "decimal", source: .Blood, caps: [] }
+        Dep { name: "i18n", source: .Path { path: "vendor/i18n" }, caps: [] }
+        Dep { name: "html", source: .Blood, caps: [] }
+        Dep { name: "parla", source: .Path { path: "../refs/parla-blood/parla" }, caps: [] }
+    ]
+}

@@ -48,3 +48,66 @@ pub fn bench_locale_chain(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+pub fn bench_locale_negotiate_lookup(mut b: std.perf.Bencher) -> u64 {
+    let supported: [glotte.locale.Locale] = [locale_of("en"), locale_of("fr"), locale_of("de"), locale_of("ja"), locale_of("zh"), locale_of("pt")]
+    let acc: u64 = 0u64
+    while b.step() {
+        let picked = glotte.locale.negotiate_lookup("zh-TW;q=0.8, de-AT;q=0.9, en;q=0.2", supported)
+        if picked is .Some(l) {
+            acc = acc.wrapping_add(l.len.to_u64())
+        }
+    }
+    acc
+}
+
+pub fn bench_locale_negotiate_filter(mut b: std.perf.Bencher) -> u64 {
+    let supported: [glotte.locale.Locale] = [locale_of("en"), locale_of("en-GB"), locale_of("fr"), locale_of("de-CH"), locale_of("pt-BR")]
+    let acc: u64 = 0u64
+    while b.step() {
+        let matches = glotte.locale.negotiate_filter("de, en, pt;q=0.5", supported)
+        acc = acc.wrapping_add(matches.len())
+    }
+    acc
+}
+
+pub fn bench_locale_text_direction(mut b: std.perf.Bencher) -> u64 {
+    let ar = locale_of("ar-EG")
+    let en = locale_of("en-US")
+    let acc: u64 = 0u64
+    while b.step() {
+        let a = glotte.locale.text_direction(ar)
+        let e = glotte.locale.text_direction(en)
+        if a is .Rtl {
+            acc = acc.wrapping_add(1)
+        }
+        if e is .Ltr {
+            acc = acc.wrapping_add(1)
+        }
+    }
+    acc
+}
+
+pub fn bench_locale_parse_posix(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let l = glotte.locale.parse_posix("fr_FR.UTF-8@euro") ?? glotte.locale.root()
+        acc = acc.wrapping_add(glotte.locale.to_str(l).len())
+    }
+    acc
+}
+
+
+pub fn bench_locale_negotiate_lookup_wide(mut b: std.perf.Bencher) -> u64 {
+    let supported: [glotte.locale.Locale] = [
+        locale_of("en"), locale_of("es"), locale_of("zh-Hans"), locale_of("hi"), locale_of("fr"),
+        locale_of("de"), locale_of("ja"), locale_of("pt-BR"), locale_of("nl"), locale_of("ko"),
+        locale_of("pl"), locale_of("it"), locale_of("ru"), locale_of("tr"), locale_of("id"),
+    ]
+    let acc: u64 = 0u64
+    while b.step() {
+        let picked = glotte.locale.match_accept("zh-CN,zh;q=0.9,es-MX;q=0.8,en-GB;q=0.7,en;q=0.5", supported)
+        acc = acc.wrapping_add(glotte.locale.language(picked).len())
+    }
+    acc
+}

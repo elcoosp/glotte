@@ -1,0 +1,31 @@
+namespace bench_competitors
+
+pub fn g_loc(tag: str) -> glotte.locale.Locale {
+    glotte.locale.parse(tag) ?? glotte.locale.root()
+}
+
+pub fn i_loc(tag: str) -> i18n.Locale {
+    (try i18n.Locale.parse(tag)).ok() ?? i18n.Locale { language: "en", script: .None, r#region: .None, variants: [] }
+}
+
+pub fn g_category_index(c: glotte.plural.Category) -> u64 {
+    match c {
+        .Zero => 0u64
+        .One => 1u64
+        .Two => 2u64
+        .Few => 3u64
+        .Many => 4u64
+        .Other => 5u64
+    }
+}
+
+pub fn i_category_index(c: i18n.PluralCategory) -> u64 {
+    match c {
+        .Zero => 0u64
+        .One => 1u64
+        .Two => 2u64
+        .Few => 3u64
+        .Many => 4u64
+        .Other => 5u64
+    }
+}

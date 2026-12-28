@@ -146,13 +146,14 @@ test "ru display names" {
     assert csym("RUB", "ru") == "₽"
 }
 
-test "vertical fallback: region subtag then english" {
+test "vertical fallback: region subtag then language, unknown then english" {
     assert lang("fr", "fr-CA") == "français"
-    assert lang("fr", "de") == "French"
-    assert reg("US", "de-AT") == "United States"
-    assert scr("Latn", "de") == "Latin"
-    assert cname("USD", "de") == "US Dollar"
+    assert lang("fr", "de") == "Französisch"
+    assert reg("US", "de-AT") == "Vereinigte Staaten"
+    assert scr("Latn", "de") == "Lateinisch"
+    assert cname("USD", "de") == "US-Dollar"
     assert csym("USD", "de") == "$$"
+    assert lang("fr", "xx") == "French"
 }
 
 test "missing symbol falls back to english" {

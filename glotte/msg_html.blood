@@ -1,0 +1,241 @@
+namespace glotte.msg
+
+/// A span of a rendered message for native UI composition.
+pub struct Part {
+    pub kind: PartKind,
+    pub text: str,
+}
+
+/// What a rendered span represents.
+@derive(Copy, std.Eq)
+pub enum PartKind {
+    Text,
+    Arg,
+    Markup,
+}
+
+/// Append `s` to `out` with HTML metacharacters escaped (`&`, `<`, `>`, `"`, `'`).
+pub fn escape_html_into(mut out: std.bytes.Bytes, s: str) {
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 38 {
+            out.push_str("&amp;")
+        } else if c == 60 {
+            out.push_str("&lt;")
+        } else if c == 62 {
+            out.push_str("&gt;")
+        } else if c == 34 {
+            out.push_str("&quot;")
+        } else if c == 39 {
+            out.push_str("&#39;")
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+}
+
+priv fn push_escaped_str(mut out: str, s: str) {
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 38 {
+            out.push("&amp;")
+        } else if c == 60 {
+            out.push("&lt;")
+        } else if c == 62 {
+            out.push("&gt;")
+        } else if c == 34 {
+            out.push("&quot;")
+        } else if c == 39 {
+            out.push("&#39;")
+        } else {
+            let (_, n) = utf8_at(s, i)
+            out.push(s[i..i + n])
+            i += n
+            continue
+        }
+        i += 1
+    }
+}
+
+priv fn markup_html_name(name: str) -> str {
+    match name {
+        "bold" => "strong"
+        "italic" => "em"
+        "underline" => "u"
+        "code" => "code"
+        "link" => "a"
+        _ => ""
+    }
+}
+
+priv fn markup_open_tag(m: Markup, env: Env) -> str {
+    let tag = markup_html_name(m.name)
+    if tag.is_empty() {
+        return ""
+    }
+    let s: str = "<"
+    s.push(tag)
+    if tag == "a" {
+        for o in m.options {
+            if o.name == "href" {
+                if opt_resolve(o.value, env) is .Some(h) {
+                    s.push(" href=\"")
+                    push_escaped_str(mut s, h)
+                    s.push("\"")
+                }
+            }
+        }
+    }
+    s.push(">")
+    s
+}
+
+priv fn render_markup_parts(m: Markup, env: Env, mut parts: Vec<Part>, mut errs: Vec<MsgError>) {
+    for o in m.options {
+        if o.name == "u:dir" {
+            push_err(mut errs, .BadOption)
+        }
+    }
+    let tag = markup_html_name(m.name)
+    if tag.is_empty() {
+        return
+    }
+    if m.kind == .Open {
+        parts.push(Part { kind: .Markup, text: markup_open_tag(m, env) })
+    } else if m.kind == .Close {
+        let s: str = "</"
+        s.push(tag)
+        s.push(">")
+        parts.push(Part { kind: .Markup, text: s })
+    } else {
+        let s = markup_open_tag(m, env)
+        s.push("</")
+        s.push(tag)
+        s.push(">")
+        parts.push(Part { kind: .Markup, text: s })
+    }
+}
+
+priv fn render_pattern_parts(items: Vec<Item>, env: Env, mut parts: Vec<Part>, mut errs: Vec<MsgError>) {
+    for it in items {
+        match it {
+            .Text(t) => parts.push(Part { kind: .Text, text: t.clone() })
+            .Expr(e) => {
+                let buf = std.bytes.Bytes.with_capacity(32)
+                render_expr(e, env, false, mut buf, mut errs)
+                parts.push(Part { kind: .Arg, text: buf.to_str() ?? "" })
+            }
+            .Markup(m) => render_markup_parts(m, env, mut parts, mut errs)
+        }
+    }
+}
+
+priv fn render_plan_parts(plan: Plan, args: [Arg], loc: glotte.locale.Locale, mut parts: Vec<Part>, mut errs: Vec<MsgError>) {
+    for e in plan.errors {
+        errs.push(e)
+    }
+    if plan.errors.len() > 0 {
+        return
+    }
+    if plan.text_only {
+        if plan.message.body is .Pattern(items) {
+            for it in items {
+                if it is .Text(t) {
+                    parts.push(Part { kind: .Text, text: t.clone() })
+                }
+            }
+        }
+        return
+    }
+    let env = Env { names: [], vals: [], args: [], loc: loc }
+    for a in args {
+        env.args.push(a.clone())
+    }
+    if plan.message.decls.len() > MAX_DECLS {
+        push_err(mut errs, .BadSelector)
+        return
+    }
+    for d in plan.message.decls {
+        let v = eval_decl(d, env, mut errs)
+        env.names.push(d.name.clone())
+        env.vals.push(v)
+    }
+    match plan.message.body {
+        .Pattern(items) => {
+            render_pattern_parts(items, env, mut parts, mut errs)
+        }
+        .Matcher(mt) => {
+            let sels: Vec<str> = []
+            for s in mt.selectors {
+                if env_lookup(env, s) is .Some(v) {
+                    if v.unresolved {
+                        push_err(mut errs, .UnresolvedVariable)
+                    }
+                    let sv = select_value(v, loc, mut errs)
+                    sels.push(sv)
+                } else {
+                    push_err(mut errs, .UnresolvedVariable)
+                    push_err(mut errs, .BadSelector)
+                    sels.push("")
+                }
+            }
+            let chosen: u64 = mt.variants.len()
+            let i: u64 = 0
+            while i < mt.variants.len() {
+                if variant_matches(mt.variants[i], sels) {
+                    chosen = i
+                    break
+                }
+                i += 1
+            }
+            if chosen >= mt.variants.len() && mt.variants.len() > 0 {
+                chosen = mt.variants.len() - 1
+            }
+            if chosen < mt.variants.len() {
+                render_pattern_parts(mt.variants[chosen].pattern, env, mut parts, mut errs)
+            }
+        }
+    }
+}
+
+/// Decompose a rendered message into spans: literal text, argument values, and markup tags
+/// (rendered as their whitelisted HTML tag text). Diagnostics match `render`.
+pub fn render_parts(plan: Plan, args: [Arg], loc: glotte.locale.Locale, mut parts: Vec<Part>) -> Option<MsgError> {
+    let errs: Vec<MsgError> = []
+    render_plan_parts(plan, args, loc, mut parts, mut errs)
+    if errs.len() > 0 {
+        return .Some(errs[0])
+    }
+    .None
+}
+
+/// Render a compiled plan as XSS-safe HTML: literal text and argument values are escaped,
+/// markup maps to a whitelist (`bold`→`strong`, `italic`→`em`, `underline`→`u`, `code`→`code`,
+/// `link`→`a` with escaped `href`), and unknown markup renders as its children.
+pub fn render_html(plan: Plan, args: [Arg], loc: glotte.locale.Locale, mut out: std.bytes.Bytes) -> Option<MsgError> {
+    if plan.fast && !plan.has_markup {
+        let buf = std.bytes.Bytes.with_capacity(64)
+        let e = render(plan, args, loc, mut buf)
+        escape_html_into(mut out, buf.to_str() ?? "")
+        return e
+    }
+    let parts: Vec<Part> = []
+    let e = render_parts(plan, args, loc, mut parts)
+    for p in parts {
+        if p.kind == .Markup {
+            out.push_str(p.text)
+        } else {
+            escape_html_into(mut out, p.text)
+        }
+    }
+    e
+}
+
+/// Parse, validate, and HTML-render a message source in one step.
+pub fn render_source_html(src: str, args: [Arg], loc: glotte.locale.Locale, mut out: std.bytes.Bytes) -> Option<MsgError> {
+    let plan = compile(src)
+    render_html(plan, args, loc, mut out)
+}

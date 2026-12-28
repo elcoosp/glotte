@@ -1,0 +1,378 @@
+/// `Intl.DisplayNames`-compatible localized names for languages, endonyms, regions, and currencies.
+namespace i18n
+
+/// Returns the native endonym of `loc` (e.g. `ja -> "日本語"`, `ar -> "العربية"`,
+/// `pt-BR -> "Português (Brasil)"`, `zh-Hans -> "简体中文"`, `zh-Hant -> "繁體中文"`).
+/// Falls back to `loc.to_bcp47()` when the language is outside the built-in table.
+pub fn endonym(loc: Locale) -> str {
+    let base = match native_language_name(loc.language, loc.script_code()) {
+        .Some(name) => name
+        .None => return loc.to_bcp47()
+    }
+    if loc.r#region is .Some(reg) {
+        if region_name(loc, reg) is .Some(reg_label) {
+            return format_qualified_name(move base, reg_label)
+        }
+    }
+    base
+}
+
+/// Returns the localized display name of `target` expressed in `display_locale`
+/// (e.g. `language_name(en, ja) == "Japanese"`, `language_name(de, ja) == "Japanisch"`,
+/// `language_name(en, pt-BR) == "Portuguese (Brazil)"`).
+pub fn language_name(display_locale: Locale, target: Locale) -> str {
+    let base = match localized_language_name(display_locale.language, target.language, target.script_code()) {
+        .Some(name) => name
+        .None => match english_language_name(target.language, target.script_code()) {
+            .Some(en_name) => en_name
+            .None => return target.to_bcp47()
+        }
+    }
+    if target.r#region is .Some(reg) {
+        if region_name(display_locale, reg) is .Some(reg_label) {
+            return format_qualified_name(move base, reg_label)
+        }
+    }
+    base
+}
+
+/// Returns the localized display name of an ISO 3166-1 alpha-2 or UN M.49 region code
+/// expressed in `display_locale` (e.g. `region_name(en, "JP") == .Some("Japan")`,
+/// `region_name(de, "US") == .Some("Vereinigte Staaten")`). Returns `.None` if unknown.
+pub fn region_name(display_locale: Locale, region_code: str) -> Option<str> {
+    let trimmed = region_code.trim()
+    let valid = (trimmed.len() == 2u64 && all_ascii_alpha(trimmed)) || (trimmed.len() == 3u64 && all_ascii_digit(trimmed))
+    if !valid {
+        return .None
+    }
+    let code = if trimmed.len() == 2u64 {
+        canonical_region_alias(std.text.ascii_upper_str(trimmed))
+    } else {
+        trimmed
+    }
+    if localized_region_name(display_locale, code) is .Some(loc_name) {
+        return .Some(loc_name)
+    }
+    english_region_name(code)
+}
+
+/// Returns the localized display name of ISO 4217 currency `code` expressed in `display_locale`
+/// (e.g. `currency_name(en, .USD) == "US Dollar"`, `currency_name(ja, .USD) == "米ドル"`).
+pub fn currency_name(display_locale: Locale, code: CurrencyCode) -> str {
+    if localized_currency_name(display_locale.language, code) is .Some(name) {
+        return name
+    }
+    english_currency_name(code)
+}
+
+priv fn format_qualified_name(move base: str, qualifier: str) -> str {
+    let b = std.text.into_bytes(move base)
+    b.push_str(" (")
+    b.push_str(qualifier)
+    b.push_byte(41u8) // ')'
+    (try b.into_str()).ok() ?? ""
+}
+
+priv fn localized_region_name(display_locale: Locale, code: str) -> Option<str> {
+    let display_lang = display_locale.language
+    if display_lang == "zh" && display_locale.effective_script() == .Some("Hant") {
+        return match code {
+            "US" => .Some("美國")
+            "GB" => .Some("英國")
+            "DE" => .Some("德國")
+            "FR" => .Some("法國")
+            "ES" => .Some("西班牙")
+            "JP" => .Some("日本")
+            "CN" => .Some("中國")
+            "TW" => .Some("台灣")
+            "HK" => .Some("香港")
+            "MO" => .Some("澳門")
+            "SG" => .Some("新加坡")
+            "BR" => .Some("巴西")
+            "IN" => .Some("印度")
+            "RU" => .Some("俄羅斯")
+            "SA" => .Some("沙烏地阿拉伯")
+            "IL" => .Some("以色列")
+            "KR" => .Some("韓國")
+            _ => .None
+        }
+    }
+    match (display_lang, code) {
+        ("de", "US") => .Some("Vereinigte Staaten")
+        ("de", "GB") => .Some("Vereinigtes Königreich")
+        ("de", "DE") => .Some("Deutschland")
+        ("de", "AT") => .Some("Österreich")
+        ("de", "CH") => .Some("Schweiz")
+        ("de", "FR") => .Some("Frankreich")
+        ("de", "ES") => .Some("Spanien")
+        ("de", "IT") => .Some("Italien")
+        ("de", "NL") => .Some("Niederlande")
+        ("de", "PL") => .Some("Polen")
+        ("de", "BR") => .Some("Brasilien")
+        ("de", "IN") => .Some("Indien")
+        ("de", "RU") => .Some("Russland")
+        ("de", "SA") => .Some("Saudi-Arabien")
+        ("de", "MX") => .Some("Mexiko")
+        ("de", "CA") => .Some("Kanada")
+        ("de", "AU") => .Some("Australien")
+        ("de", "TR") => .Some("Türkei")
+        ("de", "KR") => .Some("Südkorea")
+        ("de", "SI") => .Some("Slowenien")
+        ("de", "LT") => .Some("Litauen")
+
+        ("fr", "US") => .Some("États-Unis")
+        ("fr", "GB") => .Some("Royaume-Uni")
+        ("fr", "DE") => .Some("Allemagne")
+        ("fr", "CH") => .Some("Suisse")
+        ("fr", "BE") => .Some("Belgique")
+        ("fr", "ES") => .Some("Espagne")
+        ("fr", "IT") => .Some("Italie")
+        ("fr", "NL") => .Some("Pays-Bas")
+        ("fr", "PL") => .Some("Pologne")
+        ("fr", "JP") => .Some("Japon")
+        ("fr", "CN") => .Some("Chine")
+        ("fr", "BR") => .Some("Brésil")
+        ("fr", "IN") => .Some("Inde")
+        ("fr", "RU") => .Some("Russie")
+        ("fr", "SA") => .Some("Arabie saoudite")
+        ("fr", "IL") => .Some("Israël")
+        ("fr", "MX") => .Some("Mexique")
+        ("fr", "KR") => .Some("Corée du Sud")
+
+        ("es", "US") => .Some("Estados Unidos")
+        ("es", "GB") => .Some("Reino Unido")
+        ("es", "DE") => .Some("Alemania")
+        ("es", "CH") => .Some("Suiza")
+        ("es", "FR") => .Some("Francia")
+        ("es", "ES") => .Some("España")
+        ("es", "MX") => .Some("México")
+        ("es", "IT") => .Some("Italia")
+        ("es", "NL") => .Some("Países Bajos")
+        ("es", "PL") => .Some("Polonia")
+        ("es", "JP") => .Some("Japón")
+        ("es", "BR") => .Some("Brasil")
+        ("es", "RU") => .Some("Rusia")
+        ("es", "SA") => .Some("Arabia Saudí")
+        ("es", "KR") => .Some("Corea del Sur")
+        ("es", "419") => .Some("Latinoamérica")
+
+        ("pt", "US") => .Some("Estados Unidos")
+        ("pt", "GB") => .Some("Reino Unido")
+        ("pt", "DE") => .Some("Alemanha")
+        ("pt", "FR") => .Some("França")
+        ("pt", "ES") => .Some("Espanha")
+        ("pt", "IT") => .Some("Itália")
+        ("pt", "JP") => .Some("Japão")
+        ("pt", "BR") => .Some("Brasil")
+        ("pt", "IN") => .Some("Índia")
+        ("pt", "RU") => .Some("Rússia")
+        ("pt", "SA") => .Some("Arábia Saudita")
+        ("pt", "MX") => .Some("México")
+
+        ("ja", "US") => .Some("アメリカ合衆国")
+        ("ja", "GB") => .Some("イギリス")
+        ("ja", "DE") => .Some("ドイツ")
+        ("ja", "FR") => .Some("フランス")
+        ("ja", "ES") => .Some("スペイン")
+        ("ja", "JP") => .Some("日本")
+        ("ja", "CN") => .Some("中国")
+        ("ja", "TW") => .Some("台湾")
+        ("ja", "BR") => .Some("ブラジル")
+        ("ja", "IN") => .Some("インド")
+        ("ja", "RU") => .Some("ロシア")
+        ("ja", "SA") => .Some("サウジアラビア")
+        ("ja", "IL") => .Some("イスラエル")
+        ("ja", "KR") => .Some("韓国")
+
+        ("zh", "US") => .Some("美国")
+        ("zh", "GB") => .Some("英国")
+        ("zh", "DE") => .Some("德国")
+        ("zh", "FR") => .Some("法国")
+        ("zh", "ES") => .Some("西班牙")
+        ("zh", "JP") => .Some("日本")
+        ("zh", "CN") => .Some("中国")
+        ("zh", "TW") => .Some("台湾")
+        ("zh", "HK") => .Some("中国香港")
+        ("zh", "SG") => .Some("新加坡")
+        ("zh", "BR") => .Some("巴西")
+        ("zh", "IN") => .Some("印度")
+        ("zh", "RU") => .Some("俄罗斯")
+        ("zh", "SA") => .Some("沙特阿拉伯")
+        ("zh", "IL") => .Some("以色列")
+        ("zh", "KR") => .Some("韩国")
+
+        ("ru", "US") => .Some("Соединенные Штаты")
+        ("ru", "GB") => .Some("Великобритания")
+        ("ru", "DE") => .Some("Германия")
+        ("ru", "FR") => .Some("Франция")
+        ("ru", "ES") => .Some("Испания")
+        ("ru", "JP") => .Some("Япония")
+        ("ru", "CN") => .Some("Китай")
+        ("ru", "BR") => .Some("Бразилия")
+        ("ru", "IN") => .Some("Индия")
+        ("ru", "RU") => .Some("Россия")
+        ("ru", "SA") => .Some("Саудовская Аравия")
+        ("ru", "IL") => .Some("Израиль")
+
+        ("ar", "US") => .Some("الولايات المتحدة")
+        ("ar", "GB") => .Some("المملكة المتحدة")
+        ("ar", "DE") => .Some("ألمانيا")
+        ("ar", "FR") => .Some("فرنسا")
+        ("ar", "ES") => .Some("إسبانيا")
+        ("ar", "JP") => .Some("اليابان")
+        ("ar", "CN") => .Some("الصين")
+        ("ar", "BR") => .Some("البرازيل")
+        ("ar", "IN") => .Some("الهند")
+        ("ar", "RU") => .Some("روسيا")
+        ("ar", "SA") => .Some("المملكة العربية السعودية")
+        ("ar", "EG") => .Some("مصر")
+        ("ar", "AE") => .Some("الإمارات العربية المتحدة")
+        ("ar", "IL") => .Some("إسرائيل")
+        ("ar", "MA") => .Some("المغرب")
+        ("ar", "TN") => .Some("تونس")
+        ("ar", "JO") => .Some("الأردن")
+        ("ar", "KW") => .Some("الكويت")
+        ("ar", "IQ") => .Some("العراق")
+
+        ("he", "IL") => .Some("ישראל")
+        ("he", "US") => .Some("ארצות הברית")
+        ("ko", "KR") => .Some("대한민국")
+        ("ko", "US") => .Some("미국")
+        ("hi", "IN") => .Some("भारत")
+        ("pl", "PL") => .Some("Polska")
+        ("it", "IT") => .Some("Italia")
+        ("it", "CH") => .Some("Svizzera")
+        ("nl", "NL") => .Some("Nederland")
+        ("nl", "BE") => .Some("België")
+        ("tr", "TR") => .Some("Türkiye")
+        ("sv", "SE") => .Some("Sverige")
+        ("da", "DK") => .Some("Danmark")
+        ("fi", "FI") => .Some("Suomi")
+        ("nb", "NO") | ("nn", "NO") | ("no", "NO") => .Some("Norge")
+        ("cs", "CZ") => .Some("Česko")
+        ("ro", "RO") => .Some("România")
+        ("uk", "UA") => .Some("Україна")
+        ("vi", "VN") => .Some("Việt Nam")
+        ("th", "TH") => .Some("ไทย")
+        ("el", "GR") => .Some("Ελλάδα")
+        ("hu", "HU") => .Some("Magyarország")
+        ("sl", "SI") => .Some("Slovenija")
+        ("lt", "LT") => .Some("Lietuva")
+        ("fa", "IR") => .Some("ایران")
+        ("ur", "PK") => .Some("پاکستان")
+        ("cy", "GB") => .Some("Y Deyrnas Unedig")
+        _ => .None
+    }
+}
+
+priv fn localized_currency_name(display_lang: str, code: CurrencyCode) -> Option<str> {
+    match (display_lang, code) {
+        ("de", .USD) => .Some("US-Dollar")
+        ("de", .EUR) => .Some("Euro")
+        ("de", .GBP) => .Some("Britisches Pfund")
+        ("de", .JPY) => .Some("Japanischer Yen")
+        ("de", .CNY) => .Some("Renminbi Yuan")
+        ("de", .INR) => .Some("Indische Rupie")
+        ("de", .BRL) => .Some("Brasilianischer Real")
+        ("de", .KRW) => .Some("Südkoreanischer Won")
+        ("de", .CHF) => .Some("Schweizer Franken")
+        ("de", .RUB) => .Some("Russischer Rubel")
+        ("de", .PLN) => .Some("Polnischer Złoty")
+        ("de", .TRY) => .Some("Türkische Lira")
+        ("de", .SAR) => .Some("Saudi-Rial")
+        ("de", .ILS) => .Some("Israelischer Neuer Schekel")
+
+        ("fr", .USD) => .Some("dollar des États-Unis")
+        ("fr", .EUR) => .Some("euro")
+        ("fr", .GBP) => .Some("livre sterling")
+        ("fr", .JPY) => .Some("yen japonais")
+        ("fr", .CNY) => .Some("yuan renminbi chinois")
+        ("fr", .INR) => .Some("roupie indienne")
+        ("fr", .BRL) => .Some("réal brésilien")
+        ("fr", .KRW) => .Some("won sud-coréen")
+        ("fr", .CHF) => .Some("franc suisse")
+        ("fr", .RUB) => .Some("rouble russe")
+        ("fr", .SAR) => .Some("riyal saoudien")
+        ("fr", .ILS) => .Some("nouveau shekel israélien")
+
+        ("es", .USD) => .Some("dólar estadounidense")
+        ("es", .EUR) => .Some("euro")
+        ("es", .GBP) => .Some("libra esterlina")
+        ("es", .JPY) => .Some("yen japonés")
+        ("es", .CNY) => .Some("yuan chino")
+        ("es", .INR) => .Some("rupia india")
+        ("es", .BRL) => .Some("real brasileño")
+        ("es", .KRW) => .Some("won surcoreano")
+        ("es", .CHF) => .Some("franco suizo")
+        ("es", .RUB) => .Some("rublo ruso")
+        ("es", .MXN) => .Some("peso mexicano")
+        ("es", .SAR) => .Some("rial saudí")
+        ("es", .ILS) => .Some("nuevo séquel israelí")
+
+        ("pt", .USD) => .Some("Dólar americano")
+        ("pt", .EUR) => .Some("Euro")
+        ("pt", .GBP) => .Some("Libra esterlina")
+        ("pt", .JPY) => .Some("Iene japonês")
+        ("pt", .CNY) => .Some("Yuan chinês")
+        ("pt", .INR) => .Some("Rupia indiana")
+        ("pt", .BRL) => .Some("Real brasileiro")
+        ("pt", .KRW) => .Some("Won sul-coreano")
+        ("pt", .CHF) => .Some("Franco suíço")
+        ("pt", .RUB) => .Some("Rublo russo")
+        ("pt", .SAR) => .Some("Riyal saudita")
+        ("pt", .ILS) => .Some("Novo shekel israelense")
+
+        ("ja", .USD) => .Some("米ドル")
+        ("ja", .EUR) => .Some("ユーロ")
+        ("ja", .GBP) => .Some("英国ポンド")
+        ("ja", .JPY) => .Some("日本円")
+        ("ja", .CNY) => .Some("中国人民元")
+        ("ja", .INR) => .Some("インド ルピー")
+        ("ja", .BRL) => .Some("ブラジル レアル")
+        ("ja", .KRW) => .Some("韓国ウォン")
+        ("ja", .CHF) => .Some("スイス フラン")
+        ("ja", .RUB) => .Some("ロシア ルーブル")
+        ("ja", .SAR) => .Some("サウジ リヤル")
+        ("ja", .ILS) => .Some("イスラエル新シェケル")
+
+        ("zh", .USD) => .Some("美元")
+        ("zh", .EUR) => .Some("欧元")
+        ("zh", .GBP) => .Some("英镑")
+        ("zh", .JPY) => .Some("日元")
+        ("zh", .CNY) => .Some("人民币")
+        ("zh", .INR) => .Some("印度卢比")
+        ("zh", .BRL) => .Some("巴西雷亚尔")
+        ("zh", .KRW) => .Some("韩元")
+        ("zh", .CHF) => .Some("瑞士法郎")
+        ("zh", .RUB) => .Some("俄罗斯卢布")
+        ("zh", .SAR) => .Some("沙特里亚尔")
+        ("zh", .ILS) => .Some("以色列新谢克尔")
+
+        ("ru", .USD) => .Some("доллар США")
+        ("ru", .EUR) => .Some("евро")
+        ("ru", .GBP) => .Some("британский фунт стерлингов")
+        ("ru", .JPY) => .Some("японская иена")
+        ("ru", .CNY) => .Some("китайский юань")
+        ("ru", .INR) => .Some("индийская рупия")
+        ("ru", .BRL) => .Some("бразильский реал")
+        ("ru", .KRW) => .Some("южнокорейская вона")
+        ("ru", .CHF) => .Some("швейцарский франк")
+        ("ru", .RUB) => .Some("российский рубль")
+        ("ru", .SAR) => .Some("саудовский риял")
+        ("ru", .ILS) => .Some("новый израильский шекель")
+
+        ("ar", .USD) => .Some("دولار أمريكي")
+        ("ar", .EUR) => .Some("يورو")
+        ("ar", .GBP) => .Some("جنيه إسترليني")
+        ("ar", .JPY) => .Some("ين ياباني")
+        ("ar", .CNY) => .Some("يوان صيني")
+        ("ar", .INR) => .Some("روبية هندية")
+        ("ar", .BRL) => .Some("ريال برازيلي")
+        ("ar", .KRW) => .Some("وون كوريا الجنوبية")
+        ("ar", .CHF) => .Some("فرنك سويسري")
+        ("ar", .RUB) => .Some("روبل روسي")
+        ("ar", .SAR) => .Some("ريال سعودي")
+        ("ar", .ILS) => .Some("شيكل إسرائيلي جديد")
+        _ => .None
+    }
+}

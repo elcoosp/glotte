@@ -1,0 +1,170 @@
+/// Pure-Blood internationalization and localization (`i18n`, `caps: []`).
+/// Provides BCP 47 locale tags, RTL directionality, RFC 4647 negotiation,
+/// 6-category CLDR plural rules, locale-aware number formatting & parsing,
+/// ISO 4217 currencies, units, civil date/time, relative time, lists,
+/// Intl.DisplayNames, Unicode MessageFormat 2.0 (LDML Part 9) with rich
+/// inline markup (`MessagePart`), XSS-safe HTML rendering, JSON catalog
+/// loading, scoped `Translator` handles, and catalog auditing.
+namespace i18n
+
+pub const VERSION: str = "0.2.2"
+
+/// Maximum accepted byte length of a single BCP 47 locale tag.
+pub const MAX_LOCALE_TAG_LEN: u64 = 128u64
+
+/// Maximum accepted byte length of an HTTP `Accept-Language` header.
+pub const MAX_ACCEPT_LANGUAGE_LEN: u64 = 4096u64
+
+/// Maximum accepted entries parsed from an `Accept-Language` header.
+pub const MAX_ACCEPT_LANGUAGE_ITEMS: u64 = 64u64
+
+/// Maximum accepted byte length of a message format template.
+pub const MAX_TEMPLATE_LEN: u64 = 65536u64
+
+/// Maximum nesting depth of plural/select/markup blocks in a message template.
+pub const MAX_TEMPLATE_DEPTH: u64 = 16u64
+
+/// Maximum branches or MF2 variants allowed inside a single match/plural/select expression.
+pub const MAX_TEMPLATE_BRANCHES: u64 = 64u64
+
+/// Maximum declarations (`.input` / `.local`) allowed in a single MF2 message.
+pub const MAX_MF2_DECLS: u64 = 32u64
+
+/// Maximum selectors allowed in a single MF2 `.match` statement.
+pub const MAX_MF2_SELECTORS: u64 = 8u64
+
+/// Maximum variant subtags allowed on a single `Locale`.
+pub const MAX_VARIANT_COUNT: u64 = 8u64
+
+/// Maximum accepted byte length for locale-aware decimal parsing.
+pub const MAX_NUMBER_PARSE_LEN: u64 = 128u64
+
+/// Maximum accepted byte length for JSON catalog loading (4 MiB).
+pub const MAX_JSON_CATALOG_LEN: u64 = 4_194_304u64
+
+/// Maximum object nesting depth for JSON catalog flattening.
+pub const MAX_JSON_CATALOG_DEPTH: u64 = 16u64
+
+/// Maximum flattened translation entries accepted from a single JSON catalog payload.
+pub const MAX_JSON_CATALOG_KEYS: u64 = 65536u64
+
+/// Typed recoverable failure raised by parsers, formatters, and validators.
+@derive(Eq, Show)
+pub enum Error {
+    InvalidLocale { input: str }
+    InputTooLong { len: u64, limit: u64 }
+    InvalidCurrency { code: str }
+    InvalidNumber { input: str }
+    InvalidJson { at: u64, detail: str }
+    InvalidTemplate { at: u64, detail: str }
+    TemplateDepthExceeded { max_depth: u64 }
+    MissingKey { locale: str, key: str }
+}
+
+/// Library version string.
+pub fn version() -> str {
+    VERSION
+}
+
+/// Parses a POSIX locale variable value such as `"en_US.UTF-8"`, `"pt_BR.utf8"`,
+/// or `"sr_RS@latin"`, stripping `.encoding` and handling `@latin`/`@cyrillic`
+/// script modifiers. Returns `.None` for `"C"`, `"POSIX"`, empty, or invalid values.
+pub fn parse_posix_locale(raw: str) -> Option<Locale> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > MAX_LOCALE_TAG_LEN {
+        return .None
+    }
+    let bytes: [u8] = trimmed
+    // Split on first ':' if a colon-separated fallback list is passed.
+    let end_colon = find_ascii_byte(bytes, 0u64, bytes.len(), 58u8) // ':'
+    let head_end = end_colon
+    // Find optional '@' modifier and '.' encoding suffix inside [0..head_end].
+    let at_pos = find_ascii_byte(bytes, 0u64, head_end, 64u8) // '@'
+    let dot_pos = find_ascii_byte(bytes, 0u64, at_pos, 46u8) // '.'
+    if dot_pos == 0u64 {
+        return .None
+    }
+    let base = trimmed[0u64..dot_pos].clone()
+    if base == "C" || base == "POSIX" || base == "c" || base == "posix" {
+        return .None
+    }
+    let loc = match (try Locale.parse(base)) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    if at_pos < head_end && at_pos + 1u64 < head_end {
+        let mod_raw = std.text.ascii_lower_str(trimmed[(at_pos + 1u64)..head_end].clone())
+        if mod_raw == "latin" && loc.script.is_none() {
+            return .Some(Locale { script: .Some("Latn"), ..loc })
+        }
+        if mod_raw == "cyrillic" && loc.script.is_none() {
+            return .Some(Locale { script: .Some("Cyrl"), ..loc })
+        }
+    }
+    .Some(loc)
+}
+
+/// Detects the preferred locale from POSIX locale variable values in standard
+/// precedence order (`LC_ALL`, then `LC_MESSAGES`, then `LANG`).
+/// Per POSIX.1 §8.2, an explicit `"C"` or `"POSIX"` value in `LC_ALL` or `LC_MESSAGES`
+/// overrides lower-precedence variables and returns `.None` rather than falling through.
+pub fn detect_locale_from_vars(
+    lc_all: Option<str>,
+    lc_messages: Option<str>,
+    lang: Option<str>,
+) -> Option<Locale> {
+    if lc_all is .Some(v) {
+        if is_posix_c_override(v) {
+            return .None
+        }
+        if parse_posix_locale(v) is .Some(loc) {
+            return .Some(loc)
+        }
+    }
+    if lc_messages is .Some(v) {
+        if is_posix_c_override(v) {
+            return .None
+        }
+        if parse_posix_locale(v) is .Some(loc) {
+            return .Some(loc)
+        }
+    }
+    if lang is .Some(v) {
+        if parse_posix_locale(v) is .Some(loc) {
+            return .Some(loc)
+        }
+    }
+    .None
+}
+
+priv fn is_posix_c_override(raw: str) -> bool {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > MAX_LOCALE_TAG_LEN {
+        return false
+    }
+    let bytes: [u8] = trimmed
+    let head_end = find_ascii_byte(bytes, 0u64, bytes.len(), 58u8)
+    let at_pos = find_ascii_byte(bytes, 0u64, head_end, 64u8)
+    let dot_pos = find_ascii_byte(bytes, 0u64, at_pos, 46u8)
+    let base = trimmed[0u64..dot_pos]
+    base == "C" || base == "POSIX" || base == "c" || base == "posix"
+}
+
+/// Detects the preferred locale from a `std.sys.EnvMap` snapshot (`LC_ALL`,
+/// `LC_MESSAGES`, `LANG`) without requiring `.Env` capability in this `caps: []`
+/// package. Native callers pass `std.sys.Env.snapshot()` (requiring `std.sys.Env`
+/// only at the call site).
+pub fn detect_env_locale(env: std.sys.EnvMap) -> Option<Locale> {
+    detect_locale_from_vars(env.get("LC_ALL"), env.get("LC_MESSAGES"), env.get("LANG"))
+}
+
+priv fn find_ascii_byte(bytes: [u8], from: u64, to: u64, target: u8) -> u64 {
+    let i = from
+    while i < to {
+        if bytes[i] == target {
+            return i
+        }
+        i = i + 1u64
+    }
+    to
+}

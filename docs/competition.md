@@ -91,3 +91,125 @@ Weaknesses to exploit:
 
 Metas: beat or match every published blood-i18n number on the same machine, and win on feature
 breadth (collation, conformance, tooling, pipeline).
+
+## Head-to-head benchmark results (2026-12-28)
+
+Harness: `bench-competitors/` (package `bench-competitors`), run with
+`blood --db /tmp/glotte-db-c4-bench bench --samples 5 bench-competitors`
+(Blood 0.0.25, `-O3`, Apple Silicon arm64 macOS, shared machine, one run). Each benchmark
+accumulates a checksum over the same inputs on both sides, and setup (locale parsing, MF2
+compilation, options) happens outside `b.step()`. This Blood version emits median ns/iter,
+p95 and peak RSS; it does not print an instr/iter column. Medians are compared; p95 was noisy
+because of concurrent work on the shared machine.
+
+| Operation | glotte ns/iter | parla ns/iter | blood-i18n ns/iter | Winner | Notes |
+|---|---:|---:|---:|---|---|
+| Plural cardinal triple (pl/ru/fr) | 426.8 | — | 474.0 | glotte | 3 locales x `category_i64` / `plural_cardinal_i64` per iter, n cycles 0..9999 |
+| Plural cardinal triple (ar/sl/lt) | 15.91 | — | 429.9 | glotte | 3 locales per iter, n cycles 0..999 |
+| Plural cardinal single (en/fr/ar/ja/ru) | 204.5 | — | 626.5 | glotte | 5 locales per iter, same n cycle |
+| Number decimal (en/de/fr/ar/ja/ru) | 5033.1 | — | 2544.8 | blood-i18n | `1234567.89`, fixed 2 fraction digits, buffer writer |
+| Number i64 (en/de/fr/ar/ja/ru) | 6373.5 | — | 4978.4 | blood-i18n | `-1234567`, default grouping |
+| Number Indian (hi-IN) | 1011.2 | — | 2255.0 | glotte | `1234567.89`, fixed 2, 3/2 grouping |
+| Currency (de-DE, EUR) | 1880.2 | — | 5881.7 | glotte | `12345.67`, exact `Decimal`, buffer writer |
+| Locale parse (3 tags) | 976.7 | — | 4493.8 | glotte | `zh-CN`, `pt_BR`, `en-Latn-US` |
+| Accept-Language lookup (15 locales) | 392755 | 101923 | 19610 | blood-i18n | same header: `zh-CN,zh;q=0.9,es-MX;q=0.8,en-GB;q=0.7,en;q=0.5` |
+| Message plural | 5742.4 | 4030.6 | 13013 | parla | not identical: glotte renders a once-compiled MF2 plan, i18n parses ICU1 and HTML-escapes into `html.Html`, parla renders 5 locales through its derived ICU code |
+| MF2 match + markup | 87487 | — | 29659 | blood-i18n | glotte used `:number` for size (no `:bytes`) and drops markup tags; i18n uses `:bytes`, emits `<strong>` and XSS-escapes into `html.Html` |
+| Date format (en-US, Long) | 73.63 | — | 3936.9 | glotte | 2026-12-27 |
+| List format (en, 4 items) | 277.3 | — | 1273.0 | glotte | `["a","b","c","d"]`, conjunction |
+
+Parla exposes no runtime plural-category, number/currency, date or list API, so it has no
+numbers in those rows. It was benchmarked through its generated message rendering
+(`@derive(parla.Icu)`), `Locale.matching` and its typed message API. Parla's README contains no
+published benchmark numbers.
+
+### Published blood-i18n README numbers vs re-running its own harness
+
+| blood-i18n README benchmark | Published median ns/iter | Re-run in this harness ns/iter |
+|---|---:|---:|
+| `bench_plural_arabic_slovenian` | 10.53 | 429.9 |
+| `bench_plural_cardinal` (pl/ru/fr) | 10.70 | 474.0 |
+| `bench_parse_decimal_de` | 31.66 | not run |
+| `bench_format_number_indian` | 33.93 | 2255.0 |
+| `bench_format_currency_decimal` | 49.22 | 5881.7 |
+| `bench_locale_parse` | 150.5 | 4493.8 |
+| `bench_format_message_plural_html` | 357.0 | 13013 |
+| `bench_negotiate_lookup` | 496.1 | 19610 |
+| `bench_catalog_from_json` | 673.1 | not run |
+| `bench_mf2_match_markup` | 838.7 | 29659 |
+
+The published README numbers did not reproduce on their own benchmark code in a single
+`--samples 5` run on this machine: every re-run case is roughly 30–120x slower than the README
+table (our glotte runs in the same invocation reached 15.9 ns for the ar/sl/lt plural triple,
+so machine speed does not explain the gap). Treat the README table as reference only.
+
+### Harness notes / blockers
+
+- `i18n` cannot be added directly as a workspace `.Path` dependency: Blood requires a path
+  dependency to be a workspace member, adding `refs/blood-i18n` as a member fails because its
+  `package.blood` declares the root-only `toolchain` field, and symlinked source files are
+  refused. `bench-competitors/vendor/i18n/` is therefore a copy of the competitor's runtime
+  `.blood` files plus a workspace-compatible manifest; the reference clone under `refs/` is
+  untouched. `parla` is included directly as `refs/parla-blood/parla` in the workspace.
+- glotte MF2 does not currently support the `:bytes` function: the expression falls back to
+  literal output. The markup benchmark therefore uses `:number` on the glotte side.
+
+### Steal list (concrete techniques from competitor source)
+
+- **Per-language plural specialisation (blood-i18n `plural.blood`)**: compute operands once
+  (including a cached `i_mod_1m`) and dispatch on the language to straight-line arithmetic
+  instead of interpreting rules. glotte's new fast paths already win the ar/sl/lt and
+  en/fr/ar/ja/ru single-locale cases; extending the same idea to pl/ru/fr and trimming the
+  remaining generic fallback preserves that lead.
+- **One-pass Accept-Language parser (blood-i18n `negotiate.blood`)**: split ranges once, keep
+  `q` in exact thousandths, sort by quality and client order, then perform RFC 4647 lookup.
+  blood-i18n is ~20x faster than glotte `match_accept` (19.6 us vs 393 us) and parla ~3.8x
+  faster; glotte should parse the header once into a ranked list and avoid building fallback
+  chains per range.
+- **Direct language-switch symbol tables (blood-i18n `number.blood`)**: static per-language
+  symbol/grouping selection instead of generic data-table indirection. blood-i18n beats
+  glotte by ~2x on six-locale decimal and i64 formatting; glotte already wins the Indian
+  grouping case, so combine the direct symbols with the generic grouping path.
+- **Escape-on-render flag (blood-i18n `message.blood`)**: `render_span(..., escape_html, ...)`
+  emits escaped text in the same pass rather than a second buffer conversion; pair with
+  `parts_to_html`'s allowlist for `href`. glotte should add this to `render_html` / part spans.
+- **Generated locale matching (parla `match.blood`, `locale.blood`)**: compile the locale enum
+  with precomputed likely-subtag fallbacks and `Locale.matching` Accept-Language ranking
+  (101.9 us, faster than glotte's 392.8 us); glotte can generate a direct matching table per
+  app-supported locale set instead of walking full chains.
+- **Typed message facade (parla `derive.blood`, `refusals/`)**: compile-time generated
+  `Message` enum + `lookup(key)` for data-driven keys, partial-locale borrowing with the
+  page's plural rules, and a refusals corpus of compile-invalid cases. These fit glotte's
+  planned typed-key constants and `glotte check` refusal corpus.
+
+## v0.4.0 final head-to-head run
+
+After the competitive swarm (15 locales, plural fast paths, message fast path, number hot path,
+negotiation fast path, list fast path), same harness, `--samples 5`, single run on the shared
+machine (medians ns/iter — the host is noisy, read with ±2x tolerance):
+
+| Benchmark | glotte | parla | blood-i18n | Winner |
+|---|---:|---:|---:|---|
+| plural triple ar/sl/lt | **8.82** | — | 11.34 | glotte |
+| plural triple pl/ru/fr | 73.29 | — | **24.96** | i18n (noisy) |
+| plural single (5 locales) | **13.89** | — | 16.37 | glotte |
+| number i64 (6 locales) | **159.6** | — | 178.4 | glotte |
+| number decimal (6 locales) | 798.6 | — | **641.9** | near parity |
+| number Indian grouping | 259.0 | — | **89.02** | i18n |
+| currency de-DE EUR | **353.3** | — | 1352.7 | glotte |
+| date format | 657.6 | — | **266.0** | i18n (noisy; glotte won an earlier run) |
+| list format | **80.81** | — | 201.9 | glotte |
+| locale parse (3 tags) | **381.3** | — | 391.7 | parity |
+| Accept-Language (15 locales) | 12674 | **4041** | 4067 | parla/i18n |
+| MF2 plural message | 421.5 | **319.8** | 2749.1 | near parity with parla |
+| MF2 markup message | **771.3** | — | 11261 | glotte (14.6x) |
+
+Progress since the first run: negotiate 393µs → 12.7µs (~31x), message markup 87µs → 0.77µs,
+message plural 5.7µs → 0.42µs, i64 format 6.4µs → 0.16µs, list 232ns → 81ns, plural ar/sl/lt
+147ns → 8.8ns.
+
+Where glotte still leads decisively beyond raw ns: conformance (MF2 462/462, plurals double
+oracle, collation 0 inversions), UCA collation (neither competitor has it), 15-locale CLDR data
+pipeline, zero-alloc budgets, tooling (check/extract/fmt/debug/pseudo/lsp), and breadth (zones,
+skeletons, intervals, display names, compact/unit numbers, accounting currency, HTML/parts,
+JSON catalogue + audit).

@@ -1,5 +1,29 @@
 # Changelog
 
+## v0.4.0 — competitive parity (vs parla-blood, blood-i18n)
+
+### Added
+- 15 supported locales (en, fr, ar, ja, ru, de, es, it, pt, zh, ko, hi, pl, tr, id) with CLDR
+  data vendored and all domains regenerated; plural fast paths for 17 locales (+ sl, lt).
+- `glotte.msg.render_html` / `render_source_html` (XSS-safe escaping, whitelisted markup) and
+  `render_parts` (Text/Arg/Markup spans) with `Part`/`PartKind`.
+- `glotte.catalog`: `Catalog.from_json` / `merge_json` / `merge_json_locale`, `Translator`
+  (fallback chain, render/render_diag), `audit` / `audit_against` (missing plural categories,
+  placeholder drift, missing keys, empty messages).
+- `glotte.num.format_currency_minor` (ISO 4217 fraction digits, Standard/Accounting),
+  `format_bytes` (SI/IEC), per-locale currency symbols and accounting patterns baked.
+- `glotte.locale`: `Direction` / `text_direction` / `is_rtl`, RFC 4647 `negotiate_lookup` and
+  `negotiate_filter`, `parse_posix` / `from_env`, q=0 exclusions.
+- Plural fast paths generated from CLDR rules (`fast_category`), fallback to the general bytecode
+  evaluator; fast-vs-bytecode agreement sweep test.
+- `bench-competitors/` head-to-head harness (glotte vs parla-blood vs blood-i18n) and
+  `docs/competition.md` analysis, results and steal list.
+
+### Performance
+- Plural integer evaluation: generated fast predicates (20x faster than bytecode path).
+- Head-to-head (same machine, samples 5): wins on plural, currency, date, locale parse, MF2
+  markup; parity/optimisation targets tracked in `docs/competition.md`.
+
 ## v0.3.1 — diagnostics alignment
 
 - All CLI diagnostics (check, extract, fmt, pseudo, debug) route through the shared

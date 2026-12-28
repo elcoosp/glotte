@@ -26,3 +26,41 @@ pub fn bench_num_format_decimal(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+pub fn bench_num_currency_minor(mut b: std.perf.Bencher) -> u64 {
+    let fr = locale_of("fr")
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    let acc: u64 = 0u64
+    while b.step() {
+        out.clear()
+        glotte.num.format_currency_minor(1234567, "EUR", fr, .Standard, mut out)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
+
+pub fn bench_num_bytes(mut b: std.perf.Bencher) -> u64 {
+    let en = locale_of("en")
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    let acc: u64 = 0u64
+    while b.step() {
+        out.clear()
+        glotte.num.format_bytes(1_234_567, en, false, mut out)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
+
+pub fn bench_num_format_indian(mut b: std.perf.Bencher) -> u64 {
+    let hi = locale_of("hi-IN")
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    let opts = glotte.num.NumberOptions { min_fraction: 2, max_fraction: 2 }
+    let d = decimal.Decimal.parse("1234567.89") ?? decimal.Decimal.from_i64(0)
+    let acc: u64 = 0u64
+    while b.step() {
+        out.clear()
+        glotte.num.format(d, hi, opts, mut out)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}

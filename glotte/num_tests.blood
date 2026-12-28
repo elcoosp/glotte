@@ -106,3 +106,17 @@ test "formatting does not allocate on the heap" {
     budget_hot(mut out, l, d)
     assert out.len() > 0
 }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_currency_hot(mut out: std.bytes.Bytes, l: glotte.locale.Locale) {
+    format_currency_minor(1234567, "EUR", l, .Standard, mut out)
+    format_currency_minor(-1234567, "EUR", l, .Accounting, mut out)
+    format_bytes(1234567, l, false, mut out)
+    format_bytes(1536, l, true, mut out)
+}
+
+test "currency minor and byte units do not allocate on the heap" {
+    let out = std.bytes.Bytes.with_capacity(256)
+    budget_currency_hot(mut out, loc("fr"))
+    assert out.len() > 0
+}

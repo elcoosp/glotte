@@ -12,6 +12,18 @@ priv fn gfmt(s: str, tag: str, o: NumberOptions) -> str {
     format_str(gdec(s), gloc(tag), o)
 }
 
+priv fn gcur(minor: i64, cur: str, tag: str, style: CurrencyStyle) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    format_currency_minor(minor, cur, gloc(tag), style, mut out)
+    out.to_str() ?? ""
+}
+
+priv fn gbytes(v: u64, tag: str, binary: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    format_bytes(v, gloc(tag), binary, mut out)
+    out.to_str() ?? ""
+}
+
 test "golden en decimal, grouping, negative, fraction" {
     let o = NumberOptions {}
     assert gfmt("0.0", "en", o) == "0"
@@ -217,4 +229,48 @@ test "golden unit lengths fr, ar, ja, ru" {
     assert format_str(gdec("5"), gloc("ru"), with_unit_long(o, "duration-hour")) == "5 часов"
     assert format_str(gdec("1"), gloc("ru"), with_unit_long(o, "mass-kilogram")) == "1 килограмм"
     assert format_str(gdec("5"), gloc("ru"), with_unit_long(o, "mass-kilogram")) == "5 килограмм"
+}
+
+test "golden currency minor standard" {
+    assert gcur(12345, "USD", "en", .Standard) == "$123.45"
+    assert gcur(-12345, "USD", "en", .Standard) == "-$123.45"
+    assert gcur(0, "USD", "en", .Standard) == "$0.00"
+    assert gcur(1, "USD", "en", .Standard) == "$0.01"
+    assert gcur(123450, "EUR", "en", .Standard) == "€1,234.50"
+    assert gcur(123450, "EUR", "fr", .Standard) == "1\u{202f}234,50\u{a0}€"
+    assert gcur(-123450, "EUR", "fr", .Standard) == "-1\u{202f}234,50\u{a0}€"
+    assert gcur(123450, "EUR", "ja", .Standard) == "€1,234.50"
+    assert gcur(1234, "JPY", "ja", .Standard) == "￥1,234"
+    assert gcur(1234, "JPY", "en", .Standard) == "¥1,234"
+    assert gcur(123456, "BHD", "en", .Standard) == "BHD123.456"
+    assert gcur(123450, "USD", "ar", .Standard) == "\u{200f}١٬٢٣٤٫٥٠\u{a0}US$"
+    assert gcur(123450, "USD", "ru", .Standard) == "1\u{a0}234,50\u{a0}$"
+    assert gcur(12345, "ZZZ", "en", .Standard) == "ZZZ123.45"
+}
+
+test "golden currency minor accounting negatives" {
+    assert gcur(-12345, "USD", "en", .Accounting) == "($123.45)"
+    assert gcur(12345, "USD", "en", .Accounting) == "$123.45"
+    assert gcur(-123450, "EUR", "fr", .Accounting) == "(1\u{202f}234,50\u{a0}€)"
+    assert gcur(-1234, "JPY", "ja", .Accounting) == "(￥1,234)"
+    assert gcur(-123456, "BHD", "en", .Accounting) == "(BHD123.456)"
+    assert gcur(-123450, "USD", "ru", .Accounting) == "(1\u{a0}234,50\u{a0}$)"
+    assert gcur(-123450, "USD", "ar", .Accounting) == "(؜١٬٢٣٤٫٥٠US$)"
+}
+
+test "golden byte units SI and IEC" {
+    assert gbytes(0, "en", false) == "0 bytes"
+    assert gbytes(1, "en", false) == "1 byte"
+    assert gbytes(1500, "en", false) == "1.5 kB"
+    assert gbytes(1234567, "en", false) == "1.23 MB"
+    assert gbytes(1024, "en", true) == "1 KiB"
+    assert gbytes(1536, "en", true) == "1.5 KiB"
+    assert gbytes(1048576, "en", true) == "1 MiB"
+    assert gbytes(1073741824, "en", true) == "1 GiB"
+    assert gbytes(1500, "fr", false) == "1,5\u{202f}ko"
+    assert gbytes(1536, "fr", true) == "1,5\u{202f}KiB"
+    assert gbytes(1234567, "ru", false) == "1,23 МБ"
+    assert gbytes(1500, "ja", false) == "1.5 KB"
+    assert gbytes(1500, "ar", false) == "١٫٥ كيلوبايت"
+    assert gbytes(1500000000000000000, "en", false) == "1.5 EB"
 }

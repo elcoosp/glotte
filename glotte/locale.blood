@@ -19,6 +19,12 @@ pub const MAX_TAG: u64 = 48
     None,
 }
 
+/// Text flow direction of a locale.
+@derive(Copy, std.Eq) pub enum Direction {
+    Ltr,
+    Rtl,
+}
+
 /// A matched locale with its confidence.
 @derive(Copy) pub struct Match {
     pub locale: Locale,
@@ -66,6 +72,13 @@ priv struct Two {
 @derive(Copy) priv struct Span {
     a: u64,
     b: u64,
+}
+
+priv struct AcceptRange {
+    tag: str,
+    q: u64,
+    seq: u64,
+    wildcard: bool,
 }
 
 priv fn is_alpha(c: u8) -> bool {
@@ -1439,6 +1452,9 @@ priv fn match_confidence_canon(cw: Locale, cs: Locale, prefer_same_script: bool)
 
 /// Best match of desired locales against supported locales, honoring script preference.
 pub fn best_match_prefer(want: [Locale], supported: [Locale], prefer_same_script: bool) -> Match {
+    if best_match_prefer_fast(want, supported, prefer_same_script) is .Some(fast) {
+        return fast
+    }
     let best = root()
     let best_c: Confidence = .None
     let best_rank: u64 = 0
@@ -1570,11 +1586,816 @@ priv fn q_from_param(s: str, tb: Bounds) -> Option<Option<u64>> {
     .None
 }
 
-/// Pick the best supported locale for an Accept-Language header.
-pub fn match_accept(header: str, supported: [Locale]) -> Locale {
+priv fn base_tag(l: Locale) -> str {
+    let sp = split_locale(l)
+    let b = base_from_tokens(sp.base, sp.base.len())
+    let parts: Vec<str> = []
+    if !b.lang.is_empty() {
+        parts.push(b.lang.clone())
+    }
+    if !b.script.is_empty() {
+        parts.push(b.script.clone())
+    }
+    if !b.reg.is_empty() {
+        parts.push(b.reg.clone())
+    }
+    for v in b.variants {
+        parts.push(v.clone())
+    }
+    join_parts(parts)
+}
+
+priv fn range_prefix_matches(range: str, tag: str) -> bool {
+    if range == tag {
+        return true
+    }
+    if tag.len() > range.len() && tag.starts_with(range) && tag.byte(range.len()) == '-' {
+        return true
+    }
+    false
+}
+
+priv fn prefix_tags(tag: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = tag.len()
+    let end = n
+    while end > 0 {
+        out.push(tag[0..end].clone())
+        let i = end
+        while i > 0 && tag.byte(i - 1) != '-' {
+            i -= 1
+        }
+        if i == 0 {
+            end = 0
+        } else {
+            end = i - 1
+        }
+    }
+    out
+}
+
+/// A canonical base tag (`lang[-Script][-REGION]`) held inline.
+@derive(Copy) priv struct SimpleTag {
+    buf: [u8; 48],
+    len: u64,
+    lang_end: u64,
+    script_a: u64,
+    script_b: u64,
+    region_a: u64,
+    region_b: u64,
+}
+
+@derive(Copy) priv struct FastRange {
+    tag: SimpleTag,
+    q: u64,
+    seq: u64,
+    wildcard: bool,
+    present: bool,
+}
+
+@derive(Copy) priv struct FastRanges {
+    ok: bool,
+    count: u64,
+    items: [FastRange; 16],
+}
+
+@derive(Copy) priv struct OrderedRanges {
+    count: u64,
+    items: [FastRange; 16],
+}
+
+@derive(Copy) priv struct Prepared {
+    ok: bool,
+    count: u64,
+    tags: [SimpleTag; 32],
+    excluded: [bool; 32],
+}
+
+@derive(Copy) priv enum ParseTag {
+    Good(SimpleTag),
+    Skip,
+    Fallback,
+}
+
+@derive(Copy) priv enum FastResult {
+    Found(Locale),
+    NotFound,
+    Fallback,
+}
+
+priv fn empty_simple() -> SimpleTag {
+    SimpleTag {
+        buf: [0u8; 48],
+        len: 0,
+        lang_end: 0,
+        script_a: 0,
+        script_b: 0,
+        region_a: 0,
+        region_b: 0,
+    }
+}
+
+priv fn empty_frange() -> FastRange {
+    FastRange { tag: empty_simple(), q: 0, seq: 0, wildcard: false, present: false }
+}
+
+priv fn table_cmp(key: str, buf: [u8; 48], off: u64, n: u64) -> i64 {
+    let kl = key.len()
+    let mn = if kl < n { kl } else { n }
+    let i: u64 = 0
+    while i < mn {
+        let a = key.byte(i)
+        let b = buf[off + i]
+        if a < b {
+            return -1
+        }
+        if a > b {
+            return 1
+        }
+        i += 1
+    }
+    if kl < n {
+        return -1
+    }
+    if kl > n {
+        return 1
+    }
+    0
+}
+
+/// Byte-level binary search for `buf[off..off+n]` in a generated sorted pair table.
+priv fn table_has(table: [glotte.data.locale.Pair], buf: [u8; 48], off: u64, n: u64) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = table.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let ord = table_cmp(table[mid].key, buf, off, n)
+        if ord == 0 {
+            return true
+        }
+        if ord < 0 {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+priv fn simple_slice(buf: [u8; 48], a: u64, b: u64) -> str {
+    if b <= a {
+        return ""
+    }
+    std.text.from_utf8_slice(buf[a..b]) catch { _ => "" }
+}
+
+/// Parse a canonical base tag into an inline `SimpleTag`. `.Skip` means the tag is
+/// malformed (drop the entry), `.Fallback` means it is valid but needs the slow
+/// canonicalizer (aliases, variants, or extensions).
+priv fn simple_from_str(tag: str) -> ParseTag {
+    let n = tag.len()
+    if n == 0 || n > MAX_TAG {
+        return .Skip
+    }
+    let starts: [u64; 4] = [0u64; 4]
+    let lens: [u64; 4] = [0u64; 4]
+    let count: u64 = 0
+    let pos: u64 = 0
+    while pos < n {
+        if tag.byte(pos) == '-' {
+            return .Skip
+        }
+        let start = pos
+        while pos < n && tag.byte(pos) != '-' {
+            if !is_alnum(tag.byte(pos)) {
+                return .Skip
+            }
+            pos += 1
+        }
+        let len = pos - start
+        if len == 0 || len > 8 {
+            return .Skip
+        }
+        if count >= 4 {
+            let r = try parse(tag)
+            if r.is_ok() {
+                return .Fallback
+            }
+            return .Skip
+        }
+        starts[count] = start
+        lens[count] = len
+        count += 1
+        if pos < n {
+            pos += 1
+            if pos == n {
+                return .Skip
+            }
+        }
+    }
+    if count == 0 {
+        return .Skip
+    }
+    let llen = lens[0]
+    if !((llen >= 2 && llen <= 3) || (llen >= 5 && llen <= 8)) {
+        return .Skip
+    }
+    if !all_alpha(tag[starts[0]..starts[0] + llen]) {
+        return .Skip
+    }
+    let idx: u64 = 1
+    let has_script = false
+    let script_start: u64 = 0
+    let script_len: u64 = 0
+    if idx < count && lens[idx] == 4 && all_alpha(tag[starts[idx]..starts[idx] + lens[idx]]) {
+        has_script = true
+        script_start = starts[idx]
+        script_len = lens[idx]
+        idx += 1
+    }
+    let has_region = false
+    let region_start: u64 = 0
+    let region_len: u64 = 0
+    if idx < count {
+        let rl = lens[idx]
+        let rt = tag[starts[idx]..starts[idx] + rl]
+        if (rl == 2 && all_alpha(rt)) || (rl == 3 && all_digits(rt)) {
+            has_region = true
+            region_start = starts[idx]
+            region_len = rl
+            idx += 1
+        }
+    }
+    if idx != count {
+        let r = try parse(tag)
+        if r.is_ok() {
+            return .Fallback
+        }
+        return .Skip
+    }
+    let out: [u8; 48] = [0u8; 48]
+    let o: u64 = 0
+    let k: u64 = 0
+    while k < llen {
+        out[o] = to_lower_byte(tag.byte(starts[0] + k))
+        o += 1
+        k += 1
+    }
+    let lang_end = o
+    let sa: u64 = 0
+    let sb: u64 = 0
+    if has_script {
+        out[o] = '-'
+        o += 1
+        sa = o
+        let k2: u64 = 0
+        while k2 < script_len {
+            let c = tag.byte(script_start + k2)
+            out[o] = if k2 == 0 { to_upper_byte(c) } else { to_lower_byte(c) }
+            o += 1
+            k2 += 1
+        }
+        sb = o
+    }
+    let ra: u64 = 0
+    let rb: u64 = 0
+    if has_region {
+        out[o] = '-'
+        o += 1
+        ra = o
+        let k3: u64 = 0
+        while k3 < region_len {
+            out[o] = to_upper_byte(tag.byte(region_start + k3))
+            o += 1
+            k3 += 1
+        }
+        rb = o
+    }
+    if o > MAX_TAG {
+        return .Skip
+    }
+    if table_has(glotte.data.locale.LANGUAGE_ALIASES, out, 0, lang_end) {
+        return .Fallback
+    }
+    if has_script {
+        let sk: [u8; 48] = [0u8; 48]
+        let i: u64 = 0
+        while i < script_len {
+            sk[i] = to_lower_byte(out[sa + i])
+            i += 1
+        }
+        if table_has(glotte.data.locale.SCRIPT_ALIASES, sk, 0, script_len) {
+            return .Fallback
+        }
+    }
+    if has_region {
+        if table_has(glotte.data.locale.TERRITORY_ALIASES, out, ra, region_len) {
+            return .Fallback
+        }
+    }
+    if has_script || has_region {
+        let bk: [u8; 48] = [0u8; 48]
+        let i2: u64 = 0
+        while i2 < o {
+            bk[i2] = to_lower_byte(out[i2])
+            i2 += 1
+        }
+        if table_has(glotte.data.locale.LANGUAGE_ALIASES, bk, 0, o) {
+            return .Fallback
+        }
+    }
+    .Good(SimpleTag {
+        buf: out,
+        len: o,
+        lang_end: lang_end,
+        script_a: sa,
+        script_b: sb,
+        region_a: ra,
+        region_b: rb,
+    })
+}
+
+priv fn simple_from_locale(l: Locale) -> ParseTag {
+    if l.len == 0 {
+        return .Skip
+    }
+    let s = buf_slice(l.buf, 0, l.len.to_u64())
+    simple_from_str(s)
+}
+
+priv fn simple_eq(a: SimpleTag, b: SimpleTag) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len {
+        if a.buf[i] != b.buf[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn simple_prefix_eq(tag: SimpleTag, buf: [u8; 48], n: u64) -> bool {
+    if tag.len != n {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        if tag.buf[i] != buf[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn simple_range_prefix(r: SimpleTag, tag: SimpleTag) -> bool {
+    if tag.len == r.len {
+        return simple_eq(tag, r)
+    }
+    if tag.len < r.len {
+        return false
+    }
+    let i: u64 = 0
+    while i < r.len {
+        if tag.buf[i] != r.buf[i] {
+            return false
+        }
+        i += 1
+    }
+    tag.buf[r.len] == '-'
+}
+
+priv fn simple_span_eq(a: SimpleTag, a1: u64, a2: u64, b: SimpleTag, b1: u64, b2: u64) -> bool {
+    let la = if a2 > a1 { a2 - a1 } else { 0 }
+    let lb = if b2 > b1 { b2 - b1 } else { 0 }
+    if la != lb {
+        return false
+    }
+    let i: u64 = 0
+    while i < la {
+        if a.buf[a1 + i] != b.buf[b1 + i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn simple_same_language(a: SimpleTag, b: SimpleTag) -> bool {
+    if a.lang_end != b.lang_end {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.lang_end {
+        if a.buf[i] != b.buf[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn simple_effective_script(t: SimpleTag) -> str {
+    if t.script_b > t.script_a {
+        return simple_slice(t.buf, t.script_a, t.script_b)
+    }
+    let l = Locale { buf: t.buf, len: t.len.to_u8() }
+    likely_script(l)
+}
+
+priv fn simple_confidence(cw: SimpleTag, cs: SimpleTag, prefer_same_script: bool) -> Confidence {
+    if simple_eq(cw, cs) {
+        return .Exact
+    }
+    if !simple_same_language(cw, cs) {
+        return .None
+    }
+    let w_has_s = cw.script_b > cw.script_a
+    let s_has_s = cs.script_b > cs.script_a
+    let script_same = if w_has_s && s_has_s {
+        simple_span_eq(cw, cw.script_a, cw.script_b, cs, cs.script_a, cs.script_b)
+    } else {
+        simple_effective_script(cw) == simple_effective_script(cs)
+    }
+    let regions_same = simple_span_eq(cw, cw.region_a, cw.region_b, cs, cs.region_a, cs.region_b)
+    let wempty = cw.region_b <= cw.region_a
+    let sempty = cs.region_b <= cs.region_a
+    if script_same {
+        if regions_same || wempty || sempty {
+            return .High
+        }
+        return .Moderate
+    }
+    if !prefer_same_script {
+        if regions_same || wempty || sempty {
+            return .High
+        }
+        return .Moderate
+    }
+    .Low
+}
+
+priv fn parse_accept_fast(header: str) -> FastRanges {
+    let res = FastRanges { ok: true, count: 0, items: [empty_frange(); 16] }
+    let hlen = header.len()
+    let pos: u64 = 0
+    while pos < hlen {
+        let seg_start = pos
+        let seg_end = if header.byte(pos) == ',' { pos } else {
+            let i = pos
+            while i < hlen && header.byte(i) != ',' {
+                i += 1
+            }
+            i
+        }
+        pos = seg_end + 1
+        let s = seg_start
+        let e = seg_end
+        while s < e && header.byte(s) != ';' {
+            s += 1
+        }
+        let tb = trim_bounds(header, seg_start, s)
+        if tb.b <= tb.a {
+            continue
+        }
+        let q: u64 = 1000
+        let valid = true
+        let ppos = if s < e { s + 1 } else { e }
+        let cur = ppos
+        while cur < e {
+            let pe = cur
+            while pe < e && header.byte(pe) != ';' {
+                pe += 1
+            }
+            let pb = trim_bounds(header, cur, pe)
+            if pb.b > pb.a {
+                let qr = q_from_param(header, pb)
+                if qr is .Some(qv) {
+                    if qv is .Some(v) {
+                        q = v
+                    } else {
+                        valid = false
+                    }
+                }
+            }
+            cur = pe + 1
+        }
+        if !valid {
+            continue
+        }
+        if res.count >= 16 {
+            return FastRanges { ok: false, count: 0, items: [empty_frange(); 16] }
+        }
+        if tb.b - tb.a == 1 && header.byte(tb.a) == '*' {
+            res.items[res.count] = FastRange {
+                tag: empty_simple(),
+                q: q,
+                seq: res.count,
+                wildcard: true,
+                present: true,
+            }
+            res.count += 1
+            continue
+        }
+        let tag = header[tb.a..tb.b]
+        let parsed = simple_from_str(tag)
+        if parsed is .Good(st) {
+            res.items[res.count] = FastRange {
+                tag: st,
+                q: q,
+                seq: res.count,
+                wildcard: false,
+                present: true,
+            }
+            res.count += 1
+        } else if parsed is .Fallback {
+            return FastRanges { ok: false, count: 0, items: [empty_frange(); 16] }
+        }
+    }
+    res
+}
+
+priv fn order_ranges(ranges: FastRanges) -> OrderedRanges {
+    let out = OrderedRanges { count: 0, items: [empty_frange(); 16] }
+    let i: u64 = 0
+    while i < ranges.count {
+        let r = ranges.items[i]
+        i += 1
+        if !r.present || r.q == 0 {
+            continue
+        }
+        let j = out.count
+        while j > 0 {
+            let prev = out.items[j - 1]
+            if r.q > prev.q || (r.q == prev.q && r.seq < prev.seq) {
+                out.items[j] = prev
+                j -= 1
+            } else {
+                break
+            }
+        }
+        out.items[j] = r
+        out.count += 1
+    }
+    out
+}
+
+priv fn prepare_supported(supported: [Locale], ranges: [FastRange; 16], range_count: u64) -> Prepared {
+    let out = Prepared { ok: true, count: 0, tags: [empty_simple(); 32], excluded: [false; 32] }
+    let n = supported.len()
+    if n > 32 {
+        out.ok = false
+        return out
+    }
+    let si: u64 = 0
+    while si < n {
+        let parsed = simple_from_locale(supported[si])
+        if parsed is .Good(st) {
+            out.tags[si] = st
+        } else {
+            out.ok = false
+            return out
+        }
+        let ex = false
+        let ri: u64 = 0
+        while ri < range_count {
+            let r = ranges[ri]
+            ri += 1
+            if r.present && r.q == 0 {
+                if r.wildcard || simple_range_prefix(r.tag, out.tags[si]) {
+                    ex = true
+                }
+            }
+        }
+        out.excluded[si] = ex
+        si += 1
+    }
+    out.count = n
+    out
+}
+
+priv fn prepare_tags(supported: [Locale]) -> Prepared {
+    let out = Prepared { ok: true, count: 0, tags: [empty_simple(); 32], excluded: [false; 32] }
+    let n = supported.len()
+    if n > 32 {
+        out.ok = false
+        return out
+    }
+    let si: u64 = 0
+    while si < n {
+        let parsed = simple_from_locale(supported[si])
+        if parsed is .Good(st) {
+            out.tags[si] = st
+        } else {
+            out.ok = false
+            return out
+        }
+        si += 1
+    }
+    out.count = n
+    out
+}
+
+priv fn match_accept_fast(header: str, supported: [Locale]) -> FastResult {
+    let ranges = parse_accept_fast(header)
+    if !ranges.ok {
+        return .Fallback
+    }
+    let prep = prepare_supported(supported, ranges.items, ranges.count)
+    if !prep.ok {
+        return .Fallback
+    }
+    let ordered = order_ranges(ranges)
     let best = root()
     let best_q: u64 = 0
     let found = false
+    let ri: u64 = 0
+    while ri < ordered.count {
+        let r = ordered.items[ri]
+        ri += 1
+        if r.q <= best_q {
+            continue
+        }
+        let chosen = root()
+        let matched = false
+        if r.wildcard {
+            let si: u64 = 0
+            while si < prep.count {
+                if !prep.excluded[si] {
+                    chosen = supported[si]
+                    matched = true
+                    break
+                }
+                si += 1
+            }
+        } else {
+            let si: u64 = 0
+            while si < prep.count {
+                if !prep.excluded[si] && simple_eq(prep.tags[si], r.tag) {
+                    chosen = supported[si]
+                    matched = true
+                    break
+                }
+                si += 1
+            }
+            if !matched {
+                let best_i: u64 = 999
+                let best_rank: u64 = 0
+                let sj: u64 = 0
+                while sj < prep.count {
+                    if !prep.excluded[sj] {
+                        let c = simple_confidence(r.tag, prep.tags[sj], true)
+                        let rank = confidence_rank(c)
+                        if rank > best_rank {
+                            best_rank = rank
+                            best_i = sj
+                        }
+                    }
+                    sj += 1
+                }
+                if best_rank > 0 {
+                    chosen = supported[best_i]
+                    matched = true
+                }
+            }
+        }
+        if matched {
+            best = chosen
+            best_q = r.q
+            found = true
+        }
+    }
+    if found {
+        .Found(best)
+    } else {
+        .Found(root())
+    }
+}
+
+priv fn negotiate_lookup_fast(header: str, supported: [Locale]) -> FastResult {
+    let ranges = parse_accept_fast(header)
+    if !ranges.ok {
+        return .Fallback
+    }
+    let prep = prepare_supported(supported, ranges.items, ranges.count)
+    if !prep.ok {
+        return .Fallback
+    }
+    let ordered = order_ranges(ranges)
+    let ri: u64 = 0
+    while ri < ordered.count {
+        let r = ordered.items[ri]
+        ri += 1
+        if r.wildcard {
+            let si: u64 = 0
+            while si < prep.count {
+                if !prep.excluded[si] {
+                    return .Found(supported[si])
+                }
+                si += 1
+            }
+            continue
+        }
+        let cut = r.tag.len
+        let done = false
+        while !done {
+            let si: u64 = 0
+            while si < prep.count {
+                if !prep.excluded[si] && simple_prefix_eq(prep.tags[si], r.tag.buf, cut) {
+                    return .Found(supported[si])
+                }
+                si += 1
+            }
+            if cut == 0 {
+                done = true
+            } else {
+                let k = cut
+                while k > 0 && r.tag.buf[k - 1] != '-' {
+                    k -= 1
+                }
+                if k == 0 {
+                    done = true
+                } else {
+                    cut = k - 1
+                }
+            }
+        }
+    }
+    .NotFound
+}
+
+priv fn negotiate_filter_fast(header: str, supported: [Locale]) -> Option<Vec<Locale>> {
+    let ranges = parse_accept_fast(header)
+    if !ranges.ok {
+        return .None
+    }
+    let prep = prepare_supported(supported, ranges.items, ranges.count)
+    if !prep.ok {
+        return .None
+    }
+    let ordered = order_ranges(ranges)
+    let out: Vec<Locale> = []
+    let ri: u64 = 0
+    while ri < ordered.count {
+        let r = ordered.items[ri]
+        ri += 1
+        let si: u64 = 0
+        while si < prep.count {
+            if !prep.excluded[si] && !locale_in_list(out, supported[si]) {
+                let ok = if r.wildcard {
+                    true
+                } else {
+                    simple_range_prefix(r.tag, prep.tags[si])
+                }
+                if ok {
+                    out.push(supported[si])
+                }
+            }
+            si += 1
+        }
+    }
+    .Some(out)
+}
+
+priv fn best_match_prefer_fast(want: [Locale], supported: [Locale], prefer_same_script: bool) -> Option<Match> {
+    if want.len() > 32 {
+        return .None
+    }
+    let prep = prepare_tags(supported)
+    if !prep.ok {
+        return .None
+    }
+    let best = root()
+    let best_c: Confidence = .None
+    let best_rank: u64 = 0
+    let wi: u64 = 0
+    while wi < want.len() {
+        let parsed = simple_from_locale(want[wi])
+        wi += 1
+        if parsed is .Good(cw) {
+            let si: u64 = 0
+            while si < prep.count {
+                let c = simple_confidence(cw, prep.tags[si], prefer_same_script)
+                let r = confidence_rank(c)
+                if r > best_rank {
+                    best = supported[si]
+                    best_c = c
+                    best_rank = r
+                }
+                si += 1
+            }
+        } else {
+            return .None
+        }
+    }
+    .Some(Match { locale: best, confidence: best_c })
+}
+
+priv fn parse_accept(header: str) -> Vec<AcceptRange> {
+    let out: Vec<AcceptRange> = []
     let hlen = header.len()
     let pos: u64 = 0
     while pos < hlen {
@@ -1618,18 +2439,12 @@ pub fn match_accept(header: str, supported: [Locale]) -> Locale {
             }
             cur = pe + 1
         }
-        if !valid || q == 0 {
+        if !valid {
             continue
         }
+        let seq = out.len()
         if tspan.b - tspan.a == 1 && header.byte(tspan.a) == '*' {
-            if supported.len() == 0 {
-                continue
-            }
-            if q > best_q {
-                best = supported[0]
-                best_q = q
-                found = true
-            }
+            out.push(AcceptRange { tag: "*", q: q, seq: seq, wildcard: true })
             continue
         }
         let tag = header[tspan.a..tspan.b]
@@ -1638,29 +2453,223 @@ pub fn match_accept(header: str, supported: [Locale]) -> Locale {
             continue
         }
         let .Ok(loc) = parsed else { continue }
-        // Fast exact path; otherwise fall back to confidence-based matching.
-        let chosen = root()
-        let matched = false
+        let base = base_tag(canonicalize(loc))
+        if base.is_empty() {
+            continue
+        }
+        out.push(AcceptRange { tag: base, q: q, seq: seq, wildcard: false })
+    }
+    out
+}
+
+priv fn sorted_ranges(ranges: [AcceptRange]) -> Vec<AcceptRange> {
+    let out: Vec<AcceptRange> = []
+    for r in ranges {
+        if r.q > 0 {
+            out.push(AcceptRange { tag: r.tag.clone(), q: r.q, seq: r.seq, wildcard: r.wildcard })
+        }
+    }
+    out.sort_by { a, b =>
+        if a.q > b.q {
+            .Less
+        } else if a.q < b.q {
+            .Greater
+        } else if a.seq < b.seq {
+            .Less
+        } else if a.seq > b.seq {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    out
+}
+
+priv fn range_excludes(ranges: [AcceptRange], locale: Locale) -> bool {
+    let tag = base_tag(canonicalize(locale))
+    for r in ranges {
+        if r.q == 0 {
+            if r.wildcard {
+                return true
+            }
+            if range_prefix_matches(r.tag, tag) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn locale_in_list(list: [Locale], loc: Locale) -> bool {
+    for item in list {
+        if equal(item, loc) {
+            return true
+        }
+    }
+    false
+}
+
+/// RFC 4647 lookup: pick the first supported locale for the highest-priority range,
+/// truncating the requested range one subtag at a time until it matches.
+pub fn negotiate_lookup(header: str, supported: [Locale]) -> Option<Locale> {
+    let fast = negotiate_lookup_fast(header, supported)
+    if fast is .Found(loc) {
+        return .Some(loc)
+    }
+    if fast is .NotFound {
+        return .None
+    }
+    let ranges = parse_accept(header)
+    let ordered = sorted_ranges(ranges)
+    let ri: u64 = 0
+    while ri < ordered.len() {
+        let r = ordered[ri]
+        ri += 1
+        if r.wildcard {
+            let si: u64 = 0
+            while si < supported.len() {
+                if !range_excludes(ranges, supported[si]) {
+                    return .Some(supported[si])
+                }
+                si += 1
+            }
+            continue
+        }
+        let cands = prefix_tags(r.tag)
+        let ci: u64 = 0
+        while ci < cands.len() {
+            let cand = cands[ci]
+            ci += 1
+            let si: u64 = 0
+            while si < supported.len() {
+                let loc = supported[si]
+                si += 1
+                if range_excludes(ranges, loc) {
+                    continue
+                }
+                if base_tag(canonicalize(loc)) == cand {
+                    return .Some(loc)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// RFC 4647 filtering: every supported locale matched by an acceptable range,
+/// ordered by range priority then by supported order.
+pub fn negotiate_filter(header: str, supported: [Locale]) -> Vec<Locale> {
+    if negotiate_filter_fast(header, supported) is .Some(matches) {
+        return matches
+    }
+    let ranges = parse_accept(header)
+    let ordered = sorted_ranges(ranges)
+    let out: Vec<Locale> = []
+    let ri: u64 = 0
+    while ri < ordered.len() {
+        let r = ordered[ri]
+        ri += 1
         let si: u64 = 0
         while si < supported.len() {
-            if equal(loc, supported[si]) {
-                chosen = supported[si]
-                matched = true
-                break
-            }
+            let loc = supported[si]
             si += 1
-        }
-        if !matched {
-            let cw = canonicalize(loc)
-            let m = best_match_canon_want(cw, supported, true)
-            if m.confidence == .None {
+            if locale_in_list(out, loc) || range_excludes(ranges, loc) {
                 continue
             }
-            chosen = m.locale
+            let ok = if r.wildcard {
+                true
+            } else {
+                range_prefix_matches(r.tag, base_tag(canonicalize(loc)))
+            }
+            if ok {
+                out.push(loc)
+            }
         }
-        if q > best_q {
+    }
+    out
+}
+
+priv fn best_match_available(cw: Locale, supported: [Locale], ranges: [AcceptRange]) -> Match {
+    let best = root()
+    let best_c: Confidence = .None
+    let best_rank: u64 = 0
+    let si: u64 = 0
+    while si < supported.len() {
+        let loc = supported[si]
+        si += 1
+        if range_excludes(ranges, loc) {
+            continue
+        }
+        let cs = canonicalize(loc)
+        let c = match_confidence_canon(cw, cs, true)
+        let r = confidence_rank(c)
+        if r > best_rank {
+            best = loc
+            best_c = c
+            best_rank = r
+        }
+    }
+    Match { locale: best, confidence: best_c }
+}
+
+/// Pick the best supported locale for an Accept-Language header.
+/// Entries with q=0 exclude their range, `*` matches anything, malformed entries are ignored.
+pub fn match_accept(header: str, supported: [Locale]) -> Locale {
+    if match_accept_fast(header, supported) is .Found(loc) {
+        return loc
+    }
+    let best = root()
+    let best_q: u64 = 0
+    let found = false
+    let ranges = parse_accept(header)
+    let ordered = sorted_ranges(ranges)
+    let ri: u64 = 0
+    while ri < ordered.len() {
+        let r = ordered[ri]
+        ri += 1
+        if r.q <= best_q {
+            continue
+        }
+        let chosen = root()
+        let matched = false
+        if r.wildcard {
+            let si: u64 = 0
+            while si < supported.len() {
+                if !range_excludes(ranges, supported[si]) {
+                    chosen = supported[si]
+                    matched = true
+                    break
+                }
+                si += 1
+            }
+        } else {
+            let si: u64 = 0
+            while si < supported.len() {
+                let loc = supported[si]
+                si += 1
+                if range_excludes(ranges, loc) {
+                    continue
+                }
+                if base_tag(canonicalize(loc)) == r.tag {
+                    chosen = loc
+                    matched = true
+                    break
+                }
+            }
+            if !matched {
+                let pr = try parse(r.tag)
+                let .Ok(want) = pr else { continue }
+                let cw = canonicalize(want)
+                let m = best_match_available(cw, supported, ranges)
+                if m.confidence != .None {
+                    chosen = m.locale
+                    matched = true
+                }
+            }
+        }
+        if matched {
             best = chosen
-            best_q = q
+            best_q = r.q
             found = true
         }
     }
@@ -1685,4 +2694,120 @@ pub fn equal(a: Locale, b: Locale) -> bool {
         i += 1
     }
     true
+}
+
+priv fn is_rtl_language(lang: str) -> bool {
+    lang == "ar" || lang == "he" || lang == "fa" || lang == "ur" || lang == "yi" || lang == "ps" || lang == "sd" || lang == "ug" || lang == "dv" || lang == "ckb" || lang == "arc" || lang == "syr" || lang == "nqo" || lang == "rhg" || lang == "ks" || lang == "ku" || lang == "pnb" || lang == "bal" || lang == "bgn" || lang == "khw" || lang == "lki" || lang == "mzn" || lang == "azb" || lang == "glk" || lang == "haz" || lang == "prs" || lang == "ary" || lang == "arz" || lang == "apc" || lang == "acm" || lang == "aeb" || lang == "ars" || lang == "ajp" || lang == "afb"
+}
+
+priv fn is_rtl_script(script: str) -> bool {
+    script == "Arab" || script == "Hebr" || script == "Syrc" || script == "Thaa" || script == "Nkoo" || script == "Adlm" || script == "Mand" || script == "Samr" || script == "Mroo" || script == "Rohg" || script == "Yezi" || script == "Khar" || script == "Sogd" || script == "Sogo" || script == "Elym" || script == "Hatr" || script == "Mani" || script == "Mend" || script == "Avst" || script == "Palm" || script == "Phnx" || script == "Lydi" || script == "Cprt" || script == "Narb" || script == "Nbat" || script == "Sarb" || script == "Armi" || script == "Phli" || script == "Prti" || script == "Phlp" || script == "Orkh" || script == "Ougr" || script == "Chrs" || script == "Hung" || script == "Gara" || script == "Kits"
+}
+
+/// Text flow direction: an explicit script wins, then the language list,
+/// then the likely script from CLDR likely-subtags data.
+pub fn text_direction(l: Locale) -> Direction {
+    let sp = script_span(l)
+    if sp.b > sp.a {
+        if is_rtl_script(buf_slice(l.buf, sp.a, sp.b)) {
+            return .Rtl
+        }
+        return .Ltr
+    }
+    if is_rtl_language(language(l)) {
+        return .Rtl
+    }
+    if is_rtl_script(effective_script(l)) {
+        return .Rtl
+    }
+    .Ltr
+}
+
+/// True when the locale reads right-to-left.
+pub fn is_rtl(l: Locale) -> bool {
+    if text_direction(l) is .Rtl {
+        true
+    } else {
+        false
+    }
+}
+
+priv fn eq_pos(entry: str) -> u64 {
+    let i: u64 = 0
+    while i < entry.len() {
+        if entry.byte(i) == '=' {
+            return i
+        }
+        i += 1
+    }
+    entry.len()
+}
+
+/// Parse a POSIX locale name such as `fr_FR.UTF-8@euro` into a locale.
+/// Encoding (`.UTF-8`) and modifier (`@euro`) are stripped; `_` becomes `-`.
+pub fn parse_posix(raw: str) -> Option<Locale> {
+    let tb = trim_bounds(raw, 0, raw.len())
+    if tb.b <= tb.a {
+        return .None
+    }
+    let stop: u64 = tb.b
+    let i: u64 = tb.a
+    while i < tb.b {
+        let c = raw.byte(i)
+        if c == '.' || c == '@' {
+            stop = i
+            break
+        }
+        i += 1
+    }
+    if stop <= tb.a {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(stop - tb.a)
+    let k: u64 = tb.a
+    while k < stop {
+        let c = raw.byte(k)
+        if c == '_' {
+            out.push_byte('-')
+        } else {
+            out.push_byte(c)
+        }
+        k += 1
+    }
+    let tag = out.to_str() ?? ""
+    if tag == "C" || tag == "POSIX" || tag == "c" || tag == "posix" {
+        return .None
+    }
+    let r = try parse(tag)
+    let .Ok(loc) = r else { return .None }
+    .Some(loc)
+}
+
+/// Detect a locale from POSIX environment entries (`KEY=VALUE` pairs).
+/// Precedence: LC_ALL, then LC_MESSAGES, then LANG. `C`/`POSIX` yield `.None`.
+pub fn from_env(env: [str]) -> Option<Locale> {
+    let keys: [str; 3] = ["LC_ALL", "LC_MESSAGES", "LANG"]
+    let ki: u64 = 0
+    while ki < 3 {
+        let key = keys[ki]
+        ki += 1
+        let found = false
+        let value = ""
+        let ei: u64 = 0
+        while ei < env.len() && !found {
+            let entry = env[ei]
+            ei += 1
+            let eq = eq_pos(entry)
+            if eq < entry.len() && entry[0..eq] == key {
+                if eq + 1 < entry.len() && !entry[eq + 1..entry.len()].is_empty() {
+                    value = entry[eq + 1..entry.len()].clone()
+                    found = true
+                }
+            }
+        }
+        if found {
+            return parse_posix(value)
+        }
+    }
+    .None
 }

@@ -1,0 +1,111 @@
+namespace bench_competitors
+
+pub fn bench_plural_triple_pl_ru_fr_glotte(mut b: std.perf.Bencher) -> u64 {
+    let pl = g_loc("pl")
+    let ru = g_loc("ru")
+    let fr = g_loc("fr")
+    let acc = 0u64
+    let n = 0i64
+    while b.step() {
+        let c1 = glotte.plural.category_i64(pl, n, .Cardinal)
+        let c2 = glotte.plural.category_i64(ru, n, .Cardinal)
+        let c3 = glotte.plural.category_i64(fr, n, .Cardinal)
+        acc = acc.wrapping_add(if c1 == .Few { 1u64 } else { 0u64 })
+        acc = acc.wrapping_add(if c2 == .One { 2u64 } else { 0u64 })
+        acc = acc.wrapping_add(if c3 == .Many { 4u64 } else { 0u64 })
+        n = (n + 1i64) % 10000i64
+    }
+    acc
+}
+
+pub fn bench_plural_triple_pl_ru_fr_i18n(mut b: std.perf.Bencher) -> u64 {
+    let pl = i_loc("pl")
+    let ru = i_loc("ru")
+    let fr = i_loc("fr")
+    let acc = 0u64
+    let n = 0i64
+    while b.step() {
+        let c1 = i18n.plural_cardinal_i64(pl, n)
+        let c2 = i18n.plural_cardinal_i64(ru, n)
+        let c3 = i18n.plural_cardinal_i64(fr, n)
+        acc = acc.wrapping_add(if c1 == .Few { 1u64 } else { 0u64 })
+        acc = acc.wrapping_add(if c2 == .One { 2u64 } else { 0u64 })
+        acc = acc.wrapping_add(if c3 == .Many { 4u64 } else { 0u64 })
+        n = (n + 1i64) % 10000i64
+    }
+    acc
+}
+
+pub fn bench_plural_triple_ar_sl_lt_glotte(mut b: std.perf.Bencher) -> u64 {
+    let ar = g_loc("ar")
+    let sl = g_loc("sl")
+    let lt = g_loc("lt")
+    let acc = 0u64
+    let n = 0i64
+    while b.step() {
+        let c1 = glotte.plural.category_i64(ar, n, .Cardinal)
+        let c2 = glotte.plural.category_i64(sl, n, .Cardinal)
+        let c3 = glotte.plural.category_i64(lt, n, .Cardinal)
+        acc = acc.wrapping_add(if c1 == .Many { 1u64 } else { 0u64 })
+        acc = acc.wrapping_add(if c2 == .Two { 2u64 } else { 0u64 })
+        acc = acc.wrapping_add(if c3 == .Few { 4u64 } else { 0u64 })
+        n = (n + 1i64) % 1000i64
+    }
+    acc
+}
+
+pub fn bench_plural_triple_ar_sl_lt_i18n(mut b: std.perf.Bencher) -> u64 {
+    let ar = i_loc("ar")
+    let sl = i_loc("sl")
+    let lt = i_loc("lt")
+    let acc = 0u64
+    let n = 0i64
+    while b.step() {
+        let c1 = i18n.plural_cardinal_i64(ar, n)
+        let c2 = i18n.plural_cardinal_i64(sl, n)
+        let c3 = i18n.plural_cardinal_i64(lt, n)
+        acc = acc.wrapping_add(if c1 == .Many { 1u64 } else { 0u64 })
+        acc = acc.wrapping_add(if c2 == .Two { 2u64 } else { 0u64 })
+        acc = acc.wrapping_add(if c3 == .Few { 4u64 } else { 0u64 })
+        n = (n + 1i64) % 1000i64
+    }
+    acc
+}
+
+pub fn bench_plural_single_glotte(mut b: std.perf.Bencher) -> u64 {
+    let en = g_loc("en")
+    let fr = g_loc("fr")
+    let ar = g_loc("ar")
+    let ja = g_loc("ja")
+    let ru = g_loc("ru")
+    let acc = 0u64
+    let n = 0i64
+    while b.step() {
+        acc = acc.wrapping_add(g_category_index(glotte.plural.category_i64(en, n, .Cardinal)))
+        acc = acc.wrapping_add(g_category_index(glotte.plural.category_i64(fr, n, .Cardinal)))
+        acc = acc.wrapping_add(g_category_index(glotte.plural.category_i64(ar, n, .Cardinal)))
+        acc = acc.wrapping_add(g_category_index(glotte.plural.category_i64(ja, n, .Cardinal)))
+        acc = acc.wrapping_add(g_category_index(glotte.plural.category_i64(ru, n, .Cardinal)))
+        n = (n + 1i64) % 1000i64
+    }
+    acc
+}
+
+pub fn bench_plural_single_i18n(mut b: std.perf.Bencher) -> u64 {
+    let en = i_loc("en")
+    let fr = i_loc("fr")
+    let ar = i_loc("ar")
+    let ja = i_loc("ja")
+    let ru = i_loc("ru")
+    let acc = 0u64
+    let n = 0i64
+    while b.step() {
+        acc = acc.wrapping_add(i_category_index(i18n.plural_cardinal_i64(en, n)))
+        acc = acc.wrapping_add(i_category_index(i18n.plural_cardinal_i64(fr, n)))
+        acc = acc.wrapping_add(i_category_index(i18n.plural_cardinal_i64(ar, n)))
+        acc = acc.wrapping_add(i_category_index(i18n.plural_cardinal_i64(ja, n)))
+        acc = acc.wrapping_add(i_category_index(i18n.plural_cardinal_i64(ru, n)))
+        n = (n + 1i64) % 1000i64
+    }
+    acc
+}

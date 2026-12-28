@@ -124,6 +124,26 @@ test "unknown locale falls back to other" {
     assert categories(loc("xx"), .Cardinal) == 32
 }
 
+test "fast path agrees with bytecode" {
+    let tags: [str] = ["en", "fr", "ar", "ja", "ru", "de", "es", "it", "pt", "zh", "ko", "hi", "pl", "tr", "id", "sl", "lt"]
+    let edges: [u64] = [0, 1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 19, 21, 22, 23, 25, 100, 101, 102, 103, 110, 111, 112, 113, 114, 199, 200, 1000, 1000000, 1000001, 2000000, 123456789]
+    for tag in tags {
+        let l = loc(tag)
+        for kb in 0..2 {
+            let kind: PluralKind = if kb == 0 { .Cardinal } else { .Ordinal }
+            let n: u64 = 0
+            while n < 250 {
+                assert category_u64(l, n, kind) == category_operands(l, operands_u64(n), kind)
+                n += 1
+            }
+            for v in edges {
+                assert category_u64(l, v, kind) == category_operands(l, operands_u64(v), kind)
+            }
+            assert category_i64(l, -21, kind) == category_u64(l, 21, kind)
+        }
+    }
+}
+
 test "operands from decimal digits" {
     let a = operands(dec("0.230"))
     assert a.i_len == 1

@@ -1,0 +1,338 @@
+/// CLDR localized month names, weekday names, date orders, clock cycles, and relative-time labels.
+namespace i18n
+
+/// Ordering of year, month, and day fields in civil date formatting.
+@derive(Copy, Eq, Show)
+priv enum DateOrder {
+    Mdy
+    Dmy
+    Ymd
+}
+
+/// Locale calendar formatting configuration.
+priv struct DatePattern {
+    order: DateOrder
+    short_sep: str
+    pad_short: bool
+    day_dot: bool
+    hour12_default: bool
+    am_label: str
+    pm_label: str
+    pm_prefix: bool
+    cjk_style: u8 // 0 = none, 1 = zh/ja (2026年12月26日), 2 = ko (2026년 12월 26일)
+}
+
+priv fn date_pattern_for(locale: Locale) -> DatePattern {
+    let lang = locale.language
+    let reg = locale.effective_region()
+    if lang == "en" {
+        if reg == .Some("US") || reg == .Some("PH") {
+            return DatePattern {
+                order: .Mdy, short_sep: "/", pad_short: false, day_dot: false,
+                hour12_default: true, am_label: "AM", pm_label: "PM", pm_prefix: false, cjk_style: 0u8,
+            }
+        }
+        return DatePattern {
+            order: .Dmy, short_sep: "/", pad_short: true, day_dot: false,
+            hour12_default: false, am_label: "am", pm_label: "pm", pm_prefix: false, cjk_style: 0u8,
+        }
+    }
+    match lang {
+        "zh" => DatePattern {
+            order: .Ymd, short_sep: "/", pad_short: false, day_dot: false,
+            hour12_default: false, am_label: "上午", pm_label: "下午", pm_prefix: true, cjk_style: 1u8,
+        }
+        "ja" => DatePattern {
+            order: .Ymd, short_sep: "/", pad_short: true, day_dot: false,
+            hour12_default: false, am_label: "午前", pm_label: "午後", pm_prefix: true, cjk_style: 1u8,
+        }
+        "ko" => DatePattern {
+            order: .Ymd, short_sep: ". ", pad_short: false, day_dot: true,
+            hour12_default: true, am_label: "오전", pm_label: "오후", pm_prefix: true, cjk_style: 2u8,
+        }
+        "de" | "fi" | "cs" | "sk" | "da" | "nb" | "no" | "nn" | "ru" | "uk" | "pl" | "tr" | "ro" => DatePattern {
+            order: .Dmy, short_sep: ".", pad_short: true, day_dot: lang == "de" || lang == "fi" || lang == "cs" || lang == "da" || lang == "nb" || lang == "no",
+            hour12_default: false, am_label: "AM", pm_label: "PM", pm_prefix: false, cjk_style: 0u8,
+        }
+        "sv" => DatePattern {
+            order: .Ymd, short_sep: "-", pad_short: true, day_dot: false,
+            hour12_default: false, am_label: "fm", pm_label: "em", pm_prefix: false, cjk_style: 0u8,
+        }
+        "hi" => DatePattern {
+            order: .Dmy, short_sep: "/", pad_short: true, day_dot: false,
+            hour12_default: true, am_label: "am", pm_label: "pm", pm_prefix: false, cjk_style: 0u8,
+        }
+        "nl" => DatePattern {
+            order: .Dmy, short_sep: "-", pad_short: true, day_dot: false,
+            hour12_default: false, am_label: "a.m.", pm_label: "p.m.", pm_prefix: false, cjk_style: 0u8,
+        }
+        "ar" => DatePattern {
+            order: .Dmy, short_sep: "/", pad_short: false, day_dot: false,
+            hour12_default: true, am_label: "ص", pm_label: "م", pm_prefix: false, cjk_style: 0u8,
+        }
+        "he" => DatePattern {
+            order: .Dmy, short_sep: ".", pad_short: false, day_dot: false,
+            hour12_default: false, am_label: "AM", pm_label: "PM", pm_prefix: false, cjk_style: 0u8,
+        }
+        _ => DatePattern {
+            order: .Dmy, short_sep: "/", pad_short: true, day_dot: false,
+            hour12_default: false, am_label: "AM", pm_label: "PM", pm_prefix: false, cjk_style: 0u8,
+        }
+    }
+}
+
+priv fn localized_months_long(lang: str) -> [str; 12] {
+    match lang {
+        "es" => ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"]
+        "zh" => ["1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月"]
+        "hi" => ["जनवरी", "फ़रवरी", "मार्च", "अप्रैल", "मई", "जून", "जुलाई", "अगस्त", "सितंबर", "अक्तूबर", "नवंबर", "दिसंबर"]
+        "fr" => ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"]
+        "de" => ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember"]
+        "ja" => ["1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月"]
+        "pt" => ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"]
+        "nl" => ["januari", "februari", "maart", "april", "mei", "juni", "juli", "augustus", "september", "oktober", "november", "december"]
+        "ko" => ["1월", "2월", "3월", "4월", "5월", "6월", "7월", "8월", "9월", "10월", "11월", "12월"]
+        "pl" => ["stycznia", "lutego", "marca", "kwietnia", "maja", "czerwca", "lipca", "sierpnia", "września", "października", "listopada", "grudnia"]
+        "it" => ["gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto", "settembre", "ottobre", "novembre", "dicembre"]
+        "ru" => ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"]
+        "tr" => ["Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz", "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık"]
+        "id" => ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober", "November", "Desember"]
+        "vi" => ["tháng 1", "tháng 2", "tháng 3", "tháng 4", "tháng 5", "tháng 6", "tháng 7", "tháng 8", "tháng 9", "tháng 10", "tháng 11", "tháng 12"]
+        "sv" => ["januari", "februari", "mars", "april", "maj", "juni", "juli", "augusti", "september", "oktober", "november", "december"]
+        "da" => ["januar", "februar", "marts", "april", "maj", "juni", "juli", "august", "september", "oktober", "november", "december"]
+        "fi" => ["tammikuuta", "helmikuuta", "maaliskuuta", "huhtikuuta", "toukokuuta", "kesäkuuta", "heinäkuuta", "elokuuta", "syyskuuta", "lokakuuta", "marraskuuta", "joulukuuta"]
+        "uk" => ["січня", "лютого", "березня", "квітня", "травня", "червня", "липня", "серпня", "вересня", "жовтня", "листопада", "грудня"]
+        "cs" => ["ledna", "února", "března", "dubna", "května", "června", "července", "srpna", "září", "října", "listopadu", "prosince"]
+        "ro" => ["ianuarie", "februarie", "martie", "aprilie", "mai", "iunie", "iulie", "august", "septembrie", "octombrie", "noiembrie", "decembrie"]
+        "th" => ["มกราคม", "กุมภาพันธ์", "มีนาคม", "เมษายน", "พฤษภาคม", "มิถุนายน", "กรกฎาคม", "สิงหาคม", "กันยายน", "ตุลาคม", "พฤศจิกายน", "ธันวาคม"]
+        "ar" => ["يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"]
+        "he" => ["ינואר", "פברואר", "מרץ", "אפריל", "מאי", "יוני", "יולי", "אוגוסט", "ספטמבר", "אוקטובר", "נובמבר", "דצמבר"]
+        _ => ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    }
+}
+
+priv fn localized_months_short(lang: str) -> [str; 12] {
+    match lang {
+        "es" => ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sept", "oct", "nov", "dic"]
+        "zh" => ["1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月"]
+        "hi" => ["जन॰", "फ़र॰", "मार्च", "अप्रैल", "मई", "जून", "जुल॰", "अग॰", "सित॰", "अक्तू॰", "नवं॰", "दिस॰"]
+        "fr" => ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."]
+        "de" => ["Jan.", "Feb.", "März", "Apr.", "Mai", "Juni", "Juli", "Aug.", "Sept.", "Okt.", "Nov.", "Dez."]
+        "ja" => ["1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月"]
+        "pt" => ["jan.", "fev.", "mar.", "abr.", "mai.", "jun.", "jul.", "ago.", "set.", "out.", "nov.", "dez."]
+        "nl" => ["jan", "feb", "mrt", "apr", "mei", "jun", "jul", "aug", "sep", "okt", "nov", "dec"]
+        "ko" => ["1월", "2월", "3월", "4월", "5월", "6월", "7월", "8월", "9월", "10월", "11월", "12월"]
+        "pl" => ["sty", "lut", "mar", "kwi", "maj", "cze", "lip", "sie", "wrz", "paź", "lis", "gru"]
+        "it" => ["gen", "feb", "mar", "apr", "mag", "giu", "lug", "ago", "set", "ott", "nov", "dic"]
+        "ru" => ["янв.", "февр.", "мар.", "апр.", "мая", "июн.", "июл.", "авг.", "сент.", "окт.", "нояб.", "дек."]
+        "tr" => ["Oca", "Şub", "Mar", "Nis", "May", "Haz", "Tem", "Ağu", "Eyl", "Eki", "Kas", "Ara"]
+        "id" => ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"]
+        "vi" => ["thg 1", "thg 2", "thg 3", "thg 4", "thg 5", "thg 6", "thg 7", "thg 8", "thg 9", "thg 10", "thg 11", "thg 12"]
+        "sv" => ["jan.", "feb.", "mars", "apr.", "maj", "juni", "juli", "aug.", "sep.", "okt.", "nov.", "dec."]
+        "da" => ["jan.", "feb.", "mar.", "apr.", "maj", "jun.", "jul.", "aug.", "sep.", "okt.", "nov.", "dec."]
+        "fi" => ["tammi", "helmi", "maalis", "huhti", "touko", "kesä", "heinä", "elo", "syys", "loka", "marras", "joulu"]
+        "uk" => ["січ.", "лют.", "бер.", "квіт.", "трав.", "черв.", "лип.", "серп.", "вер.", "жовт.", "лист.", "груд."]
+        "cs" => ["led", "úno", "bře", "dub", "kvě", "čvn", "čvc", "srp", "zář", "říj", "lis", "pro"]
+        "ro" => ["ian.", "feb.", "mar.", "apr.", "mai", "iun.", "iul.", "aug.", "sept.", "oct.", "nov.", "dec."]
+        "th" => ["ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."]
+        "ar" => ["يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"]
+        "he" => ["ינו׳", "פבר׳", "מרץ", "אפר׳", "מאי", "יוני", "יולי", "אוג׳", "ספט׳", "אוק׳", "נוב׳", "דצמ׳"]
+        _ => ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    }
+}
+
+priv fn localized_weekdays_long(lang: str) -> [str; 7] {
+    match lang {
+        "es" => ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"]
+        "zh" => ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
+        "hi" => ["सोमवार", "मंगलवार", "बुधवार", "गुरुवार", "शुक्रवार", "शनिवार", "रविवार"]
+        "fr" => ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
+        "de" => ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"]
+        "ja" => ["月曜日", "火曜日", "水曜日", "木曜日", "金曜日", "土曜日", "日曜日"]
+        "pt" => ["segunda-feira", "terça-feira", "quarta-feira", "quinta-feira", "sexta-feira", "sábado", "domingo"]
+        "nl" => ["maandag", "dinsdag", "woensdag", "donderdag", "vrijdag", "zaterdag", "zondag"]
+        "ko" => ["월요일", "화요일", "수요일", "목요일", "금요일", "토요일", "일요일"]
+        "pl" => ["poniedziałek", "wtorek", "środa", "czwartek", "piątek", "sobota", "niedziela"]
+        "it" => ["lunedì", "martedì", "mercoledì", "giovedì", "venerdì", "sabato", "domenica"]
+        "ru" => ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
+        "tr" => ["Pazartesi", "Salı", "Çarşamba", "Perşembe", "Cuma", "Cumartesi", "Pazar"]
+        "id" => ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"]
+        "vi" => ["Thứ Hai", "Thứ Ba", "Thứ Tư", "Thứ Năm", "Thứ Sáu", "Thứ Bảy", "Chủ Nhật"]
+        "sv" => ["måndag", "tisdag", "onsdag", "torsdag", "fredag", "lördag", "söndag"]
+        "da" => ["mandag", "tirsdag", "onsdag", "torsdag", "fredag", "lørdag", "søndag"]
+        "fi" => ["maanantai", "tiistai", "keskiviikko", "torstai", "perjantai", "lauantai", "sunnuntai"]
+        "uk" => ["понеділок", "вівторок", "середа", "четвер", "пʼятниця", "субота", "неділя"]
+        "cs" => ["pondělí", "úterý", "středa", "čtvrtek", "pátek", "sobota", "neděle"]
+        "ro" => ["luni", "marți", "miercuri", "joi", "vineri", "sâmbătă", "duminică"]
+        "th" => ["วันจันทร์", "วันอังคาร", "วันพุธ", "วันพฤหัสบดี", "วันศุกร์", "วันเสาร์", "วันอาทิตย์"]
+        "ar" => ["الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد"]
+        "he" => ["יום שני", "יום שלישי", "יום רביעי", "יום חמישי", "יום שישי", "יום שבת", "יום ראשון"]
+        _ => ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+    }
+}
+
+priv fn localized_weekdays_short(lang: str) -> [str; 7] {
+    match lang {
+        "es" => ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"]
+        "zh" => ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+        "hi" => ["सोम", "मंगल", "बुध", "गुरु", "शुक्र", "शनि", "रवि"]
+        "fr" => ["lun.", "mar.", "mer.", "jeu.", "ven.", "sam.", "dim."]
+        "de" => ["Mo.", "Di.", "Mi.", "Do.", "Fr.", "Sa.", "So."]
+        "ja" => ["月", "火", "水", "木", "金", "土", "日"]
+        "pt" => ["seg.", "ter.", "qua.", "qui.", "sex.", "sáb.", "dom."]
+        "nl" => ["ma", "di", "wo", "do", "vr", "za", "zo"]
+        "ko" => ["월", "화", "수", "목", "금", "토", "일"]
+        "pl" => ["pon.", "wt.", "śr.", "czw.", "pt.", "sob.", "niedz."]
+        "it" => ["lun", "mar", "mer", "gio", "ven", "sab", "dom"]
+        "ru" => ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
+        "tr" => ["Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"]
+        "id" => ["Sen", "Sel", "Rab", "Kam", "Jum", "Sab", "Min"]
+        "vi" => ["Th 2", "Th 3", "Th 4", "Th 5", "Th 6", "Th 7", "CN"]
+        "sv" => ["mån", "tis", "ons", "tors", "fre", "lör", "sön"]
+        "da" => ["man.", "tirs.", "ons.", "tors.", "fre.", "lør.", "søn."]
+        "fi" => ["ma", "ti", "ke", "to", "pe", "la", "su"]
+        "uk" => ["пн", "вт", "ср", "чт", "пт", "сб", "нд"]
+        "cs" => ["po", "út", "st", "čt", "pá", "so", "ne"]
+        "ro" => ["lun.", "mar.", "mie.", "joi", "vin.", "sâm.", "dum."]
+        "th" => ["จ.", "อ.", "พ.", "พฤ.", "ศ.", "ส.", "อา."]
+        "ar" => ["الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد"]
+        "he" => ["יום ב׳", "יום ג׳", "יום ד׳", "יום ה׳", "יום ו׳", "שבת", "יום א׳"]
+        _ => ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    }
+}
+
+priv fn auto_day_phrase(lang: str, value: i64) -> Option<str> {
+    let idx: u64 = if value < 0i64 { 0u64 } else if value == 0i64 { 1u64 } else { 2u64 }
+    let triple: [str; 3] = match lang {
+        "es" => ["ayer", "hoy", "mañana"]
+        "zh" => ["昨天", "今天", "明天"]
+        "hi" => ["कल", "आज", "कल"]
+        "fr" => ["hier", "aujourd’hui", "demain"]
+        "de" => ["gestern", "heute", "morgen"]
+        "ja" => ["昨日", "今日", "明日"]
+        "pt" => ["ontem", "hoje", "amanhã"]
+        "nl" => ["gisteren", "vandaag", "morgen"]
+        "ko" => ["어제", "오늘", "내일"]
+        "pl" => ["wczoraj", "dzisiaj", "jutro"]
+        "it" => ["ieri", "oggi", "domani"]
+        "ru" => ["вчера", "сегодня", "завтра"]
+        "uk" => ["учора", "сьогодні", "завтра"]
+        "tr" => ["dün", "bugün", "yarın"]
+        "id" => ["kemarin", "hari ini", "besok"]
+        "vi" => ["hôm qua", "hôm nay", "ngày mai"]
+        "sv" => ["i går", "i dag", "i morgon"]
+        "da" => ["i går", "i dag", "i morgen"]
+        "fi" => ["eilen", "tänään", "huomenna"]
+        "cs" => ["včera", "dnes", "zítra"]
+        "ro" => ["ieri", "azi", "mâine"]
+        "th" => ["เมื่อวาน", "วันนี้", "พรุ่งนี้"]
+        "ar" => ["أمس", "اليوم", "غدًا"]
+        "he" => ["אתמול", "היום", "מחר"]
+        _ => ["yesterday", "today", "tomorrow"]
+    }
+    .Some(triple[idx].clone())
+}
+
+priv fn auto_week_phrase(lang: str, is_hant: bool, value: i64) -> Option<str> {
+    let idx: u64 = if value < 0i64 { 0u64 } else if value == 0i64 { 1u64 } else { 2u64 }
+    if is_hant {
+        let t = ["上週", "本週", "下週"]
+        return .Some(t[idx].clone())
+    }
+    let triple: [str; 3] = match lang {
+        "es" => ["la semana pasada", "esta semana", "la próxima semana"]
+        "zh" => ["上周", "本周", "下周"]
+        "hi" => ["पिछला सप्ताह", "यह सप्ताह", "अगला सप्ताह"]
+        "fr" => ["la semaine dernière", "cette semaine", "la semaine prochaine"]
+        "de" => ["letzte Woche", "diese Woche", "nächste Woche"]
+        "ja" => ["先週", "今週", "来週"]
+        "pt" => ["semana passada", "esta semana", "próxima semana"]
+        "nl" => ["vorige week", "deze week", "volgende week"]
+        "ko" => ["지난주", "이번 주", "다음 주"]
+        "pl" => ["w zeszłym tygodniu", "w tym tygodniu", "w przyszłym tygodniu"]
+        "it" => ["settimana scorsa", "questa settimana", "settimana prossima"]
+        "ru" => ["на прошлой неделе", "на этой неделе", "на следующей неделе"]
+        "uk" => ["минулого тижня", "цього тижня", "наступного тижня"]
+        "tr" => ["geçen hafta", "bu hafta", "gelecek hafta"]
+        "id" => ["minggu lalu", "minggu ini", "minggu depan"]
+        "vi" => ["tuần trước", "tuần này", "tuần sau"]
+        "sv" => ["förra veckan", "denna vecka", "nästa vecka"]
+        "da" => ["sidste uge", "denne uge", "næste uge"]
+        "fi" => ["viime viikolla", "tällä viikolla", "ensi viikolla"]
+        "cs" => ["minulý týden", "tento týden", "příští týden"]
+        "ro" => ["săptămâna trecută", "săptămâna aceasta", "săptămâna viitoare"]
+        "th" => ["สัปดาห์ที่แล้ว", "สัปดาห์นี้", "สัปดาห์หน้า"]
+        "ar" => ["الأسبوع الماضي", "هذا الأسبوع", "الأسبوع القادم"]
+        "he" => ["השבוע שעבר", "השבוע", "השבוע הבא"]
+        _ => ["last week", "this week", "next week"]
+    }
+    .Some(triple[idx].clone())
+}
+
+priv fn auto_month_phrase(lang: str, is_hant: bool, value: i64) -> Option<str> {
+    let idx: u64 = if value < 0i64 { 0u64 } else if value == 0i64 { 1u64 } else { 2u64 }
+    if is_hant {
+        let t = ["上個月", "這個月", "下個月"]
+        return .Some(t[idx].clone())
+    }
+    let triple: [str; 3] = match lang {
+        "es" => ["el mes pasado", "este mes", "el próximo mes"]
+        "zh" => ["上个月", "本月", "下个月"]
+        "hi" => ["पिछला माह", "यह माह", "अगला माह"]
+        "fr" => ["le mois dernier", "ce mois-ci", "le mois prochain"]
+        "de" => ["letzten Monat", "diesen Monat", "nächsten Monat"]
+        "ja" => ["先月", "今月", "来月"]
+        "pt" => ["mês passado", "este mês", "próximo mês"]
+        "nl" => ["vorige maand", "deze maand", "volgende maand"]
+        "ko" => ["지난달", "이번 달", "다음 달"]
+        "pl" => ["w zeszłym miesiącu", "w tym miesiącu", "w przyszłym miesiącu"]
+        "it" => ["mese scorso", "questo mese", "mese prossimo"]
+        "ru" => ["в прошлом месяце", "в этом месяце", "в следующем месяце"]
+        "uk" => ["минулого місяця", "цього місяця", "наступного місяця"]
+        "tr" => ["geçen ay", "bu ay", "gelecek ay"]
+        "id" => ["bulan lalu", "bulan ini", "bulan depan"]
+        "vi" => ["tháng trước", "tháng này", "tháng sau"]
+        "sv" => ["förra månaden", "den här månaden", "nästa månad"]
+        "da" => ["sidste måned", "denne måned", "næste måned"]
+        "fi" => ["viime kuussa", "tässä kuussa", "ensi kuussa"]
+        "cs" => ["minulý měsíc", "tento měsíc", "příští měsíc"]
+        "ro" => ["luna trecută", "luna aceasta", "luna viitoare"]
+        "th" => ["เดือนที่แล้ว", "เดือนนี้", "เดือนหน้า"]
+        "ar" => ["الشهر الماضي", "هذا الشهر", "الشهر القادم"]
+        "he" => ["החודש שעבר", "החודש", "החודש הבא"]
+        _ => ["last month", "this month", "next month"]
+    }
+    .Some(triple[idx].clone())
+}
+
+priv fn auto_year_phrase(lang: str, value: i64) -> Option<str> {
+    let idx: u64 = if value < 0i64 { 0u64 } else if value == 0i64 { 1u64 } else { 2u64 }
+    let triple: [str; 3] = match lang {
+        "es" => ["el año pasado", "este año", "el próximo año"]
+        "zh" => ["去年", "今年", "明年"]
+        "hi" => ["पिछला वर्ष", "यह वर्ष", "अगला वर्ष"]
+        "fr" => ["l’année dernière", "cette année", "l’année prochaine"]
+        "de" => ["letztes Jahr", "dieses Jahr", "nächstes Jahr"]
+        "ja" => ["昨年", "今年", "来年"]
+        "pt" => ["ano passado", "este ano", "próximo ano"]
+        "nl" => ["vorig jaar", "dit jaar", "volgend jaar"]
+        "ko" => ["작년", "올해", "내년"]
+        "pl" => ["w zeszłym roku", "w tym roku", "w przyszłym roku"]
+        "it" => ["anno scorso", "quest’anno", "anno prossimo"]
+        "ru" => ["в прошлом году", "в этом году", "в следующем году"]
+        "uk" => ["торік", "цього року", "наступного року"]
+        "tr" => ["geçen yıl", "bu yıl", "gelecek yıl"]
+        "id" => ["tahun lalu", "tahun ini", "tahun depan"]
+        "vi" => ["năm ngoái", "năm nay", "năm sau"]
+        "sv" => ["förra året", "i år", "nästa år"]
+        "da" => ["sidste år", "i år", "næste år"]
+        "fi" => ["viime vuonna", "tänä vuonna", "ensi vuonna"]
+        "cs" => ["minulý rok", "tento rok", "příští rok"]
+        "ro" => ["anul trecut", "anul acesta", "anul viitor"]
+        "th" => ["ปีที่แล้ว", "ปีนี้", "ปีหน้า"]
+        "ar" => ["السنة الماضية", "السنة الحالية", "السنة القادمة"]
+        "he" => ["השנה שעברה", "השנה", "השנה הבאה"]
+        _ => ["last year", "this year", "next year"]
+    }
+    .Some(triple[idx].clone())
+}

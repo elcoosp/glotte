@@ -1,0 +1,272 @@
+/// Proleptic Gregorian civil date and time formatting built on `std.time`.
+/// Relative-time formatting (`RelativeUnit`, `RelativeStyle`, `format_relative_time*`)
+/// lives in `relative_time.blood`.
+namespace i18n
+
+/// Verbosity style for localized civil dates.
+@derive(Copy, Eq, Show)
+pub enum DateStyle {
+    Short
+    Medium
+    Long
+    Full
+}
+
+/// Verbosity style for localized clock times.
+@derive(Copy, Eq, Show)
+pub enum TimeStyle {
+    Short
+    Medium
+}
+
+/// Clock cycle preference (`Auto` selects the locale's CLDR 12-hour or 24-hour default).
+@derive(Copy, Eq, Show)
+pub enum ClockCycle {
+    Auto
+    Hour12
+    Hour24
+}
+
+/// Returns the localized month name (`1..=12`, short or long).
+pub fn month_name(locale: Locale, month: std.time.Month, short: bool) -> str {
+    let idx = (month - 1u8).to_u64()
+    if short {
+        localized_months_short(locale.language)[idx].clone()
+    } else {
+        localized_months_long(locale.language)[idx].clone()
+    }
+}
+
+/// Returns the localized weekday name (short or long).
+pub fn weekday_name(locale: Locale, wd: std.time.Weekday, short: bool) -> str {
+    let idx = weekday_index(wd)
+    if short {
+        localized_weekdays_short(locale.language)[idx].clone()
+    } else {
+        localized_weekdays_long(locale.language)[idx].clone()
+    }
+}
+
+/// Formats a `std.time.Date` according to `locale` and `style`.
+pub fn format_date(locale: Locale, date: std.time.Date, style: DateStyle) -> str {
+    let pat = date_pattern_for(locale)
+    let b = std.text.Builder.with_capacity(32u64)
+    match style {
+        .Short => format_date_short(date, pat, mut b)
+        .Medium => format_date_named(locale, date, pat, true, false, mut b)
+        .Long => format_date_named(locale, date, pat, false, false, mut b)
+        .Full => format_date_named(locale, date, pat, false, true, mut b)
+    }
+    b.finish()
+}
+
+/// Formats a `std.time.TimeOfDay` according to `locale`, `style`, and `cycle`.
+pub fn format_time(
+    locale: Locale,
+    time: std.time.TimeOfDay,
+    style: TimeStyle,
+    cycle: ClockCycle,
+) -> str {
+    let pat = date_pattern_for(locale)
+    let use_12h = match cycle {
+        .Auto => pat.hour12_default
+        .Hour12 => true
+        .Hour24 => false
+    }
+    let b = std.text.Builder.with_capacity(24u64)
+    let hour24 = time.hour
+    if use_12h {
+        let is_pm = hour24 >= 12u8
+        let h12 = hour24 % 12u8
+        let display_h = if h12 == 0u8 { 12u8 } else { h12 }
+        let marker = if is_pm { pat.pm_label } else { pat.am_label }
+        if pat.pm_prefix {
+            b.push_str(marker)
+            b.push_str(NBSP)
+        }
+        b.push_u64(display_h.to_u64())
+        b.push_byte(58u8) // ':'
+        push_2digits(mut b, time.minute)
+        if style == .Medium {
+            b.push_byte(58u8)
+            push_2digits(mut b, time.second)
+        }
+        if !pat.pm_prefix {
+            b.push_str(NBSP)
+            b.push_str(marker)
+        }
+    } else {
+        push_2digits(mut b, hour24)
+        b.push_byte(58u8)
+        push_2digits(mut b, time.minute)
+        if style == .Medium {
+            b.push_byte(58u8)
+            push_2digits(mut b, time.second)
+        }
+    }
+    b.finish()
+}
+
+/// Formats a civil `std.time.DateTime` by joining localized date and time.
+pub fn format_datetime(
+    locale: Locale,
+    dt: std.time.DateTime,
+    date_style: DateStyle,
+    time_style: TimeStyle,
+) -> str {
+    let d_str = format_date(locale, dt.date, date_style)
+    let t_str = format_time(locale, dt.time, time_style, .Auto)
+    let glue = match locale.language {
+        "zh" | "ja" | "ko" => " "
+        "ar" => "، "
+        _ => ", "
+    }
+    let b = std.text.into_bytes(move d_str)
+    b.push_str(glue)
+    b.push_str(t_str)
+    (try b.into_str()).ok() ?? ""
+}
+
+priv fn format_date_short(date: std.time.Date, pat: DatePattern, mut b: std.text.Builder) {
+    match pat.order {
+        .Mdy => {
+            push_num_opt_pad(mut b, date.month, pat.pad_short)
+            b.push_str(pat.short_sep)
+            push_num_opt_pad(mut b, date.day, pat.pad_short)
+            b.push_str(pat.short_sep)
+            push_year(mut b, date.year)
+        }
+        .Dmy => {
+            push_num_opt_pad(mut b, date.day, pat.pad_short)
+            b.push_str(pat.short_sep)
+            push_num_opt_pad(mut b, date.month, pat.pad_short)
+            b.push_str(pat.short_sep)
+            push_year(mut b, date.year)
+        }
+        .Ymd => {
+            push_year(mut b, date.year)
+            b.push_str(pat.short_sep)
+            push_num_opt_pad(mut b, date.month, pat.pad_short)
+            b.push_str(pat.short_sep)
+            push_num_opt_pad(mut b, date.day, pat.pad_short)
+            if pat.day_dot {
+                b.push_byte(46u8)
+            }
+        }
+    }
+}
+
+priv fn format_date_named(
+    locale: Locale,
+    date: std.time.Date,
+    pat: DatePattern,
+    short_month: bool,
+    with_weekday: bool,
+    mut b: std.text.Builder,
+) {
+    if pat.cjk_style == 1u8 {
+        push_year(mut b, date.year)
+        b.push_str("年")
+        b.push_u64(date.month.to_u64())
+        b.push_str("月")
+        b.push_u64(date.day.to_u64())
+        b.push_str("日")
+        if with_weekday {
+            b.push_str(weekday_name(locale, std.time.weekday(date), false))
+        }
+        return
+    }
+    if pat.cjk_style == 2u8 {
+        push_year(mut b, date.year)
+        b.push_str("년 ")
+        b.push_u64(date.month.to_u64())
+        b.push_str("월 ")
+        b.push_u64(date.day.to_u64())
+        b.push_str("일")
+        if with_weekday {
+            b.push_byte(32u8)
+            b.push_str(weekday_name(locale, std.time.weekday(date), false))
+        }
+        return
+    }
+
+    if with_weekday {
+        b.push_str(weekday_name(locale, std.time.weekday(date), false))
+        b.push_str(if locale.language == "ar" { "، " } else { ", " })
+    }
+    let m_str = month_name(locale, date.month, short_month)
+    match pat.order {
+        .Mdy => {
+            b.push_str(m_str)
+            b.push_byte(32u8)
+            b.push_u64(date.day.to_u64())
+            b.push_str(", ")
+            push_year(mut b, date.year)
+        }
+        _ => {
+            b.push_u64(date.day.to_u64())
+            if pat.day_dot {
+                b.push_byte(46u8)
+            }
+            if locale.language == "es" && !short_month {
+                b.push_str(" de ")
+                b.push_str(m_str)
+                b.push_str(" de ")
+            } else if locale.language == "pt" && !short_month {
+                b.push_str(" de ")
+                b.push_str(m_str)
+                b.push_str(" de ")
+            } else if locale.language == "he" {
+                b.push_str(" ב")
+                b.push_str(m_str)
+                b.push_byte(32u8)
+            } else {
+                b.push_byte(32u8)
+                b.push_str(m_str)
+                b.push_byte(32u8)
+            }
+            push_year(mut b, date.year)
+        }
+    }
+}
+
+priv fn weekday_index(wd: std.time.Weekday) -> u64 {
+    match wd {
+        .Mon => 0u64
+        .Tue => 1u64
+        .Wed => 2u64
+        .Thu => 3u64
+        .Fri => 4u64
+        .Sat => 5u64
+        .Sun => 6u64
+    }
+}
+
+priv fn push_2digits(mut b: std.text.Builder, n: u8) {
+    if n < 10u8 {
+        b.push_byte(48u8)
+    }
+    b.push_u64(n.to_u64())
+}
+
+priv fn push_num_opt_pad(mut b: std.text.Builder, n: u8, pad: bool) {
+    if pad && n < 10u8 {
+        b.push_byte(48u8)
+    }
+    b.push_u64(n.to_u64())
+}
+
+priv fn push_year(mut b: std.text.Builder, year: i32) {
+    if year < 0i32 {
+        b.push_byte(45u8)
+        let mag = year.to_i64().unsigned_abs()
+        push_year_u64(mut b, mag)
+    } else {
+        push_year_u64(mut b, year.to_u64())
+    }
+}
+
+priv fn push_year_u64(mut b: std.text.Builder, y: u64) {
+    if y < 10u64 { b.push_str("000") } else if y < 100u64 { b.push_str("00") } else if y < 1000u64 { b.push_byte(48u8) }
+    b.push_u64(y)
+}

@@ -1,0 +1,167 @@
+/// Ergonomic scoped `Translator` handle binding a `Locale` and `Catalog` so application
+/// code formats messages, rich markup parts, XSS-safe HTML, numbers, currencies, bytes,
+/// civil dates, relative times, lists, and display names without repeating `locale`.
+namespace i18n
+
+/// Scoped localization handle bound to a resolved `Locale` and `Catalog`.
+pub struct Translator {
+    priv loc: Locale
+    priv cat: Catalog
+}
+
+/// Creates a `Translator` bound to `locale` and `catalog`.
+pub fn Translator.new(locale: Locale, catalog: Catalog) -> Translator {
+    Translator { loc: locale.clone(), cat: catalog.clone() }
+}
+
+/// Creates a standalone `Translator` for `locale` with an empty catalog, ideal for
+/// locale-aware number, currency, date, unit, list, and display-name formatting.
+pub fn Translator.for_locale(locale: Locale) -> Translator {
+    Translator { loc: locale.clone(), cat: Catalog.new(locale) }
+}
+
+/// Returns the bound `Locale`.
+pub fn Translator.locale(tr: Translator) -> Locale {
+    tr.loc.clone()
+}
+
+/// Returns the writing direction (`TextDirection.Ltr` or `TextDirection.Rtl`) of the bound locale.
+pub fn Translator.direction(tr: Translator) -> TextDirection {
+    tr.loc.direction()
+}
+
+/// Returns `true` when the bound locale uses a right-to-left script.
+pub fn Translator.is_rtl(tr: Translator) -> bool {
+    tr.loc.is_rtl()
+}
+
+/// Looks up and formats translation `key` with `args` into plain text.
+pub fn Translator.t(tr: Translator, key: str, args: [ArgEntry]) -> str fails { Error } {
+    tr.cat.format(tr.loc, key, args)?
+}
+
+/// Fail-soft UI formatter: returns `key` if missing or malformed.
+pub fn Translator.t_or_key(tr: Translator, key: str, args: [ArgEntry]) -> str {
+    tr.cat.format_or_key(tr.loc, key, args)
+}
+
+/// Looks up and formats translation `key` into XSS-safe sealed `html.Html`.
+pub fn Translator.html(tr: Translator, key: str, args: [ArgEntry]) -> html.Html fails { Error } {
+    tr.cat.format_html(tr.loc, key, args)?
+}
+
+/// Looks up and formats translation `key` into structured `MessagePart` segments
+/// (preserving inline MF2 markup spans for `pkg/ui`, `pkg/tui`, and `pkg/html`).
+pub fn Translator.parts(tr: Translator, key: str, args: [ArgEntry]) -> Vec<MessagePart> fails { Error } {
+    tr.cat.format_parts(tr.loc, key, args)?
+}
+
+/// Formats an exact `decimal.Decimal` using `opts`.
+pub fn Translator.number(tr: Translator, value: decimal.Decimal, opts: NumberOptions) -> str {
+    format_decimal(tr.loc, value, opts)
+}
+
+/// Formats a signed 64-bit integer with locale grouping.
+pub fn Translator.int(tr: Translator, value: i64) -> str {
+    format_i64(tr.loc, value)
+}
+
+/// Formats an unsigned 64-bit integer with locale grouping.
+pub fn Translator.uint(tr: Translator, value: u64) -> str {
+    format_u64(tr.loc, value)
+}
+
+/// Formats an integer percentage value (e.g. `78` -> `"78%"`, `"78\u{00A0}%"`, `"%78"`).
+pub fn Translator.percent(tr: Translator, value: i64) -> str {
+    format_percent_i64(tr.loc, value)
+}
+
+/// Formats a signed integer in CLDR compact notation (`"1.2K"`, `"1,2\u{00A0}Mio."`, `"1.2万"`).
+pub fn Translator.compact(tr: Translator, value: i64) -> str {
+    format_compact(tr.loc, value)
+}
+
+/// Formats an exact `decimal.Decimal` currency amount.
+pub fn Translator.currency(
+    tr: Translator,
+    amount: decimal.Decimal,
+    code: CurrencyCode,
+    opts: CurrencyOptions,
+) -> str {
+    format_currency(tr.loc, amount, code, opts)
+}
+
+/// Formats an integer minor-unit currency amount (e.g. `1999` USD cents -> `"$19.99"`).
+pub fn Translator.currency_minor(
+    tr: Translator,
+    minor: i64,
+    code: CurrencyCode,
+    opts: CurrencyOptions,
+) -> str {
+    format_currency_minor(tr.loc, minor, code, opts)
+}
+
+/// Formats a byte count using decimal SI prefixes (`B`, `KB`/`ko`/`КБ`, `MB`, `GB`, `TB`).
+pub fn Translator.bytes(tr: Translator, n: u64) -> str {
+    format_bytes(tr.loc, n)
+}
+
+/// Formats a civil `std.time.Date` according to `style`.
+pub fn Translator.date(tr: Translator, d: std.time.Date, style: DateStyle) -> str {
+    format_date(tr.loc, d, style)
+}
+
+/// Formats a civil `std.time.TimeOfDay` according to `style` and `cycle`.
+pub fn Translator.time(
+    tr: Translator,
+    t: std.time.TimeOfDay,
+    style: TimeStyle,
+    cycle: ClockCycle,
+) -> str {
+    format_time(tr.loc, t, style, cycle)
+}
+
+/// Formats a civil `std.time.DateTime` according to `date_style` and `time_style`.
+pub fn Translator.datetime(
+    tr: Translator,
+    dt: std.time.DateTime,
+    date_style: DateStyle,
+    time_style: TimeStyle,
+) -> str {
+    format_datetime(tr.loc, dt, date_style, time_style)
+}
+
+/// Formats a relative offset in `unit` with `style` (`Always` vs `Auto`).
+pub fn Translator.relative(tr: Translator, delta: i64, unit: RelativeUnit, style: RelativeStyle) -> str {
+    format_relative_time_with(tr.loc, delta, unit, style)
+}
+
+/// Formats `items` as a CLDR list (`Conjunction`, `Disjunction`, or `Unit`).
+pub fn Translator.list(tr: Translator, items: [str], kind: ListType) -> str {
+    format_list(tr.loc, items, kind)
+}
+
+/// Returns the native endonym of this translator's bound locale (e.g. `"Deutsch (Deutschland)"`).
+pub fn Translator.endonym(tr: Translator) -> str {
+    endonym(tr.loc)
+}
+
+/// Returns the localized display name of `target` expressed in this translator's locale.
+pub fn Translator.language_name(tr: Translator, target: Locale) -> str {
+    language_name(tr.loc, target)
+}
+
+/// Returns the localized display name of ISO 4217 currency `code` in this translator's locale.
+pub fn Translator.currency_name(tr: Translator, code: CurrencyCode) -> str {
+    currency_name(tr.loc, code)
+}
+
+/// Returns the localized display name of ISO 3166 / UN M.49 `region_code` in this translator's locale.
+pub fn Translator.region_name(tr: Translator, region_code: str) -> Option<str> {
+    region_name(tr.loc, region_code)
+}
+
+/// Parses a locale-formatted decimal string using this translator's locale rules.
+pub fn Translator.parse_decimal(tr: Translator, input: str) -> decimal.Decimal fails { Error } {
+    parse_decimal(tr.loc, input)?
+}

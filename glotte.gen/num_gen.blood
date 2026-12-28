@@ -21,6 +21,20 @@ struct MetaData {
     currency_code_before: bool,
     currency_min_fraction: u8,
     currency_max_fraction: u8,
+    accounting_prefix: str,
+    accounting_suffix: str,
+    accounting_has: bool,
+}
+
+struct FracEntry {
+    code: str,
+    digits: u64,
+}
+
+struct CurSym {
+    loc: u64,
+    code: str,
+    sym: str,
 }
 
 struct Row {
@@ -176,6 +190,23 @@ priv fn parse_pattern(raw: str) -> PatternInfo {
     }
 }
 
+priv fn accounting_negative(raw: str) -> (str, str, bool) {
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n {
+        if raw.byte(i) == ';' {
+            let neg = raw[i + 1..n].clone()
+            let start = first_placeholder(neg)
+            let end = last_placeholder(neg)
+            let pre = if start > 0 { neg[0..start].clone() } else { "" }
+            let suf = if end < neg.len() { neg[end..neg.len()].clone() } else { "" }
+            return (unquote_pattern(pre), unquote_pattern(suf), true)
+        }
+        i += 1
+    }
+    ("", "", false)
+}
+
 priv fn fill_default(v: Option<str>, fallback: str) -> str {
     if v is .Some(s) {
         s.clone()
@@ -263,8 +294,19 @@ priv fn read_locale(ctx: glotte.gen.Context, loc: str) -> Row needs { std.sys.Fs
         1
     }
     let dec_pat = parse_pattern(field_str(field(nums, "decimalFormats-numberSystem-latn")?, "standard")?)
-    let cur_pat_str = field_str(field(nums, "currencyFormats-numberSystem-latn")?, "standard")?
+    let cf = field(nums, "currencyFormats-numberSystem-latn")?
+    let cur_pat_str = field_str(cf, "standard")?
     let cur_pat = parse_pattern(cur_pat_str)
+    let acc_pre = ""
+    let acc_suf = ""
+    let acc_has = false
+    let acc_raw = opt_str(cf, "accounting")?
+    if acc_raw is .Some(v) {
+        let t = accounting_negative(v)
+        acc_pre = t.0
+        acc_suf = t.1
+        acc_has = t.2
+    }
     let cur_pos = if cur_pat_str.contains("¤") {
         cur_pat_str.find("¤") catch {
             _ => cur_pat_str.len()
@@ -284,6 +326,9 @@ priv fn read_locale(ctx: glotte.gen.Context, loc: str) -> Row needs { std.sys.Fs
         currency_code_before: code_before,
         currency_min_fraction: cur_pat.min_fraction,
         currency_max_fraction: cur_pat.max_fraction,
+        accounting_prefix: acc_pre,
+        accounting_suffix: acc_suf,
+        accounting_has: acc_has,
     }
     let code = loc.byte(0).to_u64() * 256 + loc.byte(1).to_u64()
     Row { code: code, latn: latn, native: native, meta: meta }
@@ -296,8 +341,19 @@ priv fn emit_str(mut out: std.bytes.Bytes, s: str) {
         let b = s.byte(i)
         if b == '"' || b == '\\' {
             out.push_byte('\\')
+            out.push_byte(b)
+        } else if b == '$' {
+            out.push_byte('$')
+            out.push_byte('$')
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
         }
-        out.push_byte(b)
         i += 1
     }
     out.push_byte('"')
@@ -623,14 +679,86 @@ priv fn read_units(
 priv fn emit_unit_lookup(mut out: std.bytes.Bytes, ids: Vec<str>) {
     out.push_str("/// Unit index+1 for a unit identifier like \"length-kilometer\", or 0 when unknown.\n")
     out.push_str("pub fn unit_lookup(id: str) -> u64 {\n")
-    let i: u64 = 0
-    while i < ids.len() {
-        out.push_str("    if id == ")
-        emit_str(mut out, ids[i])
-        out.push_str(" {\n        return ${i + 1}\n    }\n")
-        i += 1
+    if ids.len() == 0 {
+        out.push_str("    let _ = id\n    0\n}\n\n")
+        return
     }
-    out.push_str("    0\n}\n\n")
+    out.push_str("    if id.is_empty() {\n        return 0\n    }\n")
+    out.push_str("    let b = id.byte(0)\n")
+    let i: u64 = 0
+    let first = true
+    while i < ids.len() {
+        let lead = ids[i].byte(0)
+        if first {
+            out.push_str("    if ")
+            first = false
+        } else {
+            out.push_str("    } else if ")
+        }
+        out.push_str("b == ${lead} {\n")
+        while i < ids.len() && ids[i].byte(0) == lead {
+            out.push_str("        if id == ")
+            emit_str(mut out, ids[i])
+            out.push_str(" {\n            return ${i + 1}\n        }\n")
+            i += 1
+        }
+    }
+    out.push_str("    }\n    0\n}\n\n")
+}
+
+priv fn read_currency_symbols(
+    ctx: glotte.gen.Context,
+    loc: str,
+    li: u64,
+) -> Vec<CurSym> needs { std.sys.Fs } fails { glotte.gen.Error } {
+    let path = "${ctx.cldr_root}/cldr-numbers-full/main/${loc}/currencies.json"
+    let raw = glotte.gen.read_text(path)?
+    let bytes = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let main_c = field(root, "main")?
+    let loc_c = field(main_c, loc)?
+    let nums = field(loc_c, "numbers")?
+    let cur = field(nums, "currencies")?
+    let out: Vec<CurSym> = []
+    let it = cur
+    loop {
+        let nf = next_field(mut it)?
+        let .Some(f) = nf else { break }
+        let key = field_key(f)?
+        let sym = ""
+        if json_opt_str(f.value, "symbol") is .Some(s) {
+            sym = s.clone()
+        }
+        out.push(CurSym { loc: li, code: key.clone(), sym: sym })
+    }
+    out
+}
+
+priv fn read_currency_fractions(
+    ctx: glotte.gen.Context,
+) -> Vec<FracEntry> needs { std.sys.Fs } fails { glotte.gen.Error } {
+    let path = "${ctx.cldr_root}/cldr-core/supplemental/currencyData.json"
+    let raw = glotte.gen.read_text(path)?
+    let bytes = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let sup = field(root, "supplemental")?
+    let cd = field(sup, "currencyData")?
+    let fr = field(cd, "fractions")?
+    let out: Vec<FracEntry> = []
+    let it = fr
+    loop {
+        let nf = next_field(mut it)?
+        let .Some(f) = nf else { break }
+        let key = field_key(f)?
+        let d: u64 = 2
+        if json_opt_str(f.value, "_digits") is .Some(ds) {
+            d = std.num.parse_u64(ds) catch {
+                _ => 2
+            }
+        }
+        out.push(FracEntry { code: key.clone(), digits: d })
+    }
+    out
 }
 
 priv fn emit_footer(
@@ -649,6 +777,9 @@ priv fn emit_footer(
     unit_pids: Vec<u64>,
     unit_sids: Vec<u64>,
     unit_has: Vec<u64>,
+    cur_codes: Vec<str>,
+    cur_digits: Vec<u64>,
+    cur_syms: Vec<str>,
 ) {
     emit_lang_fn(mut out, rows)
     out.push_str("pub const LOCALE_COUNT: u64 = ${rows.len()}\n")
@@ -671,6 +802,9 @@ priv fn emit_footer(
     let cb: Vec<bool> = []
     let cmn: Vec<u64> = []
     let cmx: Vec<u64> = []
+    let ap: Vec<str> = []
+    let asuf: Vec<str> = []
+    let ah: Vec<u64> = []
     for r in rows {
         dec.push(r.latn.decimal.clone())
         grp.push(r.latn.group.clone())
@@ -698,6 +832,9 @@ priv fn emit_footer(
         cb.push(r.meta.currency_code_before)
         cmn.push(r.meta.currency_min_fraction.to_u64())
         cmx.push(r.meta.currency_max_fraction.to_u64())
+        ap.push(r.meta.accounting_prefix.clone())
+        asuf.push(r.meta.accounting_suffix.clone())
+        ah.push(if r.meta.accounting_has { 1 } else { 0 })
     }
     out.push_str("pub fn system_row(locale: u64, native: bool) -> u64 {\n    if native { locale * 2 + 1 } else { locale * 2 }\n}\n\n")
     emit_str_array(mut out, "DECIMAL_SEP", dec)
@@ -721,6 +858,13 @@ priv fn emit_footer(
     emit_u64_array(mut out, "CURRENCY_CODE_BEFORE", cb_u)
     emit_u64_array(mut out, "CURRENCY_MIN_FRACTION", cmn)
     emit_u64_array(mut out, "CURRENCY_MAX_FRACTION", cmx)
+    emit_str_array(mut out, "ACCOUNTING_PREFIX", ap)
+    emit_str_array(mut out, "ACCOUNTING_SUFFIX", asuf)
+    emit_u64_array(mut out, "ACCOUNTING_HAS", ah)
+    emit_str_array(mut out, "CURRENCY_CODES", cur_codes)
+    emit_u64_array(mut out, "CURRENCY_DIGITS", cur_digits)
+    emit_str_array(mut out, "CURRENCY_SYMBOLS", cur_syms)
+    out.push_str("pub const CURRENCY_COUNT: u64 = ${cur_codes.len()}\n\n")
     let latn: Vec<str> = []
     let arab: Vec<str> = []
     let di: u64 = 0
@@ -744,14 +888,24 @@ priv fn emit_footer(
     out.push_str("pub fn group_primary(i: u64) -> u64 {\n    if i < GROUP_PRIMARY.len() { GROUP_PRIMARY[i] } else { 3 }\n}\n\n")
     out.push_str("pub fn group_secondary(i: u64) -> u64 {\n    if i < GROUP_SECONDARY.len() { GROUP_SECONDARY[i] } else { 3 }\n}\n\n")
     out.push_str("pub fn min_grouping_digits(i: u64) -> u64 {\n    if i < MIN_GROUPING_DIGITS.len() { MIN_GROUPING_DIGITS[i] } else { 1 }\n}\n\n")
+    out.push_str("pub fn group_params(i: u64) -> u64 {\n    if i < GROUP_PRIMARY.len() {\n        GROUP_PRIMARY[i] * 65536 + GROUP_SECONDARY[i] * 256 + MIN_GROUPING_DIGITS[i]\n    } else {\n        3 * 65536 + 3 * 256 + 1\n    }\n}\n\n")
     out.push_str("pub fn currency_prefix(i: u64) -> str {\n    if i < CURRENCY_PREFIX.len() { CURRENCY_PREFIX[i] } else { \"\" }\n}\n\n")
     out.push_str("pub fn currency_suffix(i: u64) -> str {\n    if i < CURRENCY_SUFFIX.len() { CURRENCY_SUFFIX[i] } else { \"\" }\n}\n\n")
     out.push_str("pub fn currency_code_before(i: u64) -> bool {\n    if i < CURRENCY_CODE_BEFORE.len() { CURRENCY_CODE_BEFORE[i] != 0 } else { true }\n}\n\n")
     out.push_str("pub fn currency_min_fraction(i: u64) -> u64 {\n    if i < CURRENCY_MIN_FRACTION.len() { CURRENCY_MIN_FRACTION[i] } else { 2 }\n}\n\n")
     out.push_str("pub fn currency_max_fraction(i: u64) -> u64 {\n    if i < CURRENCY_MAX_FRACTION.len() { CURRENCY_MAX_FRACTION[i] } else { 2 }\n}\n\n")
+    out.push_str("pub fn accounting_prefix(i: u64) -> str {\n    if i < ACCOUNTING_PREFIX.len() { ACCOUNTING_PREFIX[i] } else { \"\" }\n}\n\n")
+    out.push_str("pub fn accounting_suffix(i: u64) -> str {\n    if i < ACCOUNTING_SUFFIX.len() { ACCOUNTING_SUFFIX[i] } else { \"\" }\n}\n\n")
+    out.push_str("pub fn accounting_has(i: u64) -> bool {\n    if i < ACCOUNTING_HAS.len() { ACCOUNTING_HAS[i] != 0 } else { false }\n}\n\n")
+    out.push_str("pub fn currency_lookup(code: str) -> u64 {\n    let lo: u64 = 0\n    let hi: u64 = CURRENCY_CODES.len()\n    while lo < hi {\n        let mid = lo + (hi - lo) / 2\n        let ord = std.text.cmp(CURRENCY_CODES[mid], code)\n        if ord is .Equal {\n            return mid + 1\n        }\n        if ord is .Less {\n            lo = mid + 1\n        } else {\n            hi = mid\n        }\n    }\n    0\n}\n\n")
+    out.push_str("pub fn currency_digits(i: u64) -> u64 {\n    if i == 0 || i > CURRENCY_COUNT { 2 } else { CURRENCY_DIGITS[i - 1] }\n}\n\n")
+    out.push_str("pub fn currency_symbol_for(i: u64, locale: u64) -> str {\n    if i == 0 || i > CURRENCY_COUNT {\n        return \"\"\n    }\n    let l = if locale < LOCALE_COUNT { locale } else { 0 }\n    CURRENCY_SYMBOLS[(i - 1) * LOCALE_COUNT + l]\n}\n\n")
     out.push_str("pub fn digit(row: u64, d: u8) -> str {\n")
     out.push_str("    let dd = if d < 10 { d.to_u64() } else { 0 }\n")
     out.push_str("    if digits_index(row) == 1 { ARAB_DIGITS[dd] } else { LATN_DIGITS[dd] }\n}\n\n")
+    out.push_str("pub fn native_digit(d: u8) -> str {\n")
+    out.push_str("    let dd = if d < 10 { d.to_u64() } else { 0 }\n")
+    out.push_str("    ARAB_DIGITS[dd]\n}\n\n")
 
     emit_str_array(mut out, "COMPACT_PREFIXES", prefixes)
     emit_str_array(mut out, "COMPACT_SUFFIXES", suffixes)
@@ -785,7 +939,7 @@ priv fn emit_footer(
     out.push_str("    let i = (((l * UNIT_COUNT + (code - 1)) * 2 + st) * 6 + c)\n")
     out.push_str("    UnitPattern { prefix: UNIT_PREFIXES[UNIT_PREFIX_ID[i]], suffix: UNIT_SUFFIXES[UNIT_SUFFIX_ID[i]], has_number: UNIT_HAS_NUM[i] != 0 }\n")
     out.push_str("}\n\n")
-    out.push_str("pub fn schema_version() -> u64 {\n    3\n}\n")
+    out.push_str("pub fn schema_version() -> u64 {\n    4\n}\n")
 }
 
 /// Generate the num tables into the data package. Returns a report line.
@@ -819,6 +973,58 @@ pub fn generate(ctx: glotte.gen.Context) -> str needs { std.sys.Fs } fails { glo
     for loc in ctx.locales {
         read_units(ctx, loc, unit_ids, mut unit_prefixes, mut unit_suffixes, mut unit_pids, mut unit_sids, mut unit_has)?
     }
+    let cur_syms: Vec<CurSym> = []
+    let cur_codes: Vec<str> = []
+    let li_u: u64 = 0
+    for loc in ctx.locales {
+        let list = read_currency_symbols(ctx, loc, li_u)?
+        for p in list {
+            let exists = false
+            let i: u64 = 0
+            while i < cur_codes.len() {
+                if cur_codes[i] == p.code {
+                    exists = true
+                    break
+                }
+                i += 1
+            }
+            if !exists {
+                cur_codes.push(p.code.clone())
+            }
+            cur_syms.push(CurSym { loc: p.loc, code: p.code.clone(), sym: p.sym.clone() })
+        }
+        li_u += 1
+    }
+    cur_codes.sort_by { a, b => std.text.cmp(a, b) }
+    let fracs = read_currency_fractions(ctx)?
+    let cur_digits: Vec<u64> = []
+    let cur_symbols: Vec<str> = []
+    for code in cur_codes {
+        let d: u64 = 2
+        let fi: u64 = 0
+        while fi < fracs.len() {
+            if fracs[fi].code == code {
+                d = fracs[fi].digits
+                break
+            }
+            fi += 1
+        }
+        cur_digits.push(d)
+        let l: u64 = 0
+        while l < ctx.locales.len() {
+            let sym = ""
+            let si: u64 = 0
+            while si < cur_syms.len() {
+                if cur_syms[si].loc == l && cur_syms[si].code == code {
+                    sym = cur_syms[si].sym.clone()
+                    break
+                }
+                si += 1
+            }
+            cur_symbols.push(sym)
+            l += 1
+        }
+    }
     let out = std.bytes.Bytes.with_capacity(65536)
     out.push_str("// Generated by glotte.gen.num from vendored CLDR data. Do not edit.\n")
     out.push_str("namespace glotte.data.num\n\n")
@@ -838,6 +1044,9 @@ pub fn generate(ctx: glotte.gen.Context) -> str needs { std.sys.Fs } fails { glo
         unit_pids,
         unit_sids,
         unit_has,
+        cur_codes,
+        cur_digits,
+        cur_symbols,
     )
     let path = "${ctx.out_root}/num_data.blood"
     glotte.gen.write_text(path, out.to_str() ?? "")?
