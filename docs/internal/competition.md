@@ -217,3 +217,28 @@ oracle, collation 0 inversions), UCA collation (neither competitor has it), 186-
 pipeline, zero-alloc budgets, tooling (check/extract/fmt/debug/pseudo/lsp), and breadth (zones,
 skeletons, intervals, display names, compact/unit numbers, accounting currency, HTML/parts,
 JSON catalogue + audit).
+
+## Quiet-host run (2026-12-29, 11:03–11:05 CET, Blood 0.0.26)
+
+Command: `blood --db /tmp/glotte-db-perf bench --samples 5 bench-competitors` (bench members
+added to `workspace.blood` for the run; Apple Silicon arm64). Host load observed: **4.25 at start,
+32.27 at end** (other threads booted mid-run — treat the upper numbers as noisy).
+
+| Benchmark | glotte ns | i18n ns | parla ns |
+|---|---:|---:|---:|
+| plural triple ar/sl/lt | 19.67 | 17.59 | — |
+| plural triple pl/ru/fr | 22.70 | 13.40 | — |
+| plural single (5 locales) | 29.40 | 41.36 | — |
+| number decimal (6 locales) | 381.4 | 410.1 | — |
+| number i64 (6 locales) | 312.4 | 186.1 | — |
+| number Indian | 79.64 | 58.70 | — |
+| currency de-DE | 61.13 | 65.38 | — |
+| date format | 36.94 | 41.95 | — |
+| list format (4 items) | 20.58 | 43.46 | — |
+| locale parse (3 tags) | 75.18 | 250.1 | — |
+| Accept-Language lookup | 1700.5 | 898.1 | 6000.9 |
+| MF2 plural message | 139.9 | 615.9 | 118.8 |
+| MF2 markup message | 171.7 | 1644.2 | — |
+
+glotte wins plural single, number decimal, currency, date, list, locale parse and MF2 markup;
+blood-i18n wins plural triples, i64, Indian grouping and Accept-Language in this run.

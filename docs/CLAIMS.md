@@ -24,4 +24,4 @@ Ratchet: a claim is never weakened to make a gate pass; counts only move up.
 | Library package is pure: `caps: []`, no `needs` in rendering functions | `glotte/package.blood`; `blood check` ok | inspected |
 | Workspace test suite 227/227 | `blood test` (2026-12-28, Blood 0.0.26) | tested |
 | Published external consumer contract resolves and checks | `./tools-consumer.sh v0.5.0` | tested |
-| Head-to-head performance vs parla-blood and blood-i18n is measured, not claimed | `bench-competitors/` + `docs/competition.md` (2026-12-28, samples 5) | measured |
+| Head-to-head performance vs parla-blood and blood-i18n is measured, not claimed | `bench-competitors/` + `docs/internal/competition.md` (2026-12-28, samples 5) | measured |

@@ -130,7 +130,7 @@ blood run glotte.cli.main -- lsp
 
 ## Performance
 
-Measured with the head-to-head harness in `bench-competitors/` (Blood 0.0.26, Apple Silicon arm64, one `--samples 5` run; full table and method in [docs/competition.md](docs/competition.md)):
+Measured with the head-to-head harness in `bench-competitors/` (Blood 0.0.26, Apple Silicon arm64, one `--samples 5` run; full table and method in [docs/internal/competition.md](docs/internal/competition.md)):
 
 | Operation | glotte | blood-i18n | Winner |
 |---|---:|---:|---|
@@ -161,5 +161,5 @@ Known limits: `refs/parla-blood` in `workspace.blood` is a local-only benchmark 
 - [docs/CLAIMS.md](docs/CLAIMS.md) — claims and where each is checked
 - [Architecture](docs/architecture.md) · [Roadmap](docs/roadmap.md)
 - [Milestones](docs/milestones/m0.md) — M0 to M4
-- [Competition analysis](docs/competition.md) — head-to-head results and steal list
+- [Competition analysis (internal)](docs/internal/competition.md) — head-to-head results and steal list
 - [Changelog](CHANGELOG.md)

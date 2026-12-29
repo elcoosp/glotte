@@ -32,12 +32,12 @@ domains raise the floor; nothing lowers it.
   (MF2 compile/render, HTML + parts, JSON catalogue/audit/Translator), collate, display.
 - **Tooling**: `glotte.cli` (check, extract, fmt, debug, pseudo, lsp) on aorte with thrombin
   diagnostics; `glotte.bench`; `bench-competitors` head-to-head harness.
-- **Docs**: `docs/architecture.md`, `docs/roadmap.md`, milestones M0–M4, `docs/competition.md`
+- **Docs**: `docs/architecture.md`, `docs/roadmap.md`, milestones M0–M4, `docs/internal/competition.md`
   (results + steal list), `CLAIMS.md` (this ratchet's ledger), `CHANGELOG.md`.
 
 ## Performance (one run, Apple Silicon arm64, `bench-competitors`, samples 5)
 
-Recorded in `docs/competition.md`. Representative medians: plural ar/sl/lt triple 8.8 ns,
+Recorded in `docs/internal/competition.md`. Representative medians: plural ar/sl/lt triple 8.8 ns,
 list format 80.8 ns, MF2 markup 771 ns (14.6× blood-i18n), currency de-DE 353 ns vs 1352 ns,
 i64 number 160 ns vs 178 ns. Remaining targets: Accept-Language lookup (~12.7 µs vs ~4 µs),
 plural pl/ru/fr triple (noisy, ~73 ns vs ~25 ns), number decimal (parity).

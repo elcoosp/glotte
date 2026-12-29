@@ -72,12 +72,12 @@
 - Plural fast paths generated from CLDR rules (`fast_category`), fallback to the general bytecode
   evaluator; fast-vs-bytecode agreement sweep test.
 - `bench-competitors/` head-to-head harness (glotte vs parla-blood vs blood-i18n) and
-  `docs/competition.md` analysis, results and steal list.
+  `docs/internal/competition.md` analysis, results and steal list.
 
 ### Performance
 - Plural integer evaluation: generated fast predicates (20x faster than bytecode path).
 - Head-to-head (same machine, samples 5): wins on plural, currency, date, locale parse, MF2
-  markup; parity/optimisation targets tracked in `docs/competition.md`.
+  markup; parity/optimisation targets tracked in `docs/internal/competition.md`.
 
 ## v0.3.1 — diagnostics alignment
 

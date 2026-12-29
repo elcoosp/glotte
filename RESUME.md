@@ -16,7 +16,7 @@ Updated: 2026-12-28 (before Mac shutdown)
    collate, msg). Fixed the `fil`/`fi` plural code collision (3-byte code) and base-language
    fallback for region variants in `glotte.list`. Added `glotte/locales_tests.blood` (grouping,
    lists, dates, display, plurals, RTL) and expanded the plural fast-vs-bytecode agreement sweep
-   to all 186 locales. Docs updated (README, AGENTS.md, CHANGELOG, docs/competition.md).
+   to all 186 locales. Docs updated (README, AGENTS.md, CHANGELOG, docs/internal/competition.md).
 2. **halyard dogfood.** `.github/workflows/halyard.yml` (read-only, non-blocking): builds halyard
    from `feat/blood-ecosystem`, runs `halyard plan --format json`. Verified locally: exit 0, valid
    `halyard-plan/v1` JSON, 8 packages `skipped: no_changes` at v0.5.0.
@@ -50,7 +50,7 @@ Next, once the machine is back:
 3. When the `halyard` run completes: read its log; if `cargo install` fails in CI (first build is
    ~6 min), add `Swatinem/rust-cache@v2` and/or drop the lockfile knob; `halyard.yml` stays
    `continue-on-error: true` until green.
-4. Optional perf follow-ups from `docs/competition.md`: Accept-Language negotiation (~12.7 µs vs
+4. Optional perf follow-ups from `docs/internal/competition.md`: Accept-Language negotiation (~12.7 µs vs
    ~4 µs competitors), plural pl/ru/fr triple, number decimal parity.
 
 ## Commands
