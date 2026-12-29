@@ -40,7 +40,7 @@ workaround in your own file and state the blocker in your final report.
 - `glotte.gen` is one program with per-domain generators. `glotte.gen/main.blood` dispatches:
   `blood run glotte.gen.main -- --domain <name> --locales en,fr,ar,ja,ru --cldr data/cldr --out glotte.data`.
 - CLDR JSON is vendored under `data/cldr/` (Unicode License V3). Never fetch at runtime.
-- Locales in scope (125): `en`, `fr`, `ar`, `ja`, `ru`, `de`, `es`, `it`, `pt`, `zh`, `ko`,
+- Locales in scope (186): `en`, `fr`, `ar`, `ja`, `ru`, `de`, `es`, `it`, `pt`, `zh`, `ko`,
   `hi`, `pl`, `tr`, `id`, `nl`, `sv`, `da`, `fi`, `nb`, `is`, `uk`, `cs`, `sk`, `hu`, `ro`, `bg`,
   `el`, `hr`, `sr`, `sl`, `lt`, `lv`, `et`, `he`, `fa`, `ur`, `vi`, `th`, `ms`, `fil`, `bn`, `ta`,
   `ca`, `cy`, `af`, `sq`, `kk`, `hy`, `sw`, `be`, `bs`, `mk`, `ka`, `az`, `uz`, `ky`, `tg`, `mn`,
@@ -48,7 +48,11 @@ workaround in your own file and state the blocker in your final report.
   `yo`, `ig`, `am`, `so`, `rw`, `lb`, `fo`, `ga`, `gd`, `br`, `eu`, `gl`, `oc`, `rm`, `ckb`,
   `ps`, `sd`, `tt`, `ug`, `jv`, `su`, `ceb`, `mi`, `yi`, `ba`, `ak`, `ast`, `bgc`, `bgn`,
   `bho`, `blo`, `bo`, `brx`, `bss`, `bua`, `ccp`, `ce`, `cho`, `chr`, `csw`, `cv`, `doi`, `dsb`,
-  `dz`, `ee`, `eo`, `fur`, `fy`, `gaa`, `gsw`.
+  `dz`, `ee`, `eo`, `fur`, `fy`, `gaa`, `gsw`, `hsb`, `ht`, `ia`, `ie`, `ii`, `jgo`, `kaa`,
+  `kea`, `kgp`, `kok`, `ks`, `ksh`, `ku`, `kxv`, `lij`, `lld`, `lmo`, `lrc`, `mai`, `mgo`, `mni`,
+  `mt`, `mzn`, `nds`, `nn`, `no`, `nqo`, `nso`, `om`, `os`, `pcm`, `pis`, `pms`, `prg`, `qu`,
+  `raj`, `sa`, `sah`, `sat`, `sc`, `scn`, `se`, `shn`, `st`, `syr`, `szl`, `ti`, `tk`, `tn`, `to`,
+  `tok`, `tpi`, `tyv`, `vec`, `vmw`, `wae`, `wo`, `xnr`, `yrl`, `yue`, `za`.
 
 ## Verification
 

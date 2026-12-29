@@ -159,3 +159,33 @@ test "new wave golden values" {
     assert day("ast") == "27 d’avientu de 2026"
     assert glotte.plural.category_i64(loc("dsb"), 2, .Cardinal) == .Two
 }
+
+test "186 locales cover numerics, lists, dates and plurals" {
+    let wave3: [str] = ["hsb", "ht", "ia", "ie", "ii", "jgo", "kaa", "kea", "kgp", "kok", "ks",
+        "ksh", "ku", "kxv", "lij", "lld", "lmo", "lrc", "mai", "mgo", "mni", "mt", "mzn", "nds",
+        "nn", "no", "nqo", "nso", "om", "os", "pcm", "pis", "pms", "prg", "qu", "raj", "sa", "sah",
+        "sat", "sc", "scn", "se", "shn", "st", "syr", "szl", "ti", "tk", "tn", "to", "tok", "tpi",
+        "tyv", "vec", "vmw", "wae", "wo", "xnr", "yrl", "yue", "za"]
+    assert wave3.len() == 61
+    for tag in wave3 {
+        let l = glotte.locale.parse(tag) ?? glotte.locale.root()
+        assert !glotte.locale.to_str(l).is_empty()
+        assert !num("1234567.89", tag).is_empty()
+        assert !lst(tag).is_empty()
+        assert !day(tag).is_empty()
+        assert !lang(tag).is_empty()
+        assert glotte.plural.categories(l, .Cardinal) != 0
+    }
+}
+
+test "wave three golden values" {
+    assert num("1234567.89", "nn") == "1\u{a0}234\u{a0}567,89"
+    assert num("1234567.89", "sa") == "12,34,567.89"
+    assert lst("yue") == "a、b同c"
+    assert lst("nn") == "a, b og c"
+    assert lst("to") == "a mo b mo c"
+    assert day("nn") == "27. desember 2026"
+    assert day("mt") == "27 ta’ Diċembru 2026"
+    assert day("yue") == "2026年12月27日"
+    assert glotte.plural.category_i64(loc("mt"), 2, .Cardinal) == .Two
+}

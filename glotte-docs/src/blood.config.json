@@ -1,0 +1,10 @@
+{
+  "name": "glotte",
+  "title": "glotte",
+  "description": "CLDR internationalization for Blood: 50 locales, MessageFormat 2, UCA collation, zero runtime parsing",
+  "tagline": "CLDR internationalization for Blood: 50 locales, MessageFormat 2, UCA collation, zero runtime parsing",
+  "repo": "elcoosp/glotte",
+  "domain": "glotte.bloodpkgs.org",
+  "toolchain": "0.0.26",
+  "source": ".."
+}

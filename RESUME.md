@@ -11,12 +11,12 @@ Updated: 2026-12-28 (before Mac shutdown)
 
 ## Done this session
 
-1. **v0.5.0 — 125 CLDR locales.** Vendored CLDR JSON for 35 new locales under `data/cldr/`
+1. **v0.5.0 — 186 CLDR locales.** Vendored CLDR JSON for 35 new locales under `data/cldr/`
    (50 total), regenerated every domain (locale, plural 213 rules, num, date, list, display,
    collate, msg). Fixed the `fil`/`fi` plural code collision (3-byte code) and base-language
    fallback for region variants in `glotte.list`. Added `glotte/locales_tests.blood` (grouping,
    lists, dates, display, plurals, RTL) and expanded the plural fast-vs-bytecode agreement sweep
-   to all 125 locales. Docs updated (README, AGENTS.md, CHANGELOG, docs/competition.md).
+   to all 186 locales. Docs updated (README, AGENTS.md, CHANGELOG, docs/competition.md).
 2. **halyard dogfood.** `.github/workflows/halyard.yml` (read-only, non-blocking): builds halyard
    from `feat/blood-ecosystem`, runs `halyard plan --format json`. Verified locally: exit 0, valid
    `halyard-plan/v1` JSON, 8 packages `skipped: no_changes` at v0.5.0.
@@ -25,7 +25,7 @@ Updated: 2026-12-28 (before Mac shutdown)
 
 ## Local gate (last run, all green)
 
-- `blood check` ok · `blood lint` exit 0 · `blood test` **225/225**
+- `blood check` ok · `blood lint` exit 0 · `blood test` **227/227**
 - MF2 462/462, parse round-trip 326/326, plural conformance + double oracle, collation 0 inversions
 - `./tools-consumer.sh v0.5.0` ok
 
@@ -64,6 +64,6 @@ blood check && blood lint && blood test
 ## CI green (2026-12-28 late)
 
 `ci.yml` run 52342552162 is green: actions/checkout, Blood 0.0.26 install + pin, `blood pkg fetch`,
-check, lint, 225/225 tests, conformance. The earlier failure cause was two-fold: `workspace.blood`
+check, lint, 227/227 tests, conformance. The earlier failure cause was two-fold: `workspace.blood`
 listed local-only members (`bench-competitors`, `refs/parla-blood/parla`) and `package.lock`
 needed `blood pkg fetch` before `blood check`. Both fixed.

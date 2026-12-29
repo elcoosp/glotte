@@ -224,6 +224,28 @@ priv fn quote(s: str) -> str {
     out.to_str() ?? "\"\""
 }
 
+priv fn emit_array_chunks(mut lines: Vec<str>, name: str, items: [str], per_chunk: u64) -> u64 {
+    let total = items.len()
+    let chunks = if total == 0 { 0 } else { (total + per_chunk - 1) / per_chunk }
+    let c: u64 = 0
+    while c < chunks {
+        let a = c * per_chunk
+        let b = if a + per_chunk < total { a + per_chunk } else { total }
+        lines.push("priv const ${name}_${c}: [str; ${b - a}] = [".clone())
+        let i = a
+        while i < b {
+            let comma = if i + 1 < b { "," } else { "" }
+            let q = quote(items[i])
+            lines.push("    ${q}${comma}".clone())
+            i += 1
+        }
+        lines.push("]")
+        lines.push("")
+        c += 1
+    }
+    chunks
+}
+
 priv fn emit_array(mut lines: Vec<str>, name: str, items: [str]) {
     lines.push("priv const ${name}: [str; ${items.len()}] = [".clone())
     let i: u64 = 0
@@ -677,7 +699,10 @@ pub fn generate(ctx: glotte.gen.Context) -> str needs { std.sys.Fs } fails { glo
     emit_array(mut lines, "ZONE_IDS", zone_ids)
     emit_u64_array(mut lines, "ZONE_METAZONE", zone_mz_idx)
     emit_array(mut lines, "METAZONES", metazones)
-    emit_array(mut lines, "METAZONE_NAMES", metazone_names)
+    let mz_per_locale = metazones.len() * 6
+    let mz_locales_per_chunk: u64 = 16
+    let mz_chunk_len = if mz_per_locale == 0 { 1 } else { mz_locales_per_chunk * mz_per_locale }
+    let mz_chunks = emit_array_chunks(mut lines, "METAZONE_NAMES", metazone_names, mz_chunk_len)
     emit_u64_array(mut lines, "OVERRIDE_ZONES", override_zones)
     emit_u64_array(mut lines, "OVERRIDE_LOCALES", override_locales)
     emit_array(mut lines, "OVERRIDE_NAMES", override_names)
@@ -897,7 +922,23 @@ pub fn generate(ctx: glotte.gen.Context) -> str needs { std.sys.Fs } fails { glo
     lines.push("    }")
     lines.push("    let l = pick_locale(locale_i)")
     lines.push("    let s = if slot < 6 { slot } else { 0 }")
-    lines.push("    METAZONE_NAMES[(l * METAZONES.len() + mz_i) * 6 + s]")
+    lines.push("    let c = l / ${mz_locales_per_chunk}")
+    lines.push("    let rem = l % ${mz_locales_per_chunk}")
+    lines.push("    let idx = (rem * METAZONES.len() + mz_i) * 6 + s")
+    let ci: u64 = 0
+    while ci < mz_chunks {
+        if ci == 0 {
+            lines.push("    if c == 0 {")
+            lines.push("        return METAZONE_NAMES_0[idx]")
+            lines.push("    }")
+        } else {
+            lines.push("    if c == ${ci} {")
+            lines.push("        return METAZONE_NAMES_${ci}[idx]")
+            lines.push("    }")
+        }
+        ci += 1
+    }
+    lines.push("    \"\"")
     lines.push("}")
     lines.push("")
     lines.push("/// Explicit zone display name overriding the metazone name; slot layout as")

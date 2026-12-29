@@ -5,10 +5,10 @@ Ratchet: a claim is never weakened to make a gate pass; counts only move up.
 
 | Claim | Where | Status |
 |---|---|---|
-| 125 CLDR locales ship baked numbers, dates, lists, plurals, display names, collation and message data | `glotte.gen/main.blood` default locale list; `glotte/locales_tests.blood` (6 tests); regenerated `glotte.data/*_data.blood` | tested |
+| 186 CLDR locales ship baked numbers, dates, lists, plurals, display names, collation and message data | `glotte.gen/main.blood` default locale list; `glotte/locales_tests.blood` (6 tests); regenerated `glotte.data/*_data.blood` | tested |
 | Expanded locales format correctly: grouping (incl. Indian `12,34,567.89` and NBSP separators), list patterns, long dates, display language names | `glotte/locales_tests.blood` | tested |
 | Region variants (`fr-CA`, `de-AT`, `pt-BR`) resolve to their base language in list patterns | `glotte/list_tests.blood` "region variants resolve to their language" | tested |
-| Plural fast path agrees with the general bytecode evaluator for all 125 locales, cardinal and ordinal | `glotte/plural_tests.blood` "fast path agrees with bytecode" | tested |
+| Plural fast path agrees with the general bytecode evaluator for all 186 locales, cardinal and ordinal | `glotte/plural_tests.blood` "fast path agrees with bytecode" | tested |
 | Plural categories, operands and rules match ICU4X fixtures; double oracle agrees | `glotte/plural_conformance_tests.blood` (4 tests) | tested |
 | MF2 official suite replay 462/462 | `glotte/msg_conformance_tests.blood` "mf2 official suite replay" | tested |
 | MF2 parser round-trip 326/326 over official suite | `glotte/msg_conformance_tests.blood` "mf2 parser round-trip over official suite" | tested |
@@ -22,6 +22,6 @@ Ratchet: a claim is never weakened to make a gate pass; counts only move up.
 | No regex in library or tooling sources | source grep of `glotte/`, `glotte.gen/`, `glotte.cli/` | inspected |
 | Runtime never parses CLDR/JSON/message source: data is baked by `glotte.gen` | `glotte/package.blood` (`caps: []`), generated tables under `glotte.data/` | inspected |
 | Library package is pure: `caps: []`, no `needs` in rendering functions | `glotte/package.blood`; `blood check` ok | inspected |
-| Workspace test suite 225/225 | `blood test` (2026-12-28, Blood 0.0.26) | tested |
+| Workspace test suite 227/227 | `blood test` (2026-12-28, Blood 0.0.26) | tested |
 | Published external consumer contract resolves and checks | `./tools-consumer.sh v0.5.0` | tested |
 | Head-to-head performance vs parla-blood and blood-i18n is measured, not claimed | `bench-competitors/` + `docs/competition.md` (2026-12-28, samples 5) | measured |

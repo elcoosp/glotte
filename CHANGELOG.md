@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.8.0 — 186 locales
+
+### Added
+- 61 more CLDR locales (186 total): hsb, ht, ia, ie, ii, jgo, kaa, kea, kgp, kok, ks, ksh, ku,
+  kxv, lij, lld, lmo, lrc, mai, mgo, mni, mt, mzn, nds, nn, no, nqo, nso, om, os, pcm, pis, pms,
+  prg, qu, raj, sa, sah, sat, sc, scn, se, shn, st, syr, szl, ti, tk, tn, to, tok, tpi, tyv, vec,
+  vmw, wae, wo, xnr, yrl, yue, za. Regenerated: 639 plural rules, 11160 list patterns, 10012
+  date skeletons, 163 metazones.
+- Chunked metazone name table (16 locales per chunk) to keep generated string tables small,
+  fixing a codegen segfault at this locale count.
+
 ## v0.7.0 — 125 locales
 
 ### Added
