@@ -3,7 +3,7 @@ title: "explanation/how-it-works"
 description: "mermaid flowchart LR CLDR[CLDR JSON in data/cldr] -- GEN[glotte.gen] GEN -- DATA[glotte.data baked tables] DATA -- LIB[glotte pure runtime] LIB -- APP[your app] LIB -- CLI[glotte.c"
 type: explanation
 sidebar:
-  order: 3
+  order: 4
 ---
 ```mermaid
 flowchart LR

@@ -3,7 +3,7 @@ title: "glotte.data"
 description: "Public API of glotte.data."
 type: reference
 sidebar:
-  order: 102
+  order: 103
 ---
 Public API of the `glotte.data` package.
 
@@ -28,14 +28,6 @@ pub struct Pair { … }
 A sorted key/value pair used by the locale tables.
 
 *Source: `glotte.data/locale_data.blood:5`*
-
-### `UnitPattern`
-
-```blood
-pub struct UnitPattern { … }
-```
-
-*Source: `glotte.data/num_data.blood:1817661`*
 
 ## Constants
 
@@ -203,7 +195,7 @@ pub fn ascii_ce(cp: u32) -> u32 { … }
 
 Packed CE for an ASCII code point (0..127) under the root table.
 
-*Source: `glotte.data/collate_data.blood:107`*
+*Source: `glotte.data/collate_data.blood:27642`*
 
 ### `astral_rec`
 
@@ -213,7 +205,7 @@ pub fn astral_rec(cp: u32) -> u32 { … }
 
 Packed 24-bit record for an astral code point, or 0 when absent.
 
-*Source: `glotte.data/collate_data.blood:112`*
+*Source: `glotte.data/collate_data.blood:27647`*
 
 ### `bmp_rec`
 
@@ -223,7 +215,7 @@ pub fn bmp_rec(cp: u32) -> u32 { … }
 
 Packed 24-bit record for a BMP code point: ce_off (u16), count (7 bits), contraction flag (bit 7).
 
-*Source: `glotte.data/collate_data.blood:102`*
+*Source: `glotte.data/collate_data.blood:27637`*
 
 ### `ccc_count`
 
@@ -233,7 +225,7 @@ pub fn ccc_count() -> u64 { … }
 
 Number of nonzero combining-class ranges.
 
-*Source: `glotte.data/collate_data.blood:143`*
+*Source: `glotte.data/collate_data.blood:27678`*
 
 ### `ccc_end`
 
@@ -241,7 +233,7 @@ Number of nonzero combining-class ranges.
 pub fn ccc_end(i: u64) -> u32 { … }
 ```
 
-*Source: `glotte.data/collate_data.blood:151`*
+*Source: `glotte.data/collate_data.blood:27686`*
 
 ### `ccc_map`
 
@@ -251,7 +243,7 @@ pub fn ccc_map(cp: u32) -> u8 { … }
 
 Direct combining class for cp in 0x0300..0x0370.
 
-*Source: `glotte.data/collate_data.blood:186`*
+*Source: `glotte.data/collate_data.blood:27721`*
 
 ### `ccc_start`
 
@@ -259,7 +251,7 @@ Direct combining class for cp in 0x0300..0x0370.
 pub fn ccc_start(i: u64) -> u32 { … }
 ```
 
-*Source: `glotte.data/collate_data.blood:147`*
+*Source: `glotte.data/collate_data.blood:27682`*
 
 ### `ccc_val`
 
@@ -267,7 +259,7 @@ pub fn ccc_start(i: u64) -> u32 { … }
 pub fn ccc_val(i: u64) -> u8 { … }
 ```
 
-*Source: `glotte.data/collate_data.blood:155`*
+*Source: `glotte.data/collate_data.blood:27690`*
 
 ### `ce_at`
 
@@ -277,7 +269,7 @@ pub fn ce_at(i: u64) -> u32 { … }
 
 Raw packed collation element at index i.
 
-*Source: `glotte.data/collate_data.blood:97`*
+*Source: `glotte.data/collate_data.blood:27632`*
 
 ### `ce_count`
 
@@ -287,7 +279,7 @@ pub fn ce_count() -> u64 { … }
 
 Number of packed collation elements.
 
-*Source: `glotte.data/collate_data.blood:92`*
+*Source: `glotte.data/collate_data.blood:27627`*
 
 ### `cldr_version`
 
@@ -313,7 +305,7 @@ pub fn contraction_count() -> u64 { … }
 
 Number of contraction entries.
 
-*Source: `glotte.data/collate_data.blood:123`*
+*Source: `glotte.data/collate_data.blood:27658`*
 
 ### `contraction_cp`
 
@@ -323,7 +315,7 @@ pub fn contraction_cp(i: u64, slot: u64) -> u32 { … }
 
 Codepoint of contraction i, slot 0..2 (0 if unused).
 
-*Source: `glotte.data/collate_data.blood:128`*
+*Source: `glotte.data/collate_data.blood:27663`*
 
 ### `contraction_len`
 
@@ -333,7 +325,7 @@ pub fn contraction_len(i: u64) -> u32 { … }
 
 CE count of contraction i.
 
-*Source: `glotte.data/collate_data.blood:138`*
+*Source: `glotte.data/collate_data.blood:27673`*
 
 ### `contraction_off`
 
@@ -343,7 +335,7 @@ pub fn contraction_off(i: u64) -> u32 { … }
 
 Start CE index of contraction i.
 
-*Source: `glotte.data/collate_data.blood:133`*
+*Source: `glotte.data/collate_data.blood:27668`*
 
 ### `currency_code_before`
 
@@ -466,7 +458,7 @@ pub fn decomp_count() -> u64 { … }
 
 Number of canonical decomposition records.
 
-*Source: `glotte.data/collate_data.blood:160`*
+*Source: `glotte.data/collate_data.blood:27695`*
 
 ### `decomp_cp`
 
@@ -474,7 +466,7 @@ Number of canonical decomposition records.
 pub fn decomp_cp(i: u64) -> u32 { … }
 ```
 
-*Source: `glotte.data/collate_data.blood:164`*
+*Source: `glotte.data/collate_data.blood:27699`*
 
 ### `decomp_len`
 
@@ -482,7 +474,7 @@ pub fn decomp_cp(i: u64) -> u32 { … }
 pub fn decomp_len(i: u64) -> u64 { … }
 ```
 
-*Source: `glotte.data/collate_data.blood:172`*
+*Source: `glotte.data/collate_data.blood:27707`*
 
 ### `decomp_map`
 
@@ -492,7 +484,7 @@ pub fn decomp_map(cp: u32) -> u32 { … }
 
 Direct decomposition record index + 1 for cp in 0x00C0..0x3000 (0 = none).
 
-*Source: `glotte.data/collate_data.blood:181`*
+*Source: `glotte.data/collate_data.blood:27716`*
 
 ### `decomp_off`
 
@@ -500,7 +492,7 @@ Direct decomposition record index + 1 for cp in 0x00C0..0x3000 (0 = none).
 pub fn decomp_off(i: u64) -> u32 { … }
 ```
 
-*Source: `glotte.data/collate_data.blood:168`*
+*Source: `glotte.data/collate_data.blood:27703`*
 
 ### `decomp_pool`
 
@@ -508,7 +500,7 @@ pub fn decomp_off(i: u64) -> u32 { … }
 pub fn decomp_pool(i: u64) -> u32 { … }
 ```
 
-*Source: `glotte.data/collate_data.blood:176`*
+*Source: `glotte.data/collate_data.blood:27711`*
 
 ### `digit`
 
@@ -604,7 +596,7 @@ pub fn group_sep(i: u64) -> str { … }
 pub fn implicit_base(i: u64) -> u32 { … }
 ```
 
-*Source: `glotte.data/collate_data.blood:216`*
+*Source: `glotte.data/collate_data.blood:27751`*
 
 ### `implicit_count`
 
@@ -614,7 +606,7 @@ pub fn implicit_count() -> u64 { … }
 
 Number of @implicitweights ranges.
 
-*Source: `glotte.data/collate_data.blood:204`*
+*Source: `glotte.data/collate_data.blood:27739`*
 
 ### `implicit_end`
 
@@ -622,7 +614,7 @@ Number of @implicitweights ranges.
 pub fn implicit_end(i: u64) -> u32 { … }
 ```
 
-*Source: `glotte.data/collate_data.blood:212`*
+*Source: `glotte.data/collate_data.blood:27747`*
 
 ### `implicit_low`
 
@@ -630,7 +622,7 @@ pub fn implicit_end(i: u64) -> u32 { … }
 pub fn implicit_low(i: u64) -> u32 { … }
 ```
 
-*Source: `glotte.data/collate_data.blood:220`*
+*Source: `glotte.data/collate_data.blood:27755`*
 
 ### `implicit_start`
 
@@ -638,7 +630,7 @@ pub fn implicit_low(i: u64) -> u32 { … }
 pub fn implicit_start(i: u64) -> u32 { … }
 ```
 
-*Source: `glotte.data/collate_data.blood:208`*
+*Source: `glotte.data/collate_data.blood:27743`*
 
 ### `infinity`
 
@@ -751,7 +743,7 @@ pub fn locale_table(a: u8, b: u8) -> u32 { … }
 
 Locale table index for a two-letter language code (0 = root).
 
-*Source: `glotte.data/collate_data.blood:23`*
+*Source: `glotte.data/collate_data.blood:27601`*
 
 ### `locale_tag`
 
@@ -1057,7 +1049,7 @@ pub fn schema_version() -> u64 { … }
 
 Schema version of the generated collation data.
 
-*Source: `glotte.data/collate_data.blood:28`*
+*Source: `glotte.data/collate_data.blood:27606`*
 
 ### `schema_version`
 
@@ -1107,14 +1099,6 @@ Schema version for the generated message tables.
 
 *Source: `glotte.data/msg_data.blood:4`*
 
-### `schema_version`
-
-```blood
-pub fn schema_version() -> u64 { … }
-```
-
-*Source: `glotte.data/num_data.blood:1817678`*
-
 ### `script`
 
 ```blood
@@ -1157,7 +1141,7 @@ pub fn system_row(locale: u64, native: bool) -> u64 { … }
 pub fn tailor_base(t: u32) -> u64 { … }
 ```
 
-*Source: `glotte.data/collate_data.blood:241`*
+*Source: `glotte.data/collate_data.blood:27776`*
 
 ### `tailor_count`
 
@@ -1167,7 +1151,7 @@ pub fn tailor_count(t: u32) -> u64 { … }
 
 Number of tailoring overrides for table t.
 
-*Source: `glotte.data/collate_data.blood:225`*
+*Source: `glotte.data/collate_data.blood:27760`*
 
 ### `tailor_key1`
 
@@ -1175,7 +1159,7 @@ Number of tailoring overrides for table t.
 pub fn tailor_key1(i: u64) -> u32 { … }
 ```
 
-*Source: `glotte.data/collate_data.blood:257`*
+*Source: `glotte.data/collate_data.blood:27792`*
 
 ### `tailor_key2`
 
@@ -1183,7 +1167,7 @@ pub fn tailor_key1(i: u64) -> u32 { … }
 pub fn tailor_key2(i: u64) -> u32 { … }
 ```
 
-*Source: `glotte.data/collate_data.blood:261`*
+*Source: `glotte.data/collate_data.blood:27796`*
 
 ### `tailor_len`
 
@@ -1191,7 +1175,7 @@ pub fn tailor_key2(i: u64) -> u32 { … }
 pub fn tailor_len(i: u64) -> u32 { … }
 ```
 
-*Source: `glotte.data/collate_data.blood:269`*
+*Source: `glotte.data/collate_data.blood:27804`*
 
 ### `tailor_off`
 
@@ -1199,7 +1183,7 @@ pub fn tailor_len(i: u64) -> u32 { … }
 pub fn tailor_off(i: u64) -> u32 { … }
 ```
 
-*Source: `glotte.data/collate_data.blood:265`*
+*Source: `glotte.data/collate_data.blood:27800`*
 
 ### `territory_alias`
 
@@ -1227,7 +1211,7 @@ pub fn unified_count() -> u64 { … }
 
 Number of Unified_Ideograph ranges.
 
-*Source: `glotte.data/collate_data.blood:191`*
+*Source: `glotte.data/collate_data.blood:27726`*
 
 ### `unified_end`
 
@@ -1235,7 +1219,7 @@ Number of Unified_Ideograph ranges.
 pub fn unified_end(i: u64) -> u32 { … }
 ```
 
-*Source: `glotte.data/collate_data.blood:199`*
+*Source: `glotte.data/collate_data.blood:27734`*
 
 ### `unified_start`
 
@@ -1243,25 +1227,7 @@ pub fn unified_end(i: u64) -> u32 { … }
 pub fn unified_start(i: u64) -> u32 { … }
 ```
 
-*Source: `glotte.data/collate_data.blood:195`*
-
-### `unit_lookup`
-
-```blood
-pub fn unit_lookup(id: str) -> u64 { … }
-```
-
-Unit index+1 for a unit identifier like "length-kilometer", or 0 when unknown.
-
-*Source: `glotte.data/num_data.blood:1816921`*
-
-### `unit_pattern`
-
-```blood
-pub fn unit_pattern(code: u64, locale: u64, long: bool, cat: u64) -> UnitPattern { … }
-```
-
-*Source: `glotte.data/num_data.blood:1817667`*
+*Source: `glotte.data/collate_data.blood:27730`*
 
 ### `variant_alias`
 

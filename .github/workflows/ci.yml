@@ -11,13 +11,13 @@ jobs:
   blood:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Install Blood
         run: |
           curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
           sh install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      - name: Pin toolchain 0.0.25
+      - name: Pin toolchain 0.0.26
         run: |
           blood toolchain install 0.0.26
           blood toolchain default 0.0.26

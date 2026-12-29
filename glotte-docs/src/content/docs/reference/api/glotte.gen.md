@@ -3,7 +3,7 @@ title: "glotte.gen"
 description: "Public API of glotte.gen."
 type: reference
 sidebar:
-  order: 103
+  order: 104
 ---
 Public API of the `glotte.gen` package.
 
@@ -41,7 +41,7 @@ pub fn generate(ctx: glotte.gen.Context) -> str needs { … }
 
 Generate the collate tables into the data package. Returns a report line.
 
-*Source: `glotte.gen/collate_gen.blood:597`*
+*Source: `glotte.gen/collate_gen.blood:1951`*
 
 ### `generate`
 
@@ -170,6 +170,17 @@ pub fn schema_version() -> u64 { … }
 Schema version for the generated message tables.
 
 *Source: `glotte.gen/msg_gen.blood:10`*
+
+### `write_split_data`
+
+```blood
+pub fn write_split_data(out_root: str, base: str, text: str) needs { … }
+```
+
+Write generated data as files below the scanner source limit. Extra files keep the same
+namespace so declarations stay directly reachable.
+
+*Source: `glotte.gen/context.blood:44`*
 
 ### `write_text`
 

@@ -1109,7 +1109,6 @@ pub fn generate(ctx: glotte.gen.Context) -> str needs { std.sys.Fs } fails { glo
         cur_digits,
         cur_symbols,
     )
-    let path = "${ctx.out_root}/num_data.blood"
-    glotte.gen.write_text(path, out.to_str() ?? "")?
+    glotte.gen.write_split_data(ctx.out_root, "num_data", out.to_str() ?? "")?
     "num: generated ${ctx.locales.len()} locales"
 }

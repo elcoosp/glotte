@@ -3,7 +3,7 @@ title: "glotte.cli"
 description: "Public API of glotte.cli."
 type: reference
 sidebar:
-  order: 101
+  order: 102
 ---
 Public API of the `glotte.cli` package.
 
