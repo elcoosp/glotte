@@ -382,11 +382,16 @@ priv fn emit_u64_array(mut out: std.bytes.Bytes, name: str, values: Vec<u64>) {
     out.push_str("priv const ${name}: [u64; ${values.len()}] = [\n")
     let n: u64 = 0
     while n < values.len() {
-        out.push_str("    ${values[n]}")
+        if n % 24 == 0 {
+            out.push_str("    ")
+        }
+        out.push_str("${values[n]}")
         if n + 1 < values.len() {
             out.push_str(",")
         }
-        out.push_str("\n")
+        if (n + 1) % 24 == 0 || n + 1 == values.len() {
+            out.push_str("\n")
+        }
         n += 1
     }
     out.push_str("]\n\n")
@@ -396,11 +401,16 @@ priv fn emit_u16_array(mut out: std.bytes.Bytes, name: str, values: Vec<u64>) {
     out.push_str("priv const ${name}: [u16; ${values.len()}] = [\n")
     let n: u64 = 0
     while n < values.len() {
-        out.push_str("    ${values[n]}")
+        if n % 24 == 0 {
+            out.push_str("    ")
+        }
+        out.push_str("${values[n]}")
         if n + 1 < values.len() {
             out.push_str(",")
         }
-        out.push_str("\n")
+        if (n + 1) % 24 == 0 || n + 1 == values.len() {
+            out.push_str("\n")
+        }
         n += 1
     }
     out.push_str("]\n\n")
