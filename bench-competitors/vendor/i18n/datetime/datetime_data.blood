@@ -1,0 +1,187 @@
+/// CLDR date orders, clock-cycle defaults, and zero-allocation relative-time auto labels.
+/// Month, weekday, quarter, era, and day-period names live in generated `data/cldr_dates.blood`.
+namespace i18n
+
+/// Ordering of year, month, and day fields in civil date formatting.
+@derive(Copy, Eq, Show)
+priv enum DateOrder {
+    Mdy
+    Dmy
+    Ymd
+}
+
+/// Locale calendar formatting configuration (day periods & time separators come from CLDR tables).
+priv struct DatePattern {
+    order: DateOrder
+    short_sep: str
+    pad_short: bool
+    day_dot: bool
+    hour12_default: bool
+    pm_prefix: bool
+    cjk_style: u8 // 0 = none, 1 = zh/ja (2026年12月26日), 2 = ko (2026년 12월 26일)
+}
+
+priv fn date_pattern_for(locale: Locale) -> DatePattern {
+    let lang = locale.language
+    let reg = effective_region_subtag(locale)
+    if lang == LANG_EN {
+        if reg == .Some(REG_US) || reg == .Some(REG_PH) {
+            return DatePattern { order: .Mdy, short_sep: "/", pad_short: false, day_dot: false, hour12_default: true, pm_prefix: false, cjk_style: 0u8 }
+        }
+        return DatePattern { order: .Dmy, short_sep: "/", pad_short: true, day_dot: false, hour12_default: false, pm_prefix: false, cjk_style: 0u8 }
+    }
+    let raw = lang.raw
+    match raw {
+        0x7A68000000000000u64 => DatePattern { order: .Ymd, short_sep: "/", pad_short: false, day_dot: false, hour12_default: false, pm_prefix: true, cjk_style: 1u8 }
+        0x6A61000000000000u64 => DatePattern { order: .Ymd, short_sep: "/", pad_short: true, day_dot: false, hour12_default: false, pm_prefix: true, cjk_style: 1u8 }
+        0x6B6F000000000000u64 => DatePattern { order: .Ymd, short_sep: ". ", pad_short: false, day_dot: true, hour12_default: true, pm_prefix: true, cjk_style: 2u8 }
+        0x6465000000000000u64 | 0x6669000000000000u64 | 0x6373000000000000u64 | 0x6461000000000000u64 | 0x6E62000000000000u64 | 0x6E6F000000000000u64 => DatePattern {
+            order: .Dmy, short_sep: ".", pad_short: true, day_dot: true, hour12_default: false, pm_prefix: false, cjk_style: 0u8,
+        }
+        0x736B000000000000u64 | 0x6E6E000000000000u64 | 0x7275000000000000u64 | 0x756B000000000000u64 | 0x706C000000000000u64 | 0x7472000000000000u64 | 0x726F000000000000u64 => DatePattern {
+            order: .Dmy, short_sep: ".", pad_short: true, day_dot: false, hour12_default: false, pm_prefix: false, cjk_style: 0u8,
+        }
+        0x7376000000000000u64 => DatePattern { order: .Ymd, short_sep: "-", pad_short: true, day_dot: false, hour12_default: false, pm_prefix: false, cjk_style: 0u8 }
+        0x6869000000000000u64 => DatePattern { order: .Dmy, short_sep: "/", pad_short: true, day_dot: false, hour12_default: true, pm_prefix: false, cjk_style: 0u8 }
+        0x6E6C000000000000u64 => DatePattern { order: .Dmy, short_sep: "-", pad_short: true, day_dot: false, hour12_default: false, pm_prefix: false, cjk_style: 0u8 }
+        0x6172000000000000u64 => DatePattern { order: .Dmy, short_sep: "/", pad_short: false, day_dot: false, hour12_default: true, pm_prefix: false, cjk_style: 0u8 }
+        0x6865000000000000u64 => DatePattern { order: .Dmy, short_sep: ".", pad_short: false, day_dot: false, hour12_default: false, pm_prefix: false, cjk_style: 0u8 }
+        _ => DatePattern { order: .Dmy, short_sep: "/", pad_short: true, day_dot: false, hour12_default: false, pm_prefix: false, cjk_style: 0u8 }
+    }
+}
+
+priv fn rel_lang_id(raw: u64) -> u8 {
+    match raw {
+        0x6573000000000000u64 => 1u8,  0x7A68000000000000u64 => 2u8,  0x6869000000000000u64 => 3u8
+        0x6672000000000000u64 => 4u8,  0x6465000000000000u64 => 5u8,  0x6A61000000000000u64 => 6u8
+        0x7074000000000000u64 => 7u8,  0x6E6C000000000000u64 => 8u8,  0x6B6F000000000000u64 => 9u8
+        0x706C000000000000u64 => 10u8, 0x6974000000000000u64 => 11u8, 0x7275000000000000u64 => 12u8
+        0x756B000000000000u64 => 13u8, 0x7472000000000000u64 => 14u8, 0x6964000000000000u64 => 15u8
+        0x7669000000000000u64 => 16u8, 0x7376000000000000u64 => 17u8, 0x6461000000000000u64 => 18u8
+        0x6669000000000000u64 => 19u8, 0x6373000000000000u64 => 20u8, 0x726F000000000000u64 => 21u8
+        0x7468000000000000u64 => 22u8, 0x6172000000000000u64 => 23u8, 0x6865000000000000u64 => 24u8
+        _ => 0u8
+    }
+}
+
+priv fn auto_day_row(lid: u8) -> str {
+    match lid {
+        1u8 => "ayer|hoy|mañana"
+        2u8 => "昨天|今天|明天"
+        3u8 => "कल|आज|कल"
+        4u8 => "hier|aujourd’hui|demain"
+        5u8 => "gestern|heute|morgen"
+        6u8 => "昨日|今日|明日"
+        7u8 => "ontem|hoje|amanhã"
+        8u8 => "gisteren|vandaag|morgen"
+        9u8 => "어제|오늘|내일"
+        10u8 => "wczoraj|dzisiaj|jutro"
+        11u8 => "ieri|oggi|domani"
+        12u8 => "вчера|сегодня|завтра"
+        13u8 => "учора|сьогодні|завтра"
+        14u8 => "dün|bugün|yarın"
+        15u8 => "kemarin|hari ini|besok"
+        16u8 => "hôm qua|hôm nay|ngày mai"
+        17u8 => "i går|i dag|i morgon"
+        18u8 => "i går|i dag|i morgen"
+        19u8 => "eilen|tänään|huomenna"
+        20u8 => "včera|dnes|zítra"
+        21u8 => "ieri|azi|mâine"
+        22u8 => "เมื่อวาน|วันนี้|พรุ่งนี้"
+        23u8 => "أمس|اليوم|غدًا"
+        24u8 => "אתמול|היום|מחר"
+        _ => "yesterday|today|tomorrow"
+    }
+}
+
+priv fn auto_week_row(lid: u8, is_hant: bool) -> str {
+    if is_hant { return "上週|本週|下週" }
+    match lid {
+        1u8 => "la semana pasada|esta semana|la próxima semana"
+        2u8 => "上周|本周|下周"
+        3u8 => "पिछला सप्ताह|यह सप्ताह|अगला सप्ताह"
+        4u8 => "la semaine dernière|cette semaine|la semaine prochaine"
+        5u8 => "letzte Woche|diese Woche|nächste Woche"
+        6u8 => "先週|今週|来週"
+        7u8 => "semana passada|esta semana|próxima semana"
+        8u8 => "vorige week|deze week|volgende week"
+        9u8 => "지난주|이번 주|다음 주"
+        10u8 => "w zeszłym tygodniu|w tym tygodniu|w przyszłym tygodniu"
+        11u8 => "settimana scorsa|questa settimana|settimana prossima"
+        12u8 => "на прошлой неделе|на этой неделе|на следующей неделе"
+        13u8 => "минулого тижня|цього тижня|наступного тижня"
+        14u8 => "geçen hafta|bu hafta|gelecek hafta"
+        15u8 => "minggu lalu|minggu ini|minggu depan"
+        16u8 => "tuần trước|tuần này|tuần sau"
+        17u8 => "förra veckan|denna vecka|nästa vecka"
+        18u8 => "sidste uge|denne uge|næste uge"
+        19u8 => "viime viikolla|tällä viikolla|ensi viikolla"
+        20u8 => "minulý týden|tento týden|příští týden"
+        21u8 => "săptămâna trecută|săptămâna aceasta|săptămâna viitoare"
+        22u8 => "สัปดาห์ที่แล้ว|สัปดาห์นี้|สัปดาห์หน้า"
+        23u8 => "الأسبوع الماضي|هذا الأسبوع|الأسبوع القادم"
+        24u8 => "השבוע שעבר|השבוע|השבוע הבא"
+        _ => "last week|this week|next week"
+    }
+}
+
+priv fn auto_month_row(lid: u8, is_hant: bool) -> str {
+    if is_hant { return "上個月|這個月|下個月" }
+    match lid {
+        1u8 => "el mes pasado|este mes|el próximo mes"
+        2u8 => "上个月|本月|下个月"
+        3u8 => "पिछला माह|यह माह|अगला माह"
+        4u8 => "le mois dernier|ce mois-ci|le mois prochain"
+        5u8 => "letzten Monat|diesen Monat|nächsten Monat"
+        6u8 => "先月|今月|来月"
+        7u8 => "mês passado|este mês|próximo mês"
+        8u8 => "vorige maand|deze maand|volgende maand"
+        9u8 => "지난달|이번 달|다음 달"
+        10u8 => "w zeszłym miesiącu|w tym miesiącu|w przyszłym miesiącu"
+        11u8 => "mese scorso|questo mese|mese prossimo"
+        12u8 => "в прошлом месяце|в этом месяце|в следующем месяце"
+        13u8 => "минулого місяця|цього місяця|наступного місяця"
+        14u8 => "geçen ay|bu ay|gelecek ay"
+        15u8 => "bulan lalu|bulan ini|bulan depan"
+        16u8 => "tháng trước|tháng này|tháng sau"
+        17u8 => "förra månaden|den här månaden|nästa månad"
+        18u8 => "sidste måned|denne måned|næste måned"
+        19u8 => "viime kuussa|tässä kuussa|ensi kuussa"
+        20u8 => "minulý měsíc|tento měsíc|příští měsíc"
+        21u8 => "luna trecută|luna aceasta|luna viitoare"
+        22u8 => "เดือนที่แล้ว|เดือนนี้|เดือนหน้า"
+        23u8 => "الشهر الماضي|هذا الشهر|الشهر القادم"
+        24u8 => "החודש שעבר|החודש|החודש הבא"
+        _ => "last month|this month|next month"
+    }
+}
+
+priv fn auto_year_row(lid: u8) -> str {
+    match lid {
+        1u8 => "el año pasado|este año|el próximo año"
+        2u8 => "去年|今年|明年"
+        3u8 => "पिछला वर्ष|यह वर्ष|अगला वर्ष"
+        4u8 => "l’année dernière|cette année|l’année prochaine"
+        5u8 => "letztes Jahr|dieses Jahr|nächstes Jahr"
+        6u8 => "昨年|今年|来年"
+        7u8 => "ano passado|este ano|próximo ano"
+        8u8 => "vorig jaar|dit jaar|volgend jaar"
+        9u8 => "작년|올해|내년"
+        10u8 => "w zeszłym roku|w tym roku|w przyszłym roku"
+        11u8 => "anno scorso|quest’anno|anno prossimo"
+        12u8 => "в прошлом году|в этом году|в следующем году"
+        13u8 => "торік|цього року|наступного року"
+        14u8 => "geçen yıl|bu yıl|gelecek yıl"
+        15u8 => "tahun lalu|tahun ini|tahun depan"
+        16u8 => "năm ngoái|năm nay|năm sau"
+        17u8 => "förra året|i år|nästa år"
+        18u8 => "sidste år|i år|næste år"
+        19u8 => "viime vuonna|tänä vuonna|ensi vuonna"
+        20u8 => "minulý rok|tento rok|příští rok"
+        21u8 => "anul trecut|anul acesta|anul viitor"
+        22u8 => "ปีที่แล้ว|ปีนี้|ปีหน้า"
+        23u8 => "السنة الماضية|السنة الحالية|السنة القادمة"
+        24u8 => "השנה שעברה|השנה|השנה הבאה"
+        _ => "last year|this year|next year"
+    }
+}

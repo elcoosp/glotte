@@ -1,0 +1,219 @@
+/// Locale-only, diagnostic, and pseudolocalization `Localizer` layers
+/// (`Localizer.StaticWithData`, `Localizer.Static`, `Localizer.Keys`, `Localizer.Pseudo`).
+namespace i18n
+
+/// Locale-only `Localizer` provider with no catalog wired to `service DataProvider`
+/// (e.g. `DataProvider.Blob(full_pack)` for formatting all 200+ CLDR locales).
+pub layer Localizer.StaticWithData(locale: Locale): Localizer needs { DataProvider } {
+    fn locale() -> Locale { locale.clone() }
+    fn direction() -> TextDirection { locale.direction() }
+    fn is_rtl() -> bool { locale.is_rtl() }
+
+    fn t(key: str, _args: [ArgEntry]) -> str fails { Error } { fail Error.MissingKey { locale: locale.to_bcp47(), key: key.clone() } }
+    fn t_into(key: str, _args: [ArgEntry], mut _out: std.bytes.Bytes) -> () fails { Error } { fail Error.MissingKey { locale: locale.to_bcp47(), key: key.clone() } }
+    fn t_or_key(key: str, _args: [ArgEntry]) -> str { key.clone() }
+    fn html(key: str, _args: [ArgEntry]) -> html.Html fails { Error } { fail Error.MissingKey { locale: locale.to_bcp47(), key: key.clone() } }
+    fn html_into(key: str, _args: [ArgEntry], mut _out: std.bytes.Bytes) -> () fails { Error } { fail Error.MissingKey { locale: locale.to_bcp47(), key: key.clone() } }
+    fn parts(key: str, _args: [ArgEntry]) -> Vec<MessagePart> fails { Error } { fail Error.MissingKey { locale: locale.to_bcp47(), key: key.clone() } }
+
+    fn number(value: decimal.Decimal, options: NumberOptions) -> str { format_decimal_with_provider(locale, value, options) }
+    fn int(value: i64) -> str { format_i64_with_provider(locale, value) }
+    fn uint(value: u64) -> str { format_u64_with_provider(locale, value) }
+    fn percent(value: i64) -> str { format_percent_i64_with_provider(locale, value) }
+    fn compact(value: i64) -> str { DataProvider.format_compact(locale, value) }
+    fn currency(amount: decimal.Decimal, code: CurrencyCode, options: CurrencyOptions) -> str { format_currency_with_provider(locale, amount, code, options) }
+    fn currency_minor(minor: i64, code: CurrencyCode, options: CurrencyOptions) -> str { format_currency_minor_with_provider(locale, minor, code, options) }
+    fn bytes(n: u64) -> str { format_bytes_with_provider(locale, n) }
+    fn bytes_into(n: u64, mut out: std.bytes.Bytes) { format_bytes_with_provider_into(locale, n, mut out) }
+    fn date(d: std.time.Date, style: DateStyle) -> str { format_date_with_provider(locale, d, style) }
+    fn date_into(d: std.time.Date, style: DateStyle, mut out: std.bytes.Bytes) { format_date_with_provider_into(locale, d, style, mut out) }
+    fn time(t: std.time.TimeOfDay, style: TimeStyle, cycle: ClockCycle) -> str { format_time_with_provider(locale, t, style, cycle) }
+    fn time_into(t: std.time.TimeOfDay, style: TimeStyle, cycle: ClockCycle, mut out: std.bytes.Bytes) { format_time_with_provider_into(locale, t, style, cycle, mut out) }
+    fn datetime(dt: std.time.DateTime, date_style: DateStyle, time_style: TimeStyle) -> str { format_datetime_with_provider(locale, dt, date_style, time_style) }
+    fn datetime_into(dt: std.time.DateTime, date_style: DateStyle, time_style: TimeStyle, mut out: std.bytes.Bytes) { format_datetime_with_provider_into(locale, dt, date_style, time_style, mut out) }
+    fn relative(delta: i64, unit: RelativeUnit, style: RelativeStyle) -> str { format_relative_time_with(locale, delta, unit, style) }
+    fn relative_into(delta: i64, unit: RelativeUnit, style: RelativeStyle, mut out: std.bytes.Bytes) { format_relative_time_with_into(locale, delta, unit, style, mut out) }
+    fn list(items: [str], kind: ListType) -> str { format_list(locale, items, kind) }
+    fn list_into(items: [str], kind: ListType, mut out: std.bytes.Bytes) { format_list_into(locale, items, kind, mut out) }
+    fn endonym() -> str { DataProvider.language_name(locale, locale) }
+    fn language_name(target: Locale) -> str { DataProvider.language_name(locale, target) }
+    fn currency_name(code: CurrencyCode) -> str { DataProvider.currency_name(locale, code) }
+    fn region_name(region_code: str) -> Option<str> { DataProvider.region_name(locale, region_code) }
+    fn parse_decimal(input: str) -> decimal.Decimal fails { Error } { parse_decimal_with_provider(locale, input)? }
+}
+
+/// Locale-only `Localizer` provider with no catalog (all lookup ops fail with `Error.MissingKey`
+/// and `t_or_key` returns `key`), ideal for formatting numbers, dates, lists, and display names.
+pub layer Localizer.Static(locale: Locale): Localizer {
+    fn locale() -> Locale { locale.clone() }
+    fn direction() -> TextDirection { locale.direction() }
+    fn is_rtl() -> bool { locale.is_rtl() }
+
+    fn t(key: str, _args: [ArgEntry]) -> str fails { Error } {
+        fail Error.MissingKey { locale: locale.to_bcp47(), key: key.clone() }
+    }
+    fn t_into(key: str, _args: [ArgEntry], mut _out: std.bytes.Bytes) -> () fails { Error } {
+        fail Error.MissingKey { locale: locale.to_bcp47(), key: key.clone() }
+    }
+    fn t_or_key(key: str, _args: [ArgEntry]) -> str { key.clone() }
+    fn html(key: str, _args: [ArgEntry]) -> html.Html fails { Error } {
+        fail Error.MissingKey { locale: locale.to_bcp47(), key: key.clone() }
+    }
+    fn html_into(key: str, _args: [ArgEntry], mut _out: std.bytes.Bytes) -> () fails { Error } {
+        fail Error.MissingKey { locale: locale.to_bcp47(), key: key.clone() }
+    }
+    fn parts(key: str, _args: [ArgEntry]) -> Vec<MessagePart> fails { Error } {
+        fail Error.MissingKey { locale: locale.to_bcp47(), key: key.clone() }
+    }
+
+    fn number(value: decimal.Decimal, options: NumberOptions) -> str { format_decimal(locale, value, options) }
+    fn int(value: i64) -> str { format_i64(locale, value) }
+    fn uint(value: u64) -> str { format_u64(locale, value) }
+    fn percent(value: i64) -> str { format_percent_i64(locale, value) }
+    fn compact(value: i64) -> str { format_compact(locale, value) }
+    fn currency(amount: decimal.Decimal, code: CurrencyCode, options: CurrencyOptions) -> str { format_currency(locale, amount, code, options) }
+    fn currency_minor(minor: i64, code: CurrencyCode, options: CurrencyOptions) -> str { format_currency_minor(locale, minor, code, options) }
+    fn bytes(n: u64) -> str { format_bytes(locale, n) }
+    fn bytes_into(n: u64, mut out: std.bytes.Bytes) { format_bytes_into(locale, n, mut out) }
+    fn date(d: std.time.Date, style: DateStyle) -> str { format_date(locale, d, style) }
+    fn date_into(d: std.time.Date, style: DateStyle, mut out: std.bytes.Bytes) { format_date_into(locale, d, style, mut out) }
+    fn time(t: std.time.TimeOfDay, style: TimeStyle, cycle: ClockCycle) -> str { format_time(locale, t, style, cycle) }
+    fn time_into(t: std.time.TimeOfDay, style: TimeStyle, cycle: ClockCycle, mut out: std.bytes.Bytes) { format_time_into(locale, t, style, cycle, mut out) }
+    fn datetime(dt: std.time.DateTime, date_style: DateStyle, time_style: TimeStyle) -> str { format_datetime(locale, dt, date_style, time_style) }
+    fn datetime_into(dt: std.time.DateTime, date_style: DateStyle, time_style: TimeStyle, mut out: std.bytes.Bytes) { format_datetime_into(locale, dt, date_style, time_style, mut out) }
+    fn relative(delta: i64, unit: RelativeUnit, style: RelativeStyle) -> str { format_relative_time_with(locale, delta, unit, style) }
+    fn relative_into(delta: i64, unit: RelativeUnit, style: RelativeStyle, mut out: std.bytes.Bytes) { format_relative_time_with_into(locale, delta, unit, style, mut out) }
+    fn list(items: [str], kind: ListType) -> str { format_list(locale, items, kind) }
+    fn list_into(items: [str], kind: ListType, mut out: std.bytes.Bytes) { format_list_into(locale, items, kind, mut out) }
+    fn endonym() -> str { endonym(locale) }
+    fn language_name(target: Locale) -> str { language_name(locale, target) }
+    fn currency_name(code: CurrencyCode) -> str { currency_name(locale, code) }
+    fn region_name(region_code: str) -> Option<str> { region_name(locale, region_code) }
+    fn parse_decimal(input: str) -> decimal.Decimal fails { Error } { parse_decimal(locale, input)? }
+}
+
+/// Diagnostic UI-wiring `Localizer` provider returning `"[key]"` for every lookup
+/// (HTML-escaped in `html`/`html_into` via `html.escape_text_into`).
+pub layer Localizer.Keys(locale: Locale): Localizer {
+    fn locale() -> Locale { locale.clone() }
+    fn direction() -> TextDirection { locale.direction() }
+    fn is_rtl() -> bool { locale.is_rtl() }
+
+    fn t(key: str, _args: [ArgEntry]) -> str fails { Error } { "[$key]" }
+    fn t_into(key: str, _args: [ArgEntry], mut out: std.bytes.Bytes) -> () fails { Error } {
+        out.push_byte(91u8) // '['
+        out.push_str(key)
+        out.push_byte(93u8) // ']'
+    }
+    fn t_or_key(key: str, _args: [ArgEntry]) -> str { "[$key]" }
+    fn html(key: str, _args: [ArgEntry]) -> html.Html fails { Error } {
+        let out = std.bytes.Bytes.with_capacity(key.len() + 2u64)
+        out.push_byte(91u8)
+        html.escape_text_into(key, mut out)
+        out.push_byte(93u8)
+        let text = (try out.into_str()).ok() ?? ""
+        html.Html.raw_trusted(move text)
+    }
+    fn html_into(key: str, _args: [ArgEntry], mut out: std.bytes.Bytes) -> () fails { Error } {
+        out.push_byte(91u8)
+        html.escape_text_into(key, mut out)
+        out.push_byte(93u8)
+    }
+    fn parts(key: str, _args: [ArgEntry]) -> Vec<MessagePart> fails { Error } {
+        [MessagePart.Text("[$key]")]
+    }
+
+    fn number(value: decimal.Decimal, options: NumberOptions) -> str { format_decimal(locale, value, options) }
+    fn int(value: i64) -> str { format_i64(locale, value) }
+    fn uint(value: u64) -> str { format_u64(locale, value) }
+    fn percent(value: i64) -> str { format_percent_i64(locale, value) }
+    fn compact(value: i64) -> str { format_compact(locale, value) }
+    fn currency(amount: decimal.Decimal, code: CurrencyCode, options: CurrencyOptions) -> str { format_currency(locale, amount, code, options) }
+    fn currency_minor(minor: i64, code: CurrencyCode, options: CurrencyOptions) -> str { format_currency_minor(locale, minor, code, options) }
+    fn bytes(n: u64) -> str { format_bytes(locale, n) }
+    fn bytes_into(n: u64, mut out: std.bytes.Bytes) { format_bytes_into(locale, n, mut out) }
+    fn date(d: std.time.Date, style: DateStyle) -> str { format_date(locale, d, style) }
+    fn date_into(d: std.time.Date, style: DateStyle, mut out: std.bytes.Bytes) { format_date_into(locale, d, style, mut out) }
+    fn time(t: std.time.TimeOfDay, style: TimeStyle, cycle: ClockCycle) -> str { format_time(locale, t, style, cycle) }
+    fn time_into(t: std.time.TimeOfDay, style: TimeStyle, cycle: ClockCycle, mut out: std.bytes.Bytes) { format_time_into(locale, t, style, cycle, mut out) }
+    fn datetime(dt: std.time.DateTime, date_style: DateStyle, time_style: TimeStyle) -> str { format_datetime(locale, dt, date_style, time_style) }
+    fn datetime_into(dt: std.time.DateTime, date_style: DateStyle, time_style: TimeStyle, mut out: std.bytes.Bytes) { format_datetime_into(locale, dt, date_style, time_style, mut out) }
+    fn relative(delta: i64, unit: RelativeUnit, style: RelativeStyle) -> str { format_relative_time_with(locale, delta, unit, style) }
+    fn relative_into(delta: i64, unit: RelativeUnit, style: RelativeStyle, mut out: std.bytes.Bytes) { format_relative_time_with_into(locale, delta, unit, style, mut out) }
+    fn list(items: [str], kind: ListType) -> str { format_list(locale, items, kind) }
+    fn list_into(items: [str], kind: ListType, mut out: std.bytes.Bytes) { format_list_into(locale, items, kind, mut out) }
+    fn endonym() -> str { endonym(locale) }
+    fn language_name(target: Locale) -> str { language_name(locale, target) }
+    fn currency_name(code: CurrencyCode) -> str { currency_name(locale, code) }
+    fn region_name(region_code: str) -> Option<str> { region_name(locale, region_code) }
+    fn parse_decimal(input: str) -> decimal.Decimal fails { Error } { parse_decimal(locale, input)? }
+}
+
+priv fn pseudo_locale_for_mode(mode: PseudoMode) -> Locale {
+    match mode {
+        .EnXa => Locale { language: LANG_EN, r#region: .Some(REG_XA) }
+        .ArXb => Locale { language: LANG_AR, r#region: .Some(REG_XB) }
+    }
+}
+
+/// Wrapping pseudolocalization `Localizer` layer (`EnXa` or `ArXb`) stacked over an inner
+/// `Localizer` provider (`Localizer.Catalog`, `Localizer.Static`, or `Localizer.Keys`).
+pub layer Localizer.Pseudo(mode: PseudoMode): Localizer needs { Localizer } {
+    let pseudo_loc: Locale = pseudo_locale_for_mode(mode)
+
+    fn locale() -> Locale { pseudo_loc.clone() }
+    fn direction() -> TextDirection { match mode { .EnXa => .Ltr, .ArXb => .Rtl } }
+    fn is_rtl() -> bool { match mode { .EnXa => false, .ArXb => true } }
+
+    fn t(key: str, args: [ArgEntry]) -> str fails { Error } {
+        let text = Localizer.t(key, args)?
+        pseudolocalize(mode, text)
+    }
+    fn t_into(key: str, args: [ArgEntry], mut out: std.bytes.Bytes) -> () fails { Error } {
+        let text = Localizer.t(key, args)?
+        out.push_str(pseudolocalize(mode, text))
+    }
+    fn t_or_key(key: str, args: [ArgEntry]) -> str {
+        pseudolocalize(mode, Localizer.t_or_key(key, args))
+    }
+    fn html(key: str, args: [ArgEntry]) -> html.Html fails { Error } {
+        let raw_parts = Localizer.parts(key, args)?
+        let p_parts = pseudolocalize_parts(mode, raw_parts.view_of())
+        parts_to_html(p_parts.view_of())
+    }
+    fn html_into(key: str, args: [ArgEntry], mut out: std.bytes.Bytes) -> () fails { Error } {
+        let raw_parts = Localizer.parts(key, args)?
+        let p_parts = pseudolocalize_parts(mode, raw_parts.view_of())
+        let rendered = parts_to_html(p_parts.view_of())
+        out.push_str(rendered.as_str())
+    }
+    fn parts(key: str, args: [ArgEntry]) -> Vec<MessagePart> fails { Error } {
+        let raw_parts = Localizer.parts(key, args)?
+        pseudolocalize_parts(mode, raw_parts.view_of())
+    }
+
+    fn number(value: decimal.Decimal, options: NumberOptions) -> str { Localizer.number(value, options) }
+    fn int(value: i64) -> str { Localizer.int(value) }
+    fn uint(value: u64) -> str { Localizer.uint(value) }
+    fn percent(value: i64) -> str { Localizer.percent(value) }
+    fn compact(value: i64) -> str { Localizer.compact(value) }
+    fn currency(amount: decimal.Decimal, code: CurrencyCode, options: CurrencyOptions) -> str { Localizer.currency(amount, code, options) }
+    fn currency_minor(minor: i64, code: CurrencyCode, options: CurrencyOptions) -> str { Localizer.currency_minor(minor, code, options) }
+    fn bytes(n: u64) -> str { Localizer.bytes(n) }
+    fn bytes_into(n: u64, mut out: std.bytes.Bytes) { Localizer.bytes_into(n, mut out) }
+    fn date(d: std.time.Date, style: DateStyle) -> str { Localizer.date(d, style) }
+    fn date_into(d: std.time.Date, style: DateStyle, mut out: std.bytes.Bytes) { Localizer.date_into(d, style, mut out) }
+    fn time(t: std.time.TimeOfDay, style: TimeStyle, cycle: ClockCycle) -> str { Localizer.time(t, style, cycle) }
+    fn time_into(t: std.time.TimeOfDay, style: TimeStyle, cycle: ClockCycle, mut out: std.bytes.Bytes) { Localizer.time_into(t, style, cycle, mut out) }
+    fn datetime(dt: std.time.DateTime, date_style: DateStyle, time_style: TimeStyle) -> str { Localizer.datetime(dt, date_style, time_style) }
+    fn datetime_into(dt: std.time.DateTime, date_style: DateStyle, time_style: TimeStyle, mut out: std.bytes.Bytes) { Localizer.datetime_into(dt, date_style, time_style, mut out) }
+    fn relative(delta: i64, unit: RelativeUnit, style: RelativeStyle) -> str { Localizer.relative(delta, unit, style) }
+    fn relative_into(delta: i64, unit: RelativeUnit, style: RelativeStyle, mut out: std.bytes.Bytes) { Localizer.relative_into(delta, unit, style, mut out) }
+    fn list(items: [str], kind: ListType) -> str { Localizer.list(items, kind) }
+    fn list_into(items: [str], kind: ListType, mut out: std.bytes.Bytes) { Localizer.list_into(items, kind, mut out) }
+    fn endonym() -> str { Localizer.endonym() }
+    fn language_name(target: Locale) -> str { Localizer.language_name(target) }
+    fn currency_name(code: CurrencyCode) -> str { Localizer.currency_name(code) }
+    fn region_name(region_code: str) -> Option<str> { Localizer.region_name(region_code) }
+    fn parse_decimal(input: str) -> decimal.Decimal fails { Error } { Localizer.parse_decimal(input)? }
+}

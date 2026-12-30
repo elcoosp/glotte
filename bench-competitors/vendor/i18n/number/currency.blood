@@ -1,0 +1,382 @@
+/// ISO 4217 currency metadata and exact money formatting built on `decimal.Decimal`
+/// and CLDR v48 generated currency tables (`data/cldr_currencies.blood`, all 166 active
+/// ISO 4217 currencies and 255 territory-to-currency mappings).
+namespace i18n
+
+/// ISO 4217 metadata for a currency code.
+@derive(Eq, Show)
+pub struct CurrencyMeta {
+    /// Canonical `CurrencyCode` enum variant.
+    pub code: CurrencyCode
+    /// Three-letter uppercase ISO 4217 alphabetic code (e.g. `"USD"`, `"JPY"`).
+    pub iso: str
+    /// Standard fractional minor-unit digits (`0`, `2`, `3`, or `4`).
+    pub minor_units: u8
+    /// Standard disambiguated currency symbol (e.g. `"US$"`, `"€"`, `"¥"`).
+    pub symbol: str
+    /// Narrow currency symbol (e.g. `"$"`, `"€"`, `"¥"`).
+    pub narrow_symbol: str
+}
+
+/// Negative formatting style for currency values.
+@derive(Copy, Eq, Show)
+pub enum CurrencyStyle {
+    /// Leading locale minus sign (e.g. `"-$19.99"`, `"−19,99\u{00A0}kr"`).
+    Standard
+    /// Accounting notation using parentheses where CLDR specifies (e.g. `"($19.99)"`).
+    Accounting
+}
+
+/// Display representation for the currency indicator.
+@derive(Copy, Eq, Show)
+pub enum CurrencyDisplay {
+    /// Standard disambiguated symbol (e.g. `"US$"` when foreign, `"$"` when home).
+    Symbol
+    /// Narrow currency symbol (e.g. `"$"`, `"€"`, `"¥"`).
+    NarrowSymbol
+    /// Canonical 3-letter ISO 4217 code (e.g. `"USD"`, `"EUR"`).
+    Code
+}
+
+/// Options controlling currency formatting.
+@derive(Copy, Eq, Show)
+pub struct CurrencyOptions {
+    /// Negative formatting style (`Standard` minus sign or `Accounting` parentheses).
+    pub style: CurrencyStyle = .Standard
+    /// Currency indicator style (`Symbol`, `NarrowSymbol`, or 3-letter `Code`).
+    pub display: CurrencyDisplay = .NarrowSymbol
+    /// Rounding mode applied when truncating excess decimal precision (`HalfEven` default).
+    pub rounding: decimal.Rounding = .HalfEven
+    /// Optional explicit fraction-digit override (defaults to ISO 4217 `minor_units` when `.None`).
+    pub fraction_digits: Option<u8> = .None
+}
+
+/// Default currency formatting options (`Standard`, `NarrowSymbol`, `HalfEven`, ISO minor units).
+pub fn CurrencyOptions.default() -> CurrencyOptions {
+    CurrencyOptions {}
+}
+
+impl Show for CurrencyCode {
+    fn show(x: CurrencyCode, mut s: str) {
+        s.push(x.as_str())
+    }
+}
+
+/// Parses any of the 166 active ISO 4217 3-letter currency codes (ASCII case-insensitive).
+pub fn CurrencyCode.parse(code: str) -> CurrencyCode fails { Error } {
+    let raw: [u8] = code
+    if raw.len() != 3u64 {
+        fail Error.InvalidCurrency { code: code.clone() }
+    }
+    let b0 = std.text.ascii_upper(raw[0u64])
+    let b1 = std.text.ascii_upper(raw[1u64])
+    let b2 = std.text.ascii_upper(raw[2u64])
+    match cldr_currency_find_index(b0, b1, b2) {
+        .Some(idx) => currency_code_from_index(idx)
+        .None => fail Error.InvalidCurrency { code: code.clone() }
+    }
+}
+
+/// Returns the canonical 3-letter uppercase ISO 4217 code string.
+pub fn CurrencyCode.as_str(c: CurrencyCode) -> str {
+    cldr_currency_iso_by_index(currency_code_to_index(c))
+}
+
+/// Returns ISO 4217 metadata (minor unit digits, symbol, narrow symbol) for `code`.
+pub fn currency_meta(code: CurrencyCode) -> CurrencyMeta
+    ensures { r => r.code == code && r.minor_units <= 4u8 }
+{
+    let idx = currency_code_to_index(code)
+    CurrencyMeta {
+        code
+        iso: cldr_currency_iso_by_index(idx)
+        minor_units: cldr_currency_minor_by_index(idx)
+        symbol: cldr_currency_str_field(idx, 0u64)
+        narrow_symbol: cldr_currency_str_field(idx, 1u64)
+    }
+}
+
+/// Returns the default ISO 4217 currency for `locale`'s effective region (255 territories).
+/// Zero heap allocations.
+pub fn default_currency(locale: Locale) -> CurrencyCode {
+    let .Some(reg) = effective_region_subtag(locale) else { return .USD }
+    currency_code_from_index(cldr_default_currency_index(reg))
+}
+
+/// Formats an exact `decimal.Decimal` amount in `currency` according to `locale` and `options`.
+pub fn format_currency(
+    locale: Locale,
+    amount: decimal.Decimal,
+    currency: CurrencyCode,
+    options: CurrencyOptions,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    format_currency_into(locale, amount, currency, options, mut out)
+    (try out.into_str()).ok() ?? ""
+}
+
+/// Zero-allocation buffer writer for an integer minor-unit currency amount (overflow-safe for `i64.MIN`).
+pub fn format_currency_minor_into(
+    locale: Locale,
+    minor_amount: i64,
+    currency: CurrencyCode,
+    options: CurrencyOptions,
+    mut out: std.bytes.Bytes,
+) {
+    let minor_units = cldr_currency_minor_by_index(currency_code_to_index(currency))
+    let mag = minor_amount.unsigned_abs()
+    let neg = minor_amount < 0i64 && mag > 0u64
+    let d = (try decimal.Decimal.from_parts(mag, 0u32, neg, minor_units)).ok() ?? decimal.Decimal.ZERO
+    format_currency_into(locale, d, currency, options, mut out)
+}
+
+/// Formats an integer minor-unit amount (e.g. `1999` USD cents -> `"$19.99"`, `1500` JPY -> `"¥1,500"`,
+/// `12345` KWD fils -> `"KD12.345"`) with zero floating-point conversion (overflow-safe for `i64.MIN`).
+pub fn format_currency_minor(
+    locale: Locale,
+    minor_amount: i64,
+    currency: CurrencyCode,
+    options: CurrencyOptions,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    format_currency_minor_into(locale, minor_amount, currency, options, mut out)
+    (try out.into_str()).ok() ?? ""
+}
+
+/// Zero-allocation buffer writer for currency values when `out` has sufficient capacity.
+pub fn format_currency_into(
+    locale: Locale,
+    amount: decimal.Decimal,
+    currency: CurrencyCode,
+    options: CurrencyOptions,
+    mut out: std.bytes.Bytes,
+) {
+    let idx = currency_code_to_index(currency)
+    let dp = match options.fraction_digits {
+        .Some(v) => std.num.min<u8>(v, decimal.Decimal.MAX_SCALE)
+        .None => cldr_currency_minor_by_index(idx)
+    }
+    let label = match options.display {
+        .Code => cldr_currency_iso_by_index(idx)
+        .NarrowSymbol => cldr_currency_str_field(idx, 1u64)
+        .Symbol => if currency == default_currency(locale) { cldr_currency_str_field(idx, 1u64) } else { cldr_currency_str_field(idx, 0u64) }
+    }
+    let syms = number_symbols(locale)
+    format_currency_with_label_into(locale, amount, options, dp, dp, label, syms, mut out)
+}
+
+/// Buffer writer for currency values using metadata and symbols from `service DataProvider`.
+pub fn format_currency_with_provider_into(
+    locale: Locale,
+    amount: decimal.Decimal,
+    currency: CurrencyCode,
+    options: CurrencyOptions,
+    mut out: std.bytes.Bytes,
+) needs { DataProvider } {
+    let meta = DataProvider.currency_meta(currency)
+    let dp = match options.fraction_digits {
+        .Some(v) => std.num.min<u8>(v, decimal.Decimal.MAX_SCALE)
+        .None => meta.minor_units
+    }
+    let syms = DataProvider.number_symbols(locale)
+    let home = if options.display == .Symbol { DataProvider.default_currency(locale) } else { currency }
+    format_currency_with_data_into(locale, amount, currency, options, dp, dp, meta, home, syms, mut out)
+}
+
+/// Formats an exact `decimal.Decimal` currency amount using the active `service DataProvider`.
+pub fn format_currency_with_provider(
+    locale: Locale,
+    amount: decimal.Decimal,
+    currency: CurrencyCode,
+    options: CurrencyOptions,
+) -> str needs { DataProvider } {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    format_currency_with_provider_into(locale, amount, currency, options, mut out)
+    (try out.into_str()).ok() ?? ""
+}
+
+/// Formats an integer minor-unit currency amount using the active `service DataProvider`.
+pub fn format_currency_minor_with_provider(
+    locale: Locale,
+    minor_amount: i64,
+    currency: CurrencyCode,
+    options: CurrencyOptions,
+) -> str needs { DataProvider } {
+    let meta = DataProvider.currency_meta(currency)
+    let mag = minor_amount.unsigned_abs()
+    let neg = minor_amount < 0i64 && mag > 0u64
+    let d = (try decimal.Decimal.from_parts(mag, 0u32, neg, meta.minor_units)).ok() ?? decimal.Decimal.ZERO
+    format_currency_with_provider(locale, d, currency, options)
+}
+
+priv fn format_currency_dp_range_with_provider_into(
+    locale: Locale,
+    amount: decimal.Decimal,
+    currency: CurrencyCode,
+    options: CurrencyOptions,
+    min_dp_in: u8,
+    max_dp_in: u8,
+    mut out: std.bytes.Bytes,
+) needs { DataProvider } {
+    let meta = DataProvider.currency_meta(currency)
+    let syms = DataProvider.number_symbols(locale)
+    let home = if options.display == .Symbol { DataProvider.default_currency(locale) } else { currency }
+    format_currency_with_data_into(locale, amount, currency, options, min_dp_in, max_dp_in, meta, home, syms, mut out)
+}
+
+priv fn format_currency_with_data_into(
+    locale: Locale,
+    amount: decimal.Decimal,
+    currency: CurrencyCode,
+    options: CurrencyOptions,
+    min_dp_in: u8,
+    max_dp_in: u8,
+    meta: CurrencyMeta,
+    home: CurrencyCode,
+    syms: NumberSymbols,
+    mut out: std.bytes.Bytes,
+) {
+    let label = match options.display {
+        .Code => meta.iso
+        .NarrowSymbol => meta.narrow_symbol
+        .Symbol => if currency == home { meta.narrow_symbol } else { meta.symbol }
+    }
+    format_currency_with_label_into(locale, amount, options, min_dp_in, max_dp_in, label, syms, mut out)
+}
+
+priv fn format_currency_with_label_into(
+    locale: Locale,
+    amount: decimal.Decimal,
+    options: CurrencyOptions,
+    min_dp_in: u8,
+    max_dp_in: u8,
+    label: str,
+    syms: NumberSymbols,
+    mut out: std.bytes.Bytes,
+) {
+    let min_dp = std.num.min<u8>(min_dp_in, decimal.Decimal.MAX_SCALE)
+    let max_dp = std.num.min<u8>(std.num.max<u8>(max_dp_in, min_dp), decimal.Decimal.MAX_SCALE)
+    let rounded = if amount.scale() > max_dp {
+        (try amount.round_dp_with(max_dp, options.rounding)).ok() ?? amount
+    } else {
+        amount
+    }
+    let is_neg = rounded.is_negative() && !rounded.is_zero()
+    let abs_val = rounded.abs()
+    let num_opts = NumberOptions {
+        min_fraction_digits: min_dp
+        max_fraction_digits: max_dp
+        use_grouping: true
+        rounding: options.rounding
+    }
+
+    let layout = currency_layout(locale, options.display == .Code)
+    let use_parens = is_neg && options.style == .Accounting && layout.accounting_parens
+
+    if use_parens {
+        out.push_byte(40u8) // '('
+    } else if is_neg {
+        out.push_str(syms.minus_sign)
+    }
+
+    if layout.prefix {
+        out.push_str(label)
+        if !layout.sep.is_empty() {
+            out.push_str(layout.sep)
+        }
+        format_decimal_with_symbols_into(abs_val, num_opts, syms, mut out)
+    } else {
+        format_decimal_with_symbols_into(abs_val, num_opts, syms, mut out)
+        if !layout.sep.is_empty() {
+            out.push_str(layout.sep)
+        }
+        out.push_str(label)
+    }
+
+    if use_parens {
+        out.push_byte(41u8) // ')'
+    }
+}
+
+priv struct CurrencyLayout {
+    prefix: bool
+    sep: str
+    accounting_parens: bool
+}
+
+priv fn currency_layout(locale: Locale, is_code: bool) -> CurrencyLayout {
+    let lang = locale.language
+    let reg = locale.r#region
+
+    if reg is .Some(r) {
+        if r == REG_CH && (lang == LANG_DE || lang == LANG_IT) {
+            return CurrencyLayout { prefix: true, sep: NBSP, accounting_parens: false }
+        }
+        if lang == LANG_ES {
+            match r.raw {
+                0x41520000u32 | 0x55590000u32 => {
+                    return CurrencyLayout { prefix: true, sep: NBSP, accounting_parens: true }
+                }
+                0x434F0000u32 | 0x50450000u32 => {
+                    return CurrencyLayout { prefix: true, sep: NBSP, accounting_parens: false }
+                }
+                0x444F0000u32 => {
+                    return CurrencyLayout { prefix: true, sep: if is_code { NBSP } else { "" }, accounting_parens: true }
+                }
+                0x4D580000u32 | 0x55530000u32 | 0x34313900u32 | 0x47540000u32
+                | 0x50410000u32 | 0x50520000u32 | 0x434C0000u32 | 0x45430000u32 => {
+                    return CurrencyLayout { prefix: true, sep: if is_code { NBSP } else { "" }, accounting_parens: false }
+                }
+                _ => ()
+            }
+        }
+        if lang == LANG_PT && r == REG_PT {
+            return CurrencyLayout { prefix: false, sep: NBSP, accounting_parens: true }
+        }
+    }
+
+    match lang.raw {
+        0x656E000000000000u64 | 0x6A61000000000000u64 | 0x7A68000000000000u64
+        | 0x6B6F000000000000u64 | 0x7468000000000000u64 => CurrencyLayout {
+            prefix: true
+            sep: if is_code { NBSP } else { "" }
+            accounting_parens: true
+        }
+        0x6869000000000000u64 | 0x7472000000000000u64 | 0x6964000000000000u64
+        | 0x6661000000000000u64 => CurrencyLayout {
+            prefix: true
+            sep: if is_code { NBSP } else { "" }
+            accounting_parens: false
+        }
+        0x6E6C000000000000u64 => CurrencyLayout {
+            prefix: true
+            sep: NBSP
+            accounting_parens: true
+        }
+        0x7074000000000000u64 | 0x7572000000000000u64 => CurrencyLayout {
+            prefix: true
+            sep: NBSP
+            accounting_parens: false
+        }
+        0x6672000000000000u64 | 0x706C000000000000u64 | 0x726F000000000000u64
+        | 0x736B000000000000u64 | 0x6E62000000000000u64 | 0x6E6F000000000000u64
+        | 0x6E6E000000000000u64 => CurrencyLayout {
+            prefix: false
+            sep: NBSP
+            accounting_parens: true
+        }
+        0x6465000000000000u64 | 0x6573000000000000u64 | 0x6974000000000000u64
+        | 0x7275000000000000u64 | 0x756B000000000000u64 | 0x7669000000000000u64
+        | 0x6373000000000000u64 | 0x7376000000000000u64 | 0x6461000000000000u64
+        | 0x6669000000000000u64 | 0x6172000000000000u64 | 0x6865000000000000u64 => CurrencyLayout {
+            prefix: false
+            sep: NBSP
+            accounting_parens: false
+        }
+        _ => CurrencyLayout {
+            prefix: true
+            sep: if is_code { NBSP } else { "" }
+            accounting_parens: true
+        }
+    }
+}

@@ -1,0 +1,323 @@
+/// Pure-Blood custom MF2 function registry (`FunctionRegistry`), algebraic effect
+/// `service i18n.Mf2Functions` (`caps: []`), and LDML Part 9 diagnostic result types
+/// (`FormatErrorKind`, `FormatError`, `BidiIsolation`, `Mf2Options`, `FormatResult`).
+namespace i18n
+
+/// Classification of an LDML Part 9 Unicode MessageFormat 2.0 diagnostic error.
+@derive(Copy, Eq, Hash, Show)
+pub enum FormatErrorKind {
+    /// Template failed MF2 grammar parsing (`syntax-error`).
+    SyntaxError
+    /// Variable declared twice or referenced before declaration (`duplicate-declaration`).
+    DuplicateDeclaration
+    /// Duplicate option name on a function or markup element (`duplicate-option-name`).
+    DuplicateOptionName
+    /// Duplicate key tuple in a `.match` statement (`duplicate-variant`).
+    DuplicateVariant
+    /// `.match` statement lacks an all-wildcard `*` fallback variant (`missing-fallback-variant`).
+    MissingFallbackVariant
+    /// `.match` selector lacks a function annotation (`missing-selector-annotation`).
+    MissingSelectorAnnotation
+    /// `.match` variant key count does not match selector count (`variant-key-mismatch`).
+    VariantKeyMismatch
+    /// Expression references an unregistered function (`unknown-function`).
+    UnknownFunction
+    /// Expression references a variable missing from `args` (`unresolved-variable`).
+    UnresolvedVariable
+    /// Function operand is missing or incompatible (`bad-operand`).
+    BadOperand
+    /// Function option value is invalid (`bad-option`).
+    BadOption
+    /// Selector cannot perform selection (`bad-selector`).
+    BadSelector
+    /// Function cannot format values (`not-formattable`).
+    NotFormattable
+}
+
+/// Returns the official LDML Part 9 schema error code string (e.g. `"bad-operand"`).
+pub fn FormatErrorKind.as_str(kind: FormatErrorKind) -> str {
+    match kind {
+        .SyntaxError => "syntax-error"
+        .DuplicateDeclaration => "duplicate-declaration"
+        .DuplicateOptionName => "duplicate-option-name"
+        .DuplicateVariant => "duplicate-variant"
+        .MissingFallbackVariant => "missing-fallback-variant"
+        .MissingSelectorAnnotation => "missing-selector-annotation"
+        .VariantKeyMismatch => "variant-key-mismatch"
+        .UnknownFunction => "unknown-function"
+        .UnresolvedVariable => "unresolved-variable"
+        .BadOperand => "bad-operand"
+        .BadOption => "bad-option"
+        .BadSelector => "bad-selector"
+        .NotFormattable => "not-formattable"
+    }
+}
+
+/// A structured diagnostic error emitted during LDML Part 9 MF2 evaluation.
+@derive(Eq, Show)
+pub struct FormatError {
+    /// LDML Part 9 error category.
+    pub kind: FormatErrorKind
+    /// Zero-based UTF-8 byte offset in the MF2 template where the error was detected.
+    pub at: u64
+    /// Human-readable diagnostic explanation of the error.
+    pub detail: str
+}
+
+/// Controls Unicode BiDi isolate control emission (`FSI`/`LRI`/`RLI`..`PDI`) in MF2 output.
+@derive(Copy, Eq, Hash, Show)
+pub enum BidiIsolation {
+    /// Isolates mixed-direction operands automatically via `TextDirection.detect` and honors `u:dir`.
+    Auto
+    /// Strict LDML Part 9 `bidiIsolation: "default"` isolation for auto/explicit directional expressions.
+    Default
+    /// Disables BiDi isolate control emission.
+    None
+}
+
+/// Evaluation options for LDML Part 9 MF2 formatting (`format_mf2_result`).
+@derive(Copy, Eq, Show)
+pub struct Mf2Options {
+    /// BiDi isolate control emission strategy (`Auto`, `Default`, or `None`).
+    pub bidi_isolation: BidiIsolation = .Auto
+    /// When `true`, reports unbalanced inline markup open/close tags as errors.
+    pub strict_markup_balance: bool = false
+    /// When `true`, enforces exact LDML 48.2 draft function semantics (`:currency`, `:percent`).
+    pub strict_ldml_drafts: bool = false
+}
+
+/// Default `Mf2Options` (`BidiIsolation.Auto`, permissive markup, backward-compatible defaults).
+pub fn Mf2Options.default() -> Mf2Options {
+    Mf2Options {}
+}
+
+/// LDML Part 9 conformance options with `bidiIsolation: "default"` and strict spec checks.
+pub fn Mf2Options.ldml_default() -> Mf2Options {
+    Mf2Options { bidi_isolation: .Default, strict_markup_balance: false, strict_ldml_drafts: true }
+}
+
+/// LDML Part 9 conformance options with `bidiIsolation: "none"` and strict spec checks.
+pub fn Mf2Options.ldml_no_bidi() -> Mf2Options {
+    Mf2Options { bidi_isolation: .None, strict_markup_balance: false, strict_ldml_drafts: true }
+}
+
+/// Result of LDML Part 9 diagnostic MF2 formatting containing the best-effort fallback
+/// string, structured `MessagePart` segments, and any accumulated `FormatError` diagnostics.
+@derive(Eq, Show)
+pub struct FormatResult {
+    /// Best-effort rendered plain-text string (including LDML fallback tokens on error).
+    pub output: str
+    /// Structured `MessagePart` segments preserving inline markup tags.
+    pub parts: Vec<MessagePart>
+    /// Diagnostic errors accumulated during parsing, selection, or formatting.
+    pub errors: Vec<FormatError>
+}
+
+/// Returns `true` when formatting completed with zero diagnostic errors.
+pub fn FormatResult.is_ok(result: FormatResult) -> bool {
+    result.errors.is_empty()
+}
+
+/// Renders `result.parts` into a sealed, XSS-safe `html.Html` value (converting
+/// BiDi isolates and `{#bdi}` into semantic `<bdi>` elements).
+pub fn FormatResult.to_html(result: FormatResult) -> html.Html {
+    parts_to_html(result.parts.view_of())
+}
+
+/// Resolved invocation context passed to custom namespaced MF2 functions (`:ns:func`).
+@derive(Eq, Show)
+pub struct Mf2FunctionContext {
+    /// Active formatting locale.
+    pub locale: Locale
+    /// Qualified namespaced function identifier (e.g. `"acme:badge"`).
+    pub name: str
+    /// Evaluated expression operand, or `.None` for standalone function calls.
+    pub operand: Option<MessageArg>
+    /// Evaluated function option key-value pairs.
+    pub options: Vec<TagAttr>
+    /// Expression `@attr` annotations attached to the MF2 expression.
+    pub attributes: Vec<TagAttr>
+}
+
+/// Looks up a resolved function option value by `key` on `context`.
+pub fn Mf2FunctionContext.option(context: Mf2FunctionContext, key: str) -> Option<str> {
+    let i = 0u64
+    while i < context.options.len() {
+        if context.options[i].name == key {
+            return .Some(context.options[i].value.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Looks up an expression attribute value by `key` on `context` (empty string for valueless `@flag`).
+pub fn Mf2FunctionContext.attribute(context: Mf2FunctionContext, key: str) -> Option<str> {
+    let i = 0u64
+    while i < context.attributes.len() {
+        if context.attributes[i].name == key {
+            return .Some(context.attributes[i].value.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv struct RegisteredFunction {
+    name: str
+    formatter: Option<fn(Mf2FunctionContext) -> Result<str, FormatErrorKind>>
+    selector: Option<fn(Mf2FunctionContext, str) -> Result<u8, FormatErrorKind>>
+}
+
+/// Pure `caps: []` registry mapping namespaced MF2 function names (e.g. `"app:upper"`,
+/// `"app:markdown"`) to custom formatter and/or selector handlers.
+pub struct FunctionRegistry {
+    priv entries: Vec<RegisteredFunction>
+}
+
+/// Creates an empty `FunctionRegistry`.
+pub fn FunctionRegistry.new() -> FunctionRegistry {
+    FunctionRegistry { entries: [] }
+}
+
+priv fn find_registry_idx(registry: FunctionRegistry, name: str) -> Option<u64> {
+    let i = 0u64
+    while i < registry.entries.len() {
+        if registry.entries[i].name == name { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Registers a custom MF2 formatter under `name` (e.g. `"app:upper"`), preserving any
+/// previously registered selector for `name`.
+pub fn FunctionRegistry.register_formatter(
+    mut registry: FunctionRegistry,
+    name: str,
+    handler: fn(Mf2FunctionContext) -> Result<str, FormatErrorKind>,
+) {
+    if find_registry_idx(registry, name) is .Some(idx) {
+        registry.entries[idx].formatter = .Some(handler)
+        return
+    }
+    registry.entries.push(RegisteredFunction {
+        name: name.clone()
+        formatter: .Some(handler)
+        selector: .None
+    })
+}
+
+/// Registers a custom MF2 `.match` selector under `name`, preserving any previously
+/// registered formatter for `name`.
+pub fn FunctionRegistry.register_selector(
+    mut registry: FunctionRegistry,
+    name: str,
+    handler: fn(Mf2FunctionContext, str) -> Result<u8, FormatErrorKind>,
+) {
+    if find_registry_idx(registry, name) is .Some(idx) {
+        registry.entries[idx].selector = .Some(handler)
+        return
+    }
+    registry.entries.push(RegisteredFunction {
+        name: name.clone()
+        formatter: .None
+        selector: .Some(handler)
+    })
+}
+
+/// Registers both a custom MF2 formatter and selector under `name`.
+pub fn FunctionRegistry.register(
+    mut registry: FunctionRegistry,
+    name: str,
+    formatter: fn(Mf2FunctionContext) -> Result<str, FormatErrorKind>,
+    selector: fn(Mf2FunctionContext, str) -> Result<u8, FormatErrorKind>,
+) {
+    if find_registry_idx(registry, name) is .Some(idx) {
+        registry.entries[idx].formatter = .Some(formatter)
+        registry.entries[idx].selector = .Some(selector)
+        return
+    }
+    registry.entries.push(RegisteredFunction {
+        name: name.clone()
+        formatter: .Some(formatter)
+        selector: .Some(selector)
+    })
+}
+
+/// Returns `true` if `name` is registered in `registry`.
+pub fn FunctionRegistry.contains(registry: FunctionRegistry, name: str) -> bool {
+    find_registry_idx(registry, name).is_some()
+}
+
+/// Returns the number of registered custom functions in `registry`.
+pub fn FunctionRegistry.len(registry: FunctionRegistry) -> u64 {
+    registry.entries.len()
+}
+
+/// Invokes a registered formatter directly on `registry`.
+pub fn FunctionRegistry.format_value(
+    registry: FunctionRegistry,
+    context: Mf2FunctionContext,
+) -> Result<str, FormatErrorKind> {
+    let .Some(idx) = find_registry_idx(registry, context.name) else {
+        return .Err(.UnknownFunction)
+    }
+    match registry.entries[idx].formatter {
+        .Some(handler) => match handler(context) {
+            .Ok(s) => .Ok(s.clone())
+            .Err(e) => .Err(e)
+        }
+        .None => .Err(.NotFormattable)
+    }
+}
+
+/// Invokes a registered selector directly on `registry`.
+pub fn FunctionRegistry.match_selector(
+    registry: FunctionRegistry,
+    context: Mf2FunctionContext,
+    key: str,
+) -> Result<u8, FormatErrorKind> {
+    let .Some(idx) = find_registry_idx(registry, context.name) else {
+        return .Err(.UnknownFunction)
+    }
+    match registry.entries[idx].selector {
+        .Some(handler) => handler(context, key)
+        .None => .Err(.BadSelector)
+    }
+}
+
+/// Pure algebraic effect providing custom namespaced MF2 functions (`:ns:func`, `caps: []`).
+/// Use `Mf2Functions.Empty` for built-in functions only, `Mf2Functions.Registry(reg)` for
+/// a `FunctionRegistry`, or define a custom `layer` for stateful application functions.
+pub service Mf2Functions {
+    /// Returns `true` when custom function `name` (e.g. `"app:markdown"`) is supported.
+    fn has_function(name: str) -> bool;
+    /// Formats an expression annotated with custom function `context.name`.
+    fn format_value(context: Mf2FunctionContext) -> Result<str, FormatErrorKind>;
+    /// Scores `.match` selector `key` (`0` = no match, `1..=255` = higher specificity wins).
+    fn match_selector(context: Mf2FunctionContext, key: str) -> Result<u8, FormatErrorKind>;
+}
+
+/// Built-in pure `Mf2Functions` layer providing no custom functions (built-ins only).
+pub layer Mf2Functions.Empty: Mf2Functions {
+    fn has_function(_name: str) -> bool { false }
+    fn format_value(_context: Mf2FunctionContext) -> Result<str, FormatErrorKind> {
+        .Err(.UnknownFunction)
+    }
+    fn match_selector(_context: Mf2FunctionContext, _key: str) -> Result<u8, FormatErrorKind> {
+        .Err(.UnknownFunction)
+    }
+}
+
+/// Built-in pure `Mf2Functions` layer dispatching custom `:ns:func` calls through `registry`.
+pub layer Mf2Functions.Registry(registry: FunctionRegistry): Mf2Functions {
+    fn has_function(name: str) -> bool {
+        registry.contains(name)
+    }
+    fn format_value(context: Mf2FunctionContext) -> Result<str, FormatErrorKind> {
+        registry.format_value(context)
+    }
+    fn match_selector(context: Mf2FunctionContext, key: str) -> Result<u8, FormatErrorKind> {
+        registry.match_selector(context, key)
+    }
+}

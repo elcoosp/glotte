@@ -1,0 +1,297 @@
+/// CLDR-pluralized relative-time formatting supporting `Second`, `Minute`, `Hour`, `Day`,
+/// `Week`, `Month`, and `Year` with `RelativeStyle.Always` (`"1 day ago"`) and
+/// `RelativeStyle.Auto` (`"yesterday"`, `"today"`, `"tomorrow"`, `"last week"`, etc.),
+/// plus zero-allocation `*_into` buffer writers.
+namespace i18n
+
+/// Time unit for localized relative-time expressions (`"2 days ago"`, `"in 5 minutes"`).
+@derive(Copy, Eq, Show)
+pub enum RelativeUnit {
+    /// Seconds (`"5 seconds ago"`, `"in 1 second"`).
+    Second
+    /// Minutes (`"3 minutes ago"`, `"in 10 minutes"`).
+    Minute
+    /// Hours (`"2 hours ago"`, `"in 1 hour"`).
+    Hour
+    /// Days (`"yesterday"`, `"2 days ago"`, `"tomorrow"`).
+    Day
+    /// Weeks (`"last week"`, `"in 3 weeks"`).
+    Week
+    /// Months (`"last month"`, `"in 2 months"`).
+    Month
+    /// Years (`"last year"`, `"in 5 years"`).
+    Year
+}
+
+/// Controls numeric vs natural-language relative-time phrasing (`Always`: `"1 day ago"`,
+/// `Auto`: `"yesterday"`, `"today"`, `"tomorrow"`, `"last week"`, `"next year"`).
+@derive(Copy, Eq, Show)
+pub enum RelativeStyle {
+    /// Always use numeric phrasing (e.g. `"1 day ago"`, `"in 0 days"`).
+    Always
+    /// Prefer natural-language keywords when CLDR defines them (e.g. `"yesterday"`, `"today"`).
+    Auto
+}
+
+priv struct RelativeFrame {
+    prefix: str
+    mid: str
+    suffix: str
+}
+
+/// Zero-allocation buffer writer for numeric CLDR-pluralized relative time (`RelativeStyle.Always`).
+pub fn format_relative_time_into(
+    locale: Locale,
+    value: i64,
+    unit: RelativeUnit,
+    mut out: std.bytes.Bytes,
+) {
+    format_relative_time_with_into(locale, value, unit, .Always, mut out)
+}
+
+/// Formats a relative offset in `unit` (`value < 0` = past such as `"2 days ago"`,
+/// `value >= 0` = future such as `"in 5 minutes"`), using numeric CLDR plural rules
+/// (`RelativeStyle.Always`).
+pub fn format_relative_time(locale: Locale, value: i64, unit: RelativeUnit) -> str {
+    format_relative_time_with(locale, value, unit, .Always)
+}
+
+/// Zero-allocation buffer writer for relative time with explicit `RelativeStyle` (`Always` vs `Auto`).
+pub fn format_relative_time_with_into(
+    locale: Locale,
+    value: i64,
+    unit: RelativeUnit,
+    style: RelativeStyle,
+    mut out: std.bytes.Bytes,
+) {
+    if style == .Auto && value >= -1i64 && value <= 1i64 {
+        if push_auto_relative_phrase(locale, value, unit, mut out) {
+            return
+        }
+    }
+    let past = value < 0i64
+    let mag = value.unsigned_abs()
+    let cat = plural_cardinal(locale, PluralOperands.from_u64(mag))
+    let lid = rel_lang_id(locale.language.raw)
+    let is_hant = lid == 2u8 && effective_script_subtag(locale) == .Some(SCR_HANT)
+    let frame = relative_frame(lid, is_hant, past)
+    if !frame.prefix.is_empty() {
+        out.push_str(frame.prefix)
+    }
+    format_u64_into(locale, mag, mut out)
+    if !frame.mid.is_empty() {
+        out.push_str(frame.mid)
+    }
+    push_relative_unit_word(lid, is_hant, cat, unit, past, mut out)
+    if !frame.suffix.is_empty() {
+        out.push_str(frame.suffix)
+    }
+}
+
+/// Formats a relative offset in `unit` with explicit `RelativeStyle` (`Always` vs `Auto`).
+/// When `style == .Auto`, `-1`/`0`/`+1` offsets render natural localized phrases such as
+/// `"yesterday"` / `"gestern"` / `"hier"` / `"昨日"` / `"ayer"`, `"today"`, `"tomorrow"`,
+/// `"last week"`, `"next month"`, `"last year"`, and `"now"` (`0`, `.Second`).
+pub fn format_relative_time_with(
+    locale: Locale,
+    value: i64,
+    unit: RelativeUnit,
+    style: RelativeStyle,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    format_relative_time_with_into(locale, value, unit, style, mut out)
+    (try out.into_str()).ok() ?? ""
+}
+
+/// Zero-allocation buffer writer selecting `Second`, `Minute`, `Hour`, or `Day` from seconds.
+pub fn format_relative_seconds_into(
+    locale: Locale,
+    delta_seconds: i64,
+    mut out: std.bytes.Bytes,
+) {
+    let mag = delta_seconds.unsigned_abs()
+    let sign: i64 = if delta_seconds < 0i64 { -1i64 } else { 1i64 }
+    if mag < 60u64 {
+        format_relative_time_into(locale, delta_seconds, .Second, mut out)
+    } else if mag < 3600u64 {
+        let mins = (mag / 60u64).to_i64() * sign
+        format_relative_time_into(locale, mins, .Minute, mut out)
+    } else if mag < 86400u64 {
+        let hrs = (mag / 3600u64).to_i64() * sign
+        format_relative_time_into(locale, hrs, .Hour, mut out)
+    } else {
+        let days = (mag / 86400u64).to_i64() * sign
+        format_relative_time_into(locale, days, .Day, mut out)
+    }
+}
+
+/// Automatically selects the most appropriate unit (`Second`, `Minute`, `Hour`, `Day`)
+/// for a signed delta in seconds (`delta_seconds < 0` = past, `>= 0` = future).
+pub fn format_relative_seconds(locale: Locale, delta_seconds: i64) -> str {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    format_relative_seconds_into(locale, delta_seconds, mut out)
+    (try out.into_str()).ok() ?? ""
+}
+
+priv fn push_auto_relative_phrase(locale: Locale, value: i64, unit: RelativeUnit, mut out: std.bytes.Bytes) -> bool {
+    let lid = rel_lang_id(locale.language.raw)
+    let is_hant = lid == 2u8 && effective_script_subtag(locale) == .Some(SCR_HANT)
+    if unit == .Second && value == 0i64 {
+        out.push_str(match lid {
+            1u8 => "ahora"
+            2u8 => if is_hant { "現在" } else { "现在" }
+            3u8 => "अभी"
+            4u8 => "maintenant"
+            5u8 => "jetzt"
+            6u8 => "今"
+            7u8 => "agora"
+            8u8 | 17u8 | 18u8 => "nu"
+            9u8 => "지금"
+            10u8 => "teraz"
+            11u8 => "ora"
+            12u8 => "сейчас"
+            13u8 => "зараз"
+            14u8 => "şimdi"
+            15u8 => "sekarang"
+            16u8 => "bây giờ"
+            19u8 => "nyt"
+            20u8 => "nyní"
+            21u8 => "acum"
+            22u8 => "ขณะนี้"
+            23u8 => "الآن"
+            24u8 => "עכשיו"
+            _ => "now"
+        })
+        return true
+    }
+    let idx: u64 = if value < 0i64 { 0u64 } else if value == 0i64 { 1u64 } else { 2u64 }
+    let row = match unit {
+        .Day => auto_day_row(lid)
+        .Week => auto_week_row(lid, is_hant)
+        .Month => auto_month_row(lid, is_hant)
+        .Year => auto_year_row(lid)
+        _ => return false
+    }
+    push_pipe_slot(row, idx, mut out)
+    true
+}
+
+priv fn relative_frame(lid: u8, is_hant: bool, past: bool) -> RelativeFrame {
+    if is_hant {
+        return if past {
+            RelativeFrame { prefix: "", mid: " ", suffix: "前" }
+        } else {
+            RelativeFrame { prefix: "", mid: " ", suffix: "後" }
+        }
+    }
+    match lid {
+        1u8 => if past { RelativeFrame { prefix: "hace ", mid: " ", suffix: "" } } else { RelativeFrame { prefix: "dentro de ", mid: " ", suffix: "" } }
+        2u8 => if past { RelativeFrame { prefix: "", mid: "", suffix: "前" } } else { RelativeFrame { prefix: "", mid: "", suffix: "后" } }
+        3u8 => if past { RelativeFrame { prefix: "", mid: " ", suffix: " पहले" } } else { RelativeFrame { prefix: "", mid: " ", suffix: " में" } }
+        4u8 => if past { RelativeFrame { prefix: "il y a ", mid: " ", suffix: "" } } else { RelativeFrame { prefix: "dans ", mid: " ", suffix: "" } }
+        5u8 => if past { RelativeFrame { prefix: "vor ", mid: " ", suffix: "" } } else { RelativeFrame { prefix: "in ", mid: " ", suffix: "" } }
+        6u8 => if past { RelativeFrame { prefix: "", mid: "", suffix: "前" } } else { RelativeFrame { prefix: "", mid: "", suffix: "後" } }
+        7u8 => if past { RelativeFrame { prefix: "há ", mid: " ", suffix: "" } } else { RelativeFrame { prefix: "em ", mid: " ", suffix: "" } }
+        8u8 => if past { RelativeFrame { prefix: "", mid: " ", suffix: " geleden" } } else { RelativeFrame { prefix: "over ", mid: " ", suffix: "" } }
+        9u8 => if past { RelativeFrame { prefix: "", mid: "", suffix: " 전" } } else { RelativeFrame { prefix: "", mid: "", suffix: " 후" } }
+        10u8 => if past { RelativeFrame { prefix: "", mid: " ", suffix: " temu" } } else { RelativeFrame { prefix: "za ", mid: " ", suffix: "" } }
+        11u8 => if past { RelativeFrame { prefix: "", mid: " ", suffix: " fa" } } else { RelativeFrame { prefix: "tra ", mid: " ", suffix: "" } }
+        12u8 => if past { RelativeFrame { prefix: "", mid: " ", suffix: " назад" } } else { RelativeFrame { prefix: "через ", mid: " ", suffix: "" } }
+        13u8 => if past { RelativeFrame { prefix: "", mid: " ", suffix: " тому" } } else { RelativeFrame { prefix: "через ", mid: " ", suffix: "" } }
+        14u8 => if past { RelativeFrame { prefix: "", mid: " ", suffix: " önce" } } else { RelativeFrame { prefix: "", mid: " ", suffix: " sonra" } }
+        15u8 => if past { RelativeFrame { prefix: "", mid: " ", suffix: " yang lalu" } } else { RelativeFrame { prefix: "dalam ", mid: " ", suffix: "" } }
+        16u8 => if past { RelativeFrame { prefix: "", mid: " ", suffix: " trước" } } else { RelativeFrame { prefix: "sau ", mid: " ", suffix: "" } }
+        17u8 => if past { RelativeFrame { prefix: "för ", mid: " ", suffix: " sedan" } } else { RelativeFrame { prefix: "om ", mid: " ", suffix: "" } }
+        18u8 => if past { RelativeFrame { prefix: "for ", mid: " ", suffix: " siden" } } else { RelativeFrame { prefix: "om ", mid: " ", suffix: "" } }
+        19u8 => if past { RelativeFrame { prefix: "", mid: " ", suffix: " sitten" } } else { RelativeFrame { prefix: "", mid: " ", suffix: " päästä" } }
+        20u8 => if past { RelativeFrame { prefix: "před ", mid: " ", suffix: "" } } else { RelativeFrame { prefix: "za ", mid: " ", suffix: "" } }
+        21u8 => if past { RelativeFrame { prefix: "acum ", mid: " ", suffix: "" } } else { RelativeFrame { prefix: "peste ", mid: " ", suffix: "" } }
+        22u8 => if past { RelativeFrame { prefix: "", mid: " ", suffix: "ที่ผ่านมา" } } else { RelativeFrame { prefix: "ในอีก ", mid: " ", suffix: "" } }
+        23u8 => if past { RelativeFrame { prefix: "قبل ", mid: " ", suffix: "" } } else { RelativeFrame { prefix: "خلال ", mid: " ", suffix: "" } }
+        24u8 => if past { RelativeFrame { prefix: "לפני ", mid: " ", suffix: "" } } else { RelativeFrame { prefix: "בעוד ", mid: " ", suffix: "" } }
+        _ => if past { RelativeFrame { prefix: "", mid: " ", suffix: " ago" } } else { RelativeFrame { prefix: "in ", mid: " ", suffix: "" } }
+    }
+}
+
+priv fn relative_unit_index(unit: RelativeUnit) -> u64 {
+    match unit { .Second => 0u64, .Minute => 1u64, .Hour => 2u64, .Day => 3u64, .Week => 4u64, .Month => 5u64, .Year => 6u64 }
+}
+
+priv fn push_pipe_slot(row: str, idx: u64, mut out: std.bytes.Bytes) {
+    let b: [u8] = row
+    let n = b.len()
+    let cur = 0u64
+    let start = 0u64
+    let i = 0u64
+    while i < n {
+        if b[i] == 124u8 {
+            if cur == idx {
+                out.push_bytes(b[start..i])
+                return
+            }
+            cur = cur + 1u64
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if cur == idx {
+        out.push_bytes(b[start..n])
+    }
+}
+
+priv fn push_pair_slot(one: bool, idx: u64, sing: str, plur: str, mut out: std.bytes.Bytes) {
+    if one { push_pipe_slot(sing, idx, mut out) } else { push_pipe_slot(plur, idx, mut out) }
+}
+
+priv fn push_slavic_slot(cat: PluralCategory, idx: u64, one: str, few: str, other: str, mut out: std.bytes.Bytes) {
+    match cat {
+        .One => push_pipe_slot(one, idx, mut out)
+        .Few => push_pipe_slot(few, idx, mut out)
+        _ => push_pipe_slot(other, idx, mut out)
+    }
+}
+
+priv fn push_relative_unit_word(
+    lid: u8,
+    is_hant: bool,
+    cat: PluralCategory,
+    unit: RelativeUnit,
+    past: bool,
+    mut out: std.bytes.Bytes,
+) {
+    let idx = relative_unit_index(unit)
+    let one = cat == .One
+    if is_hant { push_pipe_slot("秒|分鐘|小時|天|週|個月|年", idx, mut out); return }
+    match lid {
+        1u8 => push_pair_slot(one, idx, "segundo|minuto|hora|día|semana|mes|año", "segundos|minutos|horas|días|semanas|meses|años", mut out)
+        2u8 => push_pipe_slot("秒|分钟|小时|天|周|个月|年", idx, mut out)
+        3u8 => push_pipe_slot("सेकंड|मिनट|घंटे|दिन|सप्ताह|महीने|वर्ष", idx, mut out)
+        4u8 => push_pair_slot(one, idx, "seconde|minute|heure|jour|semaine|mois|an", "secondes|minutes|heures|jours|semaines|mois|ans", mut out)
+        5u8 => push_pair_slot(one, idx, "Sekunde|Minute|Stunde|Tag|Woche|Monat|Jahr", "Sekunden|Minuten|Stunden|Tagen|Wochen|Monaten|Jahren", mut out)
+        6u8 => push_pipe_slot("秒|分|時間|日|週間|か月|年", idx, mut out)
+        7u8 => push_pair_slot(one, idx, "segundo|minuto|hora|dia|semana|mês|ano", "segundos|minutos|horas|dias|semanas|meses|anos", mut out)
+        8u8 => push_pair_slot(one, idx, "seconde|minuut|uur|dag|week|maand|jaar", "seconden|minuten|uur|dagen|weken|maanden|jaar", mut out)
+        9u8 => push_pipe_slot("초|분|시간|일|주|개월|년", idx, mut out)
+        10u8 => push_slavic_slot(cat, idx, "sekundę|minutę|godzinę|dzień|tydzień|miesiąc|rok", "sekundy|minuty|godziny|dni|tygodnie|miesiące|lata", "sekund|minut|godzin|dni|tygodni|miesięcy|lat", mut out)
+        11u8 => push_pair_slot(one, idx, "secondo|minuto|ora|giorno|settimana|mese|anno", "secondi|minuti|ore|giorni|settimane|mesi|anni", mut out)
+        12u8 => push_slavic_slot(cat, idx, "секунду|минуту|час|день|неделю|месяц|год", "секунды|минуты|часа|дня|недели|месяца|года", "секунд|минут|часов|дней|недель|месяцев|лет", mut out)
+        13u8 => push_slavic_slot(cat, idx, "секунду|хвилину|годину|день|тиждень|місяць|рік", "секунди|хвилини|години|дні|тижні|місяці|роки", "секунд|хвилин|годин|днів|тижнів|місяців|років", mut out)
+        14u8 => push_pipe_slot("saniye|dakika|saat|gün|hafta|ay|yıl", idx, mut out)
+        15u8 => push_pipe_slot("detik|menit|jam|hari|minggu|bulan|tahun", idx, mut out)
+        16u8 => push_pipe_slot("giây|phút|giờ|ngày|tuần|tháng|năm", idx, mut out)
+        17u8 => push_pair_slot(one, idx, "sekund|minut|timme|dag|vecka|månad|år", "sekunder|minuter|timmar|dagar|veckor|månader|år", mut out)
+        18u8 => push_pair_slot(one, idx, "sekund|minut|time|dag|uge|måned|år", "sekunder|minutter|timer|dage|uger|måneder|år", mut out)
+        19u8 => if !past { push_pipe_slot("sekunnin|minuutin|tunnin|päivän|viikon|kuukauden|vuoden", idx, mut out) } else { push_pair_slot(one, idx, "sekunti|minuutti|tunti|päivä|viikko|kuukausi|vuosi", "sekuntia|minuuttia|tuntia|päivää|viikkoa|kuukautta|vuotta", mut out) }
+        20u8 => if past { push_pair_slot(one, idx, "sekundou|minutou|hodinou|dnem|týdnem|měsícem|rokem", "sekundami|minutami|hodinami|dny|týdny|měsíci|lety", mut out) } else { push_slavic_slot(cat, idx, "sekundu|minutu|hodinu|den|týden|měsíc|rok", "sekundy|minuty|hodiny|dny|týdny|měsíce|roky", "sekund|minut|hodin|dní|týdnů|měsíců|let", mut out) }
+        21u8 => push_slavic_slot(cat, idx, "secundă|minut|oră|zi|săptămână|lună|an", "secunde|minute|ore|zile|săptămâni|luni|ani", "de secunde|de minute|de ore|de zile|de săptămâni|de luni|de ani", mut out)
+        22u8 => push_pipe_slot("วินาที|นาที|ชั่วโมง|วัน|สัปดาห์|เดือน|ปี", idx, mut out)
+        23u8 => match cat {
+            .Two => push_pipe_slot("ثانيتين|دقيقتين|ساعتين|يومين|أسبوعين|شهرين|سنتين", idx, mut out)
+            .Few => push_pipe_slot("ثوانٍ|دقائق|ساعات|أيام|أسابيع|أشهر|سنوات", idx, mut out)
+            .Many => push_pipe_slot("ثانية|دقيقة|ساعة|يومًا|أسبوعًا|شهرًا|سنة", idx, mut out)
+            _ => push_pipe_slot("ثانية|دقيقة|ساعة|يوم|أسبوع|شهر|سنة", idx, mut out)
+        }
+        24u8 => push_pair_slot(one, idx, "שנייה|דקה|שעה|יום|שבוע|חודש|שנה", "שניות|דקות|שעות|ימים|שבועות|חודשים|שנים", mut out)
+        _ => push_pair_slot(one, idx, "second|minute|hour|day|week|month|year", "seconds|minutes|hours|days|weeks|months|years", mut out)
+    }
+}

@@ -1,0 +1,258 @@
+/// Compact inline `Copy` ASCII value types (`Language`, `Script`, `Region`) for
+/// zero-allocation BCP 47 locales. All fixed-width subtags pack big-endian ASCII bytes
+/// with trailing zeros so equality, lexicographic ordering, hashing, and SipHash
+/// execute on single machine words.
+namespace i18n
+
+/// Canonical BCP 47 primary language subtag (`2..=3` or `5..=8` lowercase ASCII letters).
+/// Packed big-endian in a single `u64` (`Copy`, zero heap allocations, single-instruction compare).
+@derive(Copy, Eq, Ord, Hash)
+pub struct Language {
+    priv raw: u64
+}
+
+/// Parses and canonicalizes a BCP 47 primary language subtag (`"en"`, `"zh"`, `"fil"`).
+pub fn Language.parse(input: str) -> Language fails { Error } {
+    let raw: [u8] = input
+    let n = raw.len()
+    if !((n >= 2u64 && n <= 3u64) || (n >= 5u64 && n <= 8u64)) {
+        fail Error.InvalidLocale { input: input.clone() }
+    }
+    let packed = 0u64
+    let i = 0u64
+    while i < n {
+        let b = raw[i]
+        if !is_ascii_alpha(b) { fail Error.InvalidLocale { input: input.clone() } }
+        packed = packed | (std.text.ascii_lower(b).to_u64() << ((7u64 - i) * 8u64))
+        i = i + 1u64
+    }
+    Language { raw: packed }
+}
+
+/// Returns the ASCII byte length (`2..=8`) of `l`.
+pub fn Language.len(l: Language) -> u64 { packed_u64_len(l.raw) }
+
+/// Returns the canonical lowercase ASCII string for `l` (inline SSO, zero heap allocations).
+pub fn Language.to_str(l: Language) -> str { packed_u64_to_str(l.raw) }
+
+/// Appends the canonical lowercase ASCII bytes of `l` to `out` with zero heap allocations.
+pub fn Language.write_into(l: Language, mut out: std.bytes.Bytes) { write_packed_u64_into(l.raw, mut out) }
+
+impl Show for Language {
+    fn show(x: Language, mut s: str) { show_packed_u64(x.raw, mut s) }
+}
+
+impl std.SipHash for Language {
+    fn sip_hash(x: Language, key: std.crypto.SipKey) -> u64 { key.hash13_le(x.raw, 8u64) }
+}
+
+/// Canonical ISO 15924 script subtag (4 Title Case ASCII letters, e.g. `"Latn"`, `"Hans"`).
+/// Packed big-endian in a single `u32` (`Copy`, zero heap allocations).
+@derive(Copy, Eq, Ord, Hash)
+pub struct Script {
+    priv raw: u32
+}
+
+/// Parses and canonicalizes a 4-letter ISO 15924 script subtag (`"latn"` -> `"Latn"`).
+pub fn Script.parse(input: str) -> Script fails { Error } {
+    let raw: [u8] = input
+    if raw.len() != 4u64 { fail Error.InvalidLocale { input: input.clone() } }
+    let packed = 0u32
+    let i = 0u64
+    while i < 4u64 {
+        let b = raw[i]
+        if !is_ascii_alpha(b) { fail Error.InvalidLocale { input: input.clone() } }
+        let c = if i == 0u64 { std.text.ascii_upper(b) } else { std.text.ascii_lower(b) }
+        packed = packed | (c.to_u32() << (((3u64 - i) * 8u64).to_u32()))
+        i = i + 1u64
+    }
+    Script { raw: packed }
+}
+
+/// Returns the ASCII byte length (`4`) of `s`.
+pub fn Script.len(s: Script) -> u64 { let _ = s; 4u64 }
+
+/// Returns the canonical Title Case ASCII string for `s` (inline SSO, zero heap allocations).
+pub fn Script.to_str(s: Script) -> str { packed_u32_to_str(s.raw) }
+
+/// Appends the 4 Title Case ASCII bytes of `s` to `out` with zero heap allocations.
+pub fn Script.write_into(s: Script, mut out: std.bytes.Bytes) { write_packed_u32_into(s.raw, mut out) }
+
+impl Show for Script {
+    fn show(x: Script, mut s: str) { show_packed_u32(x.raw, mut s) }
+}
+
+impl std.SipHash for Script {
+    fn sip_hash(x: Script, key: std.crypto.SipKey) -> u64 { key.hash13_le(x.raw.to_u64(), 4u64) }
+}
+
+/// Canonical ISO 3166-1 alpha-2 (`"US"`) or UN M.49 3-digit (`"419"`) region subtag.
+/// Packed big-endian in a single `u32` (`Copy`, zero heap allocations).
+@derive(Copy, Eq, Ord, Hash)
+pub struct Region {
+    priv raw: u32
+}
+
+/// Parses and canonicalizes an ISO 3166-1 alpha-2 or UN M.49 numeric region subtag.
+pub fn Region.parse(input: str) -> Region fails { Error } {
+    let raw: [u8] = input
+    let n = raw.len()
+    if n == 2u64 && is_ascii_alpha(raw[0u64]) && is_ascii_alpha(raw[1u64]) {
+        let b0 = std.text.ascii_upper(raw[0u64]).to_u32()
+        let b1 = std.text.ascii_upper(raw[1u64]).to_u32()
+        return Region { raw: (b0 << 24u32) | (b1 << 16u32) }
+    }
+    if n == 3u64 && is_ascii_digit(raw[0u64]) && is_ascii_digit(raw[1u64]) && is_ascii_digit(raw[2u64]) {
+        let b0 = raw[0u64].to_u32()
+        let b1 = raw[1u64].to_u32()
+        let b2 = raw[2u64].to_u32()
+        return Region { raw: (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) }
+    }
+    fail Error.InvalidLocale { input: input.clone() }
+}
+
+/// Returns the ASCII byte length (`2` or `3`) of `r`.
+pub fn Region.len(r: Region) -> u64 { packed_u32_len(r.raw) }
+
+/// Returns the canonical ASCII string for `r` (inline SSO, zero heap allocations).
+pub fn Region.to_str(r: Region) -> str { packed_u32_to_str(r.raw) }
+
+/// Appends the canonical ASCII bytes of `r` to `out` with zero heap allocations.
+pub fn Region.write_into(r: Region, mut out: std.bytes.Bytes) { write_packed_u32_into(r.raw, mut out) }
+
+impl Show for Region {
+    fn show(x: Region, mut s: str) { show_packed_u32(x.raw, mut s) }
+}
+
+impl std.SipHash for Region {
+    fn sip_hash(x: Region, key: std.crypto.SipKey) -> u64 { key.hash13_le(x.raw.to_u64(), 4u64) }
+}
+
+// ---------------------------------------------------------------------------
+// Internal zero-alloc packing & unpacking helpers
+// ---------------------------------------------------------------------------
+
+priv fn packed_u64_len(raw: u64) -> u64 {
+    if raw == 0u64 { 0u64 } else { 8u64 - (raw.trailing_zeros() / 8u64) }
+}
+
+priv fn packed_u32_len(raw: u32) -> u64 {
+    if raw == 0u32 { 0u64 } else { 4u64 - (raw.trailing_zeros().to_u64() / 8u64) }
+}
+
+priv fn packed_u64_to_str(raw: u64) -> str {
+    let n = packed_u64_len(raw)
+    if n == 0u64 { return "" }
+    let buf = [0u8; 8]
+    let i = 0u64
+    while i < n {
+        buf[i] = ((raw >> ((7u64 - i) * 8u64)) & 0xFFu64).to_u8()
+        i = i + 1u64
+    }
+    (try std.bytes.to_str_ascii(buf[0u64..n])).ok() ?? ""
+}
+
+priv fn packed_u32_to_str(raw: u32) -> str {
+    let n = packed_u32_len(raw)
+    if n == 0u64 { return "" }
+    let buf = [0u8; 4]
+    let i = 0u64
+    while i < n {
+        let shift = ((3u64 - i) * 8u64).to_u32()
+        buf[i] = ((raw >> shift) & 0xFFu32).to_u8()
+        i = i + 1u64
+    }
+    (try std.bytes.to_str_ascii(buf[0u64..n])).ok() ?? ""
+}
+
+priv fn write_packed_u64_into(raw: u64, mut out: std.bytes.Bytes) {
+    let n = packed_u64_len(raw)
+    let i = 0u64
+    while i < n {
+        out.push_byte(((raw >> ((7u64 - i) * 8u64)) & 0xFFu64).to_u8())
+        i = i + 1u64
+    }
+}
+
+priv fn write_packed_u32_into(raw: u32, mut out: std.bytes.Bytes) {
+    let n = packed_u32_len(raw)
+    let i = 0u64
+    while i < n {
+        let shift = ((3u64 - i) * 8u64).to_u32()
+        out.push_byte(((raw >> shift) & 0xFFu32).to_u8())
+        i = i + 1u64
+    }
+}
+
+priv fn show_packed_u64(raw: u64, mut s: str) {
+    let n = packed_u64_len(raw)
+    let i = 0u64
+    while i < n {
+        s.push_byte(((raw >> ((7u64 - i) * 8u64)) & 0x7Fu64).to_u8())
+        i = i + 1u64
+    }
+}
+
+priv fn show_packed_u32(raw: u32, mut s: str) {
+    let n = packed_u32_len(raw)
+    let i = 0u64
+    while i < n {
+        let shift = ((3u64 - i) * 8u64).to_u32()
+        s.push_byte(((raw >> shift) & 0x7Fu32).to_u8())
+        i = i + 1u64
+    }
+}
+
+priv fn pack_lower_u64_span(raw: [u8], start: u64, end: u64) -> u64 {
+    let packed = 0u64
+    let i = 0u64
+    let n = end - start
+    while i < n && i < 8u64 {
+        packed = packed | (std.text.ascii_lower(raw[start + i]).to_u64() << ((7u64 - i) * 8u64))
+        i = i + 1u64
+    }
+    packed
+}
+
+priv fn pack_title_u32_span(raw: [u8], start: u64) -> u32 {
+    let b0 = std.text.ascii_upper(raw[start]).to_u32()
+    let b1 = std.text.ascii_lower(raw[start + 1u64]).to_u32()
+    let b2 = std.text.ascii_lower(raw[start + 2u64]).to_u32()
+    let b3 = std.text.ascii_lower(raw[start + 3u64]).to_u32()
+    (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+}
+
+priv fn pack_upper_u32_span(raw: [u8], start: u64, n: u64) -> u32 {
+    let packed = 0u32
+    let i = 0u64
+    while i < n && i < 4u64 {
+        let shift = ((3u64 - i) * 8u64).to_u32()
+        packed = packed | (std.text.ascii_upper(raw[start + i]).to_u32() << shift)
+        i = i + 1u64
+    }
+    packed
+}
+
+// Common pre-packed subtag constants for zero-alloc internal matching.
+priv const LANG_EN: Language = Language { raw: 0x656E000000000000u64 }
+priv const LANG_ZH: Language = Language { raw: 0x7A68000000000000u64 }
+priv const LANG_AR: Language = Language { raw: 0x6172000000000000u64 }
+priv const LANG_PT: Language = Language { raw: 0x7074000000000000u64 }
+priv const LANG_ES: Language = Language { raw: 0x6573000000000000u64 }
+priv const LANG_DE: Language = Language { raw: 0x6465000000000000u64 }
+priv const LANG_IT: Language = Language { raw: 0x6974000000000000u64 }
+priv const LANG_HE: Language = Language { raw: 0x6865000000000000u64 }
+priv const LANG_JA: Language = Language { raw: 0x6A61000000000000u64 }
+priv const LANG_KO: Language = Language { raw: 0x6B6F000000000000u64 }
+
+priv const SCR_LATN: Script = Script { raw: 0x4C61746Eu32 }
+priv const SCR_CYRL: Script = Script { raw: 0x4379726Cu32 }
+priv const SCR_HANS: Script = Script { raw: 0x48616E73u32 }
+priv const SCR_HANT: Script = Script { raw: 0x48616E74u32 }
+
+priv const REG_US: Region = Region { raw: 0x55530000u32 }
+priv const REG_PT: Region = Region { raw: 0x50540000u32 }
+priv const REG_CH: Region = Region { raw: 0x43480000u32 }
+priv const REG_PH: Region = Region { raw: 0x50480000u32 }
+priv const REG_XA: Region = Region { raw: 0x58410000u32 }
+priv const REG_XB: Region = Region { raw: 0x58420000u32 }

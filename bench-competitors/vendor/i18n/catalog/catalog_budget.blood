@@ -1,0 +1,329 @@
+/// HashDoS map-capacity budgeting, atomic JSON flattening, and script-safe locale
+/// fallback chain construction for `Catalog`.
+namespace i18n
+
+@derive(Copy)
+priv struct MergeBudget {
+    used_bytes: u64
+    limit_bytes: u64
+    existing_len: u64
+    max_new_distinct: u64
+}
+
+@derive(Copy)
+priv struct FlattenState {
+    parsed_count: u64
+    new_distinct: u64
+    key_bytes: u64
+}
+
+priv fn json_err(b: std.json.Bad) -> Error {
+    let detail = if b.expected.is_empty() { "invalid JSON" } else { b.expected.clone() }
+    Error.InvalidJson { at: b.at, detail }
+}
+
+priv fn catalog_bundle_id(c: Catalog, locale: Locale) -> Option<u64> {
+    match locale_index_find(c.locale_index.view_of(), locale) {
+        .Some(id) => .Some(id.to_u64())
+        .None => .None
+    }
+}
+
+priv fn catalog_bundle_contains(c: Catalog, bid: Option<u64>, key: str) -> bool {
+    match bid {
+        .Some(id) => c.bundles[id].entries.contains_str(key)
+        .None => false
+    }
+}
+
+priv fn catalog_put_in_bundle(mut c: Catalog, bid: u64, move key: str, move template: str) {
+    if c.bundles[bid].entries.get_view_str(key) is .Some(tid) {
+        c.templates[tid.to_u64()] = move template
+        return
+    }
+    let tid = c.templates.len().to_u32()
+    c.templates.push(move template)
+    c.bundles[bid].entries.insert(move key, tid)
+}
+
+priv fn max_bundle_entries_for_budget(existing_len: u64, bundle_byte_budget: u64) -> u64 {
+    if std.SecureMap.capacity_bytes<str, u32>(MAX_JSON_CATALOG_KEYS) is .Some(max_bytes) {
+        if max_bytes <= bundle_byte_budget { return MAX_JSON_CATALOG_KEYS }
+    }
+    let lo = existing_len
+    let hi = MAX_JSON_CATALOG_KEYS
+    while lo < hi {
+        let mid = lo + (hi - lo + 1u64) / 2u64
+        let fits = match std.SecureMap.capacity_bytes<str, u32>(mid) {
+            .Some(b) => b <= bundle_byte_budget
+            .None => false
+        }
+        if fits { lo = mid } else { hi = mid - 1u64 }
+    }
+    lo
+}
+
+priv fn catalog_metadata_bytes(c: Catalog) -> Option<u64> {
+    match c.metadata_store {
+        .Some(ms) => std.SecureMap.capacity_bytes<str, u32>(ms.len())
+        .None => .Some(0u64)
+    }
+}
+
+priv fn prepare_merge_budget(c: Catalog, locale: Locale) -> MergeBudget fails { Error } {
+    let bid_opt = catalog_bundle_id(c, locale)
+    let existing_len: u64 = match bid_opt { .Some(id) => c.bundles[id].entries.len(), .None => 0u64 }
+    if existing_len > MAX_JSON_CATALOG_KEYS {
+        fail Error.InputTooLong { len: existing_len, limit: MAX_JSON_CATALOG_KEYS }
+    }
+    let proj_outer = if bid_opt.is_some() { c.bundles.len() } else { c.bundles.len().saturating_add(1u64) }
+    let .Some(outer_bytes) = locale_index_bytes(proj_outer) else {
+        fail Error.InputTooLong { len: std.u64.MAX, limit: c.max_map_bytes }
+    }
+    let .Some(old_bundle_bytes) = std.SecureMap.capacity_bytes<str, u32>(existing_len) else {
+        fail Error.InputTooLong { len: std.u64.MAX, limit: c.max_map_bytes }
+    }
+    let .Some(meta_bytes) = catalog_metadata_bytes(c) else {
+        fail Error.InputTooLong { len: std.u64.MAX, limit: c.max_map_bytes }
+    }
+
+    let base_other = meta_bytes
+    let i = 0u64
+    while i < c.bundles.len() {
+        let is_target = match bid_opt { .Some(id) => i == id, .None => false }
+        if !is_target {
+            let .Some(b_bytes) = std.SecureMap.capacity_bytes<str, u32>(c.bundles[i].entries.len()) else {
+                fail Error.InputTooLong { len: std.u64.MAX, limit: c.max_map_bytes }
+            }
+            base_other = base_other.saturating_add(b_bytes)
+        }
+        i = i + 1u64
+    }
+    let limit = c.max_map_bytes
+    if outer_bytes > limit || base_other > limit - outer_bytes {
+        fail Error.InputTooLong { len: outer_bytes.saturating_add(base_other).saturating_add(old_bundle_bytes), limit }
+    }
+    let used = outer_bytes + base_other
+    let bundle_byte_budget = limit - used
+    if old_bundle_bytes > bundle_byte_budget {
+        fail Error.InputTooLong { len: used.saturating_add(old_bundle_bytes), limit }
+    }
+    let max_entries = max_bundle_entries_for_budget(existing_len, bundle_byte_budget)
+    MergeBudget {
+        used_bytes: used
+        limit_bytes: limit
+        existing_len
+        max_new_distinct: max_entries - existing_len
+    }
+}
+
+priv fn fail_merge_budget_exceeded(budget: MergeBudget, current_new: u64) -> () fails { Error } {
+    let next_entries = budget.existing_len.saturating_add(current_new).saturating_add(1u64)
+    if next_entries > MAX_JSON_CATALOG_KEYS {
+        fail Error.InputTooLong { len: next_entries, limit: MAX_JSON_CATALOG_KEYS }
+    }
+    let next_bytes = std.SecureMap.capacity_bytes<str, u32>(next_entries) ?? std.u64.MAX
+    fail Error.InputTooLong { len: budget.used_bytes.saturating_add(next_bytes), limit: budget.limit_bytes }
+}
+
+priv fn check_staged_key_budget(
+    budget: MergeBudget,
+    c: Catalog,
+    existing_bid: Option<u64>,
+    staged: StagedBundle,
+    key: str,
+    mut state: FlattenState,
+) -> () fails { Error } {
+    if budget.existing_len == 0u64 {
+        if staged.entries.len() >= budget.max_new_distinct && !staged.entries.contains_str(key) {
+            fail_merge_budget_exceeded(budget, staged.entries.len())?
+        }
+        return ()
+    }
+    if !staged.entries.contains_str(key) && !catalog_bundle_contains(c, existing_bid, key) {
+        if state.new_distinct >= budget.max_new_distinct {
+            fail_merge_budget_exceeded(budget, state.new_distinct)?
+        }
+        state.new_distinct = state.new_distinct + 1u64
+    }
+    ()
+}
+
+/// Verifies that adding `new_meta_keys` for `meta_locale` on top of a pending bundle
+/// growth (`budget.used_bytes` + `new_bundle_entries` minus old metadata bytes) remains
+/// strictly within `c.max_map_bytes` before mutating `c`.
+priv fn check_staged_metadata_budget(
+    c: Catalog,
+    budget: MergeBudget,
+    new_bundle_entries: u64,
+    meta_locale: Locale,
+    meta_keys: [str],
+) -> () fails { Error } {
+    if meta_keys.is_empty() { return () }
+    let old_meta_bytes = catalog_metadata_bytes(c) ?? std.u64.MAX
+    let old_meta_len: u64 = match c.metadata_store { .Some(ms) => ms.len(), .None => 0u64 }
+    let extra_meta = 0u64
+    let seen = std.SecureMap.with_key<str, u32>(c.sip_key)
+    let i = 0u64
+    while i < meta_keys.len() {
+        let skey = meta_store_key(meta_locale, meta_keys[i])
+        let exists = match c.metadata_store { .Some(ms) => ms.contains_str(skey), .None => false }
+        if !exists && !seen.contains_str(skey) {
+            seen.insert(move skey, 0u32)
+            extra_meta = extra_meta + 1u64
+        }
+        i = i + 1u64
+    }
+    let proj_meta_len = old_meta_len.saturating_add(extra_meta)
+    let .Some(proj_meta_bytes) = std.SecureMap.capacity_bytes<str, u32>(proj_meta_len) else {
+        fail Error.InputTooLong { len: std.u64.MAX, limit: c.max_map_bytes }
+    }
+    let .Some(bundle_bytes) = std.SecureMap.capacity_bytes<str, u32>(new_bundle_entries) else {
+        fail Error.InputTooLong { len: std.u64.MAX, limit: c.max_map_bytes }
+    }
+    let base_no_meta = if budget.used_bytes >= old_meta_bytes { budget.used_bytes - old_meta_bytes } else { 0u64 }
+    let limit = c.max_map_bytes
+    if base_no_meta > limit || bundle_bytes > limit - base_no_meta || proj_meta_bytes > limit - base_no_meta - bundle_bytes {
+        fail Error.InputTooLong {
+            len: base_no_meta.saturating_add(bundle_bytes).saturating_add(proj_meta_bytes)
+            limit
+        }
+    }
+    ()
+}
+
+priv fn flatten_json_object(
+    mut cur: std.json.Cursor,
+    prefix: str,
+    depth: u64,
+    budget: MergeBudget,
+    c: Catalog,
+    existing_bid: Option<u64>,
+    mut out: StagedBundle,
+    mut state: FlattenState,
+) -> () fails { Error } {
+    if depth >= MAX_JSON_CATALOG_DEPTH {
+        fail Error.InvalidJson { at: cur.offset(), detail: "JSON catalog nesting depth exceeded" }
+    }
+    loop {
+        let next = match (try cur.next_field()) { .Ok(v) => v, .Err(b) => fail json_err(b) }
+        let .Some(field) = next else { break () }
+        let key_part = match (try field.key_str()) { .Ok(v) => v, .Err(b) => fail json_err(b) }
+        if key_part.is_empty() {
+            fail Error.InvalidJson { at: field.value.offset(), detail: "JSON catalog key cannot be empty" }
+        }
+        let full_key_len = if prefix.is_empty() { key_part.len() } else { prefix.len().saturating_add(1u64).saturating_add(key_part.len()) }
+        if full_key_len > MAX_JSON_CATALOG_LEN || state.key_bytes > MAX_JSON_CATALOG_LEN - full_key_len {
+            fail Error.InputTooLong { len: state.key_bytes.saturating_add(full_key_len), limit: MAX_JSON_CATALOG_LEN }
+        }
+        state.key_bytes = state.key_bytes + full_key_len
+        let full_key = if prefix.is_empty() {
+            move key_part
+        } else {
+            let b = std.bytes.Bytes.with_capacity(full_key_len)
+            b.push_str(prefix)
+            b.push_byte(46u8) // '.'
+            b.push_str(key_part)
+            (try b.into_str()).ok() ?? ""
+        }
+
+        let val_cur = field.value
+        let vkind = match (try val_cur.kind()) { .Ok(v) => v, .Err(b) => fail json_err(b) }
+        match vkind {
+            .Str => {
+                if state.parsed_count >= MAX_JSON_CATALOG_KEYS {
+                    fail Error.InvalidJson { at: val_cur.offset(), detail: "JSON catalog key limit exceeded" }
+                }
+                check_staged_key_budget(budget, c, existing_bid, out, full_key, mut state)?
+                let val_str = match (try val_cur.as_str()) { .Ok(v) => v, .Err(b) => fail json_err(b) }
+                state.parsed_count = state.parsed_count + 1u64
+                staged_bundle_insert(mut out, move full_key, move val_str)
+            }
+            .Object => {
+                flatten_json_object(mut val_cur, full_key, depth + 1u64, budget, c, existing_bid, mut out, mut state)?
+            }
+            _ => {
+                fail Error.InvalidJson { at: val_cur.offset(), detail: "JSON catalog values must be strings or nested objects" }
+            }
+        }
+    }
+    ()
+}
+
+priv fn ensure_locale_bucket(mut c: Catalog, locale: Locale) -> u64 {
+    if locale_index_find(c.locale_index.view_of(), locale) is .Some(id) {
+        return id.to_u64()
+    }
+    let id = c.bundles.len()
+    locale_index_insert(mut c.locale_index, locale.clone(), id.to_u32())
+    c.bundles.push(CatalogBundle {
+        locale: locale.clone()
+        entries: std.SecureMap.with_key<str, u32>(c.sip_key)
+    })
+    id
+}
+
+priv fn push_compatible_locale(mut list: Vec<Locale>, move candidate: Locale, req_script: Option<Script>) {
+    if scripts_compatible(req_script, effective_script_subtag(candidate)) {
+        if !list.contains(candidate) {
+            list.push(move candidate)
+        }
+    }
+}
+
+priv fn push_chain_compatible_locales(
+    mut list: Vec<Locale>,
+    source: Locale,
+    req_script: Option<Script>,
+    defer_bare: bool,
+) {
+    let chain = source.fallback_chain()
+    for step in chain.as_slice() {
+        if defer_bare && step.script.is_none() && step.r#region.is_none() && step.variants.is_empty() && step.extensions.is_empty() {
+            continue
+        }
+        push_compatible_locale(mut list, move step.clone(), req_script)
+        if step.script.is_some() && step.r#region.is_some() && step.variants.is_empty() && step.extensions.is_empty() {
+            let lang_reg = Locale {
+                language: step.language
+                script: .None
+                r#region: step.r#region
+                variants: []
+                extensions: UnicodeExtensions.empty()
+            }
+            push_compatible_locale(mut list, move lang_reg, req_script)
+        }
+    }
+}
+
+priv fn build_lookup_locales(locale: Locale, base_locale: Locale) -> Vec<Locale> {
+    let list: Vec<Locale> = []
+    let req_script = effective_script_subtag(locale)
+    let bare_lang = Locale {
+        language: locale.language
+        script: .None
+        r#region: .None
+        variants: []
+        extensions: UnicodeExtensions.empty()
+    }
+    let defer_bare = locale.script.is_some() && effective_script_subtag(bare_lang) != req_script
+
+    push_chain_compatible_locales(mut list, locale, req_script, defer_bare)
+    let base_no_ext = locale.without_extensions()
+    if base_no_ext.script.is_none() || base_no_ext.r#region.is_none() {
+        let expanded = base_no_ext.add_likely_subtags()
+        if expanded != base_no_ext {
+            push_chain_compatible_locales(mut list, expanded, req_script, defer_bare)
+        }
+    }
+    if defer_bare {
+        push_compatible_locale(mut list, move bare_lang, req_script)
+    }
+
+    let base_script = effective_script_subtag(base_locale)
+    let base_chain = base_locale.fallback_chain()
+    for step in base_chain.as_slice() {
+        push_compatible_locale(mut list, move step.clone(), base_script)
+    }
+    list
+}

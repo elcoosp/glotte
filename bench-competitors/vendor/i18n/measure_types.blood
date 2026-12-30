@@ -1,0 +1,352 @@
+/// Universal CLDR v48 `MeasureUnit` type definitions (`LengthUnit`, `MassUnit`,
+/// `TemperatureUnit`, `DurationUnit`, `DigitalUnit`, `SpeedUnit`, `VolumeUnit`, `AreaUnit`,
+/// `SimpleUnit`, `MeasureUnit`, `UnitWidth`, `MeasureOptions`) and zero-alloc `MeasureUnit.parse`.
+namespace i18n
+
+/// Length measurement units from Unicode CLDR v48.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum LengthUnit {
+    /// Millimeters (`mm`).
+    Millimeter
+    /// Centimeters (`cm`).
+    Centimeter
+    /// Meters (`m`).
+    Meter
+    /// Kilometers (`km`).
+    Kilometer
+    /// Inches (`in`).
+    Inch
+    /// Feet (`ft`).
+    Foot
+    /// Yards (`yd`).
+    Yard
+    /// Miles (`mi`).
+    Mile
+}
+
+/// Mass measurement units from Unicode CLDR v48.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum MassUnit {
+    /// Milligrams (`mg`).
+    Milligram
+    /// Grams (`g`).
+    Gram
+    /// Kilograms (`kg`).
+    Kilogram
+    /// Ounces (`oz`).
+    Ounce
+    /// Pounds (`lb`).
+    Pound
+}
+
+/// Temperature measurement units from Unicode CLDR v48.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum TemperatureUnit {
+    /// Degrees Celsius (`°C`).
+    Celsius
+    /// Degrees Fahrenheit (`°F`).
+    Fahrenheit
+    /// Kelvin (`K`).
+    Kelvin
+}
+
+/// Duration measurement units from Unicode CLDR v48.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DurationUnit {
+    /// Nanoseconds (`ns`).
+    Nanosecond
+    /// Microseconds (`μs`).
+    Microsecond
+    /// Milliseconds (`ms`).
+    Millisecond
+    /// Seconds (`s` / `sec`).
+    Second
+    /// Minutes (`min`).
+    Minute
+    /// Hours (`h` / `hr`).
+    Hour
+    /// Days (`day`).
+    Day
+    /// Weeks (`wk`).
+    Week
+    /// Months (`mth`).
+    Month
+    /// Years (`yr`).
+    Year
+}
+
+/// Digital storage measurement units (SI decimal and IEC binary) from Unicode CLDR v48.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DigitalUnit {
+    /// Bits (`bit`).
+    Bit
+    /// Bytes (`B` / `byte`).
+    Byte
+    /// Kilobytes (`10^3` bytes, `kB`).
+    Kilobyte
+    /// Megabytes (`10^6` bytes, `MB`).
+    Megabyte
+    /// Gigabytes (`10^9` bytes, `GB`).
+    Gigabyte
+    /// Terabytes (`10^12` bytes, `TB`).
+    Terabyte
+    /// Petabytes (`10^15` bytes, `PB`).
+    Petabyte
+    /// Kibibytes (`1024` bytes, `KiB`).
+    Kibibyte
+    /// Mebibytes (`1024^2` bytes, `MiB`).
+    Mebibyte
+    /// Gibibytes (`1024^3` bytes, `GiB`).
+    Gibibyte
+    /// Tebibytes (`1024^4` bytes, `TiB`).
+    Tebibyte
+}
+
+/// Speed measurement units from Unicode CLDR v48.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SpeedUnit {
+    /// Kilometers per hour (`km/h`).
+    KilometerPerHour
+    /// Meters per second (`m/s`).
+    MeterPerSecond
+    /// Miles per hour (`mph`).
+    MilePerHour
+}
+
+/// Volume measurement units from Unicode CLDR v48.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum VolumeUnit {
+    /// Milliliters (`mL`).
+    Milliliter
+    /// Liters (`L`).
+    Liter
+    /// Fluid ounces (`fl oz`).
+    FluidOunce
+    /// Gallons (`gal`).
+    Gallon
+}
+
+/// Area measurement units from Unicode CLDR v48.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum AreaUnit {
+    /// Square meters (`m²`).
+    SquareMeter
+    /// Square kilometers (`km²`).
+    SquareKilometer
+    /// Square feet (`sq ft`).
+    SquareFoot
+    /// Acres (`ac`).
+    Acre
+}
+
+/// Non-compound CLDR measurement unit (`Copy`, zero heap allocation).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SimpleUnit {
+    /// Length unit.
+    Length(LengthUnit)
+    /// Mass unit.
+    Mass(MassUnit)
+    /// Temperature unit.
+    Temperature(TemperatureUnit)
+    /// Duration unit.
+    Duration(DurationUnit)
+    /// Digital storage unit.
+    Digital(DigitalUnit)
+    /// Speed unit.
+    Speed(SpeedUnit)
+    /// Volume unit.
+    Volume(VolumeUnit)
+    /// Area unit.
+    Area(AreaUnit)
+}
+
+/// Universal CLDR measurement unit supporting all 8 simple domains and compound `Per` ratios
+/// (`Copy`, zero heap allocation).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum MeasureUnit {
+    /// Length measurement unit.
+    Length(LengthUnit)
+    /// Mass measurement unit.
+    Mass(MassUnit)
+    /// Temperature measurement unit.
+    Temperature(TemperatureUnit)
+    /// Duration measurement unit.
+    Duration(DurationUnit)
+    /// Digital storage measurement unit.
+    Digital(DigitalUnit)
+    /// Speed measurement unit.
+    Speed(SpeedUnit)
+    /// Volume measurement unit.
+    Volume(VolumeUnit)
+    /// Area measurement unit.
+    Area(AreaUnit)
+    /// Compound ratio unit (`numerator` per `denominator`, e.g. liters per kilometer).
+    Per(SimpleUnit, SimpleUnit)
+}
+
+/// Display width for CLDR unit formatting (`Long`, `Short`, or `Narrow`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum UnitWidth {
+    /// Full localized unit words (e.g. `"5 kilometers"`, `"5 kilometrów"`).
+    Long
+    /// Standard abbreviated unit symbols (e.g. `"5 km"`).
+    Short
+    /// Ultra-compact symbols omitting inter-token space where CLDR specifies (e.g. `"5km"`).
+    Narrow
+}
+
+/// Options controlling CLDR `MeasureUnit` formatting (`width` and `number` precision/grouping).
+@derive(Copy, Eq, Show)
+pub struct MeasureOptions {
+    /// Display width (`Long`, `Short`, or `Narrow`).
+    pub width: UnitWidth = .Short
+    /// Numeric formatting options (fraction digits, grouping, rounding).
+    pub number: NumberOptions = NumberOptions {}
+}
+
+/// Default measurement options (`UnitWidth.Short` with `NumberOptions.default()`).
+pub fn MeasureOptions.default() -> MeasureOptions { MeasureOptions {} }
+
+/// Returns a copy of `options` with `width` updated.
+pub fn MeasureOptions.with_width(options: MeasureOptions, width: UnitWidth) -> MeasureOptions {
+    MeasureOptions { width, ..options }
+}
+
+/// Returns a copy of `options` with `number` formatting options updated.
+pub fn MeasureOptions.with_number(options: MeasureOptions, number: NumberOptions) -> MeasureOptions {
+    MeasureOptions { number, ..options }
+}
+
+/// Constructs a compound `MeasureUnit.Per(numerator, denominator)`.
+pub fn MeasureUnit.per(numerator: SimpleUnit, denominator: SimpleUnit) -> MeasureUnit {
+    .Per(numerator, denominator)
+}
+
+priv const CLDR_UNIT_ID_BYTES: [u8; 417] = b"millimeter\x00centimeter\x00meter\x00kilometer\x00inch\x00foot\x00yard\x00mile\x00milligram\x00gram\x00kilogram\x00ounce\x00pound\x00celsius\x00fahrenheit\x00kelvin\x00nanosecond\x00microsecond\x00millisecond\x00second\x00minute\x00hour\x00day\x00week\x00month\x00year\x00bit\x00byte\x00kilobyte\x00megabyte\x00gigabyte\x00terabyte\x00petabyte\x00kibibyte\x00mebibyte\x00gibibyte\x00tebibyte\x00kilometer-per-hour\x00meter-per-second\x00mile-per-hour\x00milliliter\x00liter\x00fluid-ounce\x00gallon\x00square-meter\x00square-kilometer\x00square-foot\x00acre\x00"
+priv const CLDR_UNIT_DOMAIN_PREFIXES: [u8; 59] = b"length\x00mass\x00temperature\x00duration\x00digital\x00speed\x00volume\x00area\x00"
+
+/// Returns the canonical CLDR short unit identifier (e.g. `"kilometer"`, `"celsius"`).
+pub fn SimpleUnit.as_cldr_id(unit: SimpleUnit) -> str {
+    let target = simple_unit_id(unit).to_u64()
+    let idx = 0u64; let pos = 0u64; let n = CLDR_UNIT_ID_BYTES.len()
+    while pos < n {
+        let start = pos
+        while pos < n && CLDR_UNIT_ID_BYTES[pos] != 0u8 { pos = pos + 1u64 }
+        if idx == target { return cldr_pool_str(CLDR_UNIT_ID_BYTES, start, pos - start) }
+        idx = idx + 1u64; pos = pos + 1u64
+    }
+    ""
+}
+
+/// Parses a CLDR unit identifier (e.g. `"kilometer"`, `"length-kilometer"`, `"celsius"`,
+/// `"kilometer-per-hour"`, or compound `"liter-per-kilometer"`). Returns `.None` if unknown.
+pub fn MeasureUnit.parse(id: str) -> Option<MeasureUnit> {
+    let raw: [u8] = id
+    let n = raw.len()
+    if n == 0u64 || n > 64u64 { return .None }
+    if parse_simple_unit_bytes(raw) is .Some(su) { return .Some(simple_to_measure(su)) }
+    let i = 0u64
+    while i + 5u64 <= n {
+        if raw[i] == 45u8 && raw[i + 1u64] == 112u8 && raw[i + 2u64] == 101u8
+            && raw[i + 3u64] == 114u8 && raw[i + 4u64] == 45u8
+        {
+            if parse_simple_unit_bytes(raw[0u64..i]) is .Some(num) {
+                if parse_simple_unit_bytes(raw[(i + 5u64)..n]) is .Some(den) {
+                    return .Some(.Per(num, den))
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn strip_unit_prefix_bytes(raw: [u8]) -> [u8] {
+    let n = raw.len(); let dash = 0u64
+    while dash < n && raw[dash] != 45u8 { dash = dash + 1u64 }
+    if dash + 1u64 >= n { return raw }
+    let head = raw[0u64..dash]; let pos = 0u64; let plen = CLDR_UNIT_DOMAIN_PREFIXES.len()
+    while pos < plen {
+        let start = pos
+        while pos < plen && CLDR_UNIT_DOMAIN_PREFIXES[pos] != 0u8 { pos = pos + 1u64 }
+        if bytes_slice_eq(CLDR_UNIT_DOMAIN_PREFIXES[start..pos], head) { return raw[(dash + 1u64)..n] }
+        pos = pos + 1u64
+    }
+    raw
+}
+
+priv fn parse_simple_unit_bytes(raw: [u8]) -> Option<SimpleUnit> {
+    let bare = strip_unit_prefix_bytes(raw)
+    let idx = 0u64; let pos = 0u64; let n = CLDR_UNIT_ID_BYTES.len()
+    while pos < n {
+        let start = pos
+        while pos < n && CLDR_UNIT_ID_BYTES[pos] != 0u8 { pos = pos + 1u64 }
+        if bytes_slice_eq(CLDR_UNIT_ID_BYTES[start..pos], bare) { return .Some(simple_unit_from_id(idx.to_u8())) }
+        idx = idx + 1u64; pos = pos + 1u64
+    }
+    .None
+}
+
+priv fn simple_unit_from_id(uid: u8) -> SimpleUnit {
+    match uid {
+        0u8 => .Length(.Millimeter), 1u8 => .Length(.Centimeter), 2u8 => .Length(.Meter), 3u8 => .Length(.Kilometer)
+        4u8 => .Length(.Inch), 5u8 => .Length(.Foot), 6u8 => .Length(.Yard), 7u8 => .Length(.Mile)
+        8u8 => .Mass(.Milligram), 9u8 => .Mass(.Gram), 10u8 => .Mass(.Kilogram), 11u8 => .Mass(.Ounce), 12u8 => .Mass(.Pound)
+        13u8 => .Temperature(.Celsius), 14u8 => .Temperature(.Fahrenheit), 15u8 => .Temperature(.Kelvin)
+        16u8 => .Duration(.Nanosecond), 17u8 => .Duration(.Microsecond), 18u8 => .Duration(.Millisecond)
+        19u8 => .Duration(.Second), 20u8 => .Duration(.Minute), 21u8 => .Duration(.Hour), 22u8 => .Duration(.Day)
+        23u8 => .Duration(.Week), 24u8 => .Duration(.Month), 25u8 => .Duration(.Year)
+        26u8 => .Digital(.Bit), 27u8 => .Digital(.Byte), 28u8 => .Digital(.Kilobyte), 29u8 => .Digital(.Megabyte)
+        30u8 => .Digital(.Gigabyte), 31u8 => .Digital(.Terabyte), 32u8 => .Digital(.Petabyte)
+        33u8 => .Digital(.Kibibyte), 34u8 => .Digital(.Mebibyte), 35u8 => .Digital(.Gibibyte), 36u8 => .Digital(.Tebibyte)
+        37u8 => .Speed(.KilometerPerHour), 38u8 => .Speed(.MeterPerSecond), 39u8 => .Speed(.MilePerHour)
+        40u8 => .Volume(.Milliliter), 41u8 => .Volume(.Liter), 42u8 => .Volume(.FluidOunce), 43u8 => .Volume(.Gallon)
+        44u8 => .Area(.SquareMeter), 45u8 => .Area(.SquareKilometer), 46u8 => .Area(.SquareFoot)
+        _ => .Area(.Acre)
+    }
+}
+
+priv fn simple_to_measure(u: SimpleUnit) -> MeasureUnit {
+    match u {
+        .Length(v) => .Length(v), .Mass(v) => .Mass(v), .Temperature(v) => .Temperature(v)
+        .Duration(v) => .Duration(v), .Digital(v) => .Digital(v), .Speed(v) => .Speed(v)
+        .Volume(v) => .Volume(v), .Area(v) => .Area(v)
+    }
+}
+
+priv fn simple_unit_id(u: SimpleUnit) -> u8 {
+    match u {
+        .Length(.Millimeter) => 0u8, .Length(.Centimeter) => 1u8, .Length(.Meter) => 2u8, .Length(.Kilometer) => 3u8
+        .Length(.Inch) => 4u8, .Length(.Foot) => 5u8, .Length(.Yard) => 6u8, .Length(.Mile) => 7u8
+        .Mass(.Milligram) => 8u8, .Mass(.Gram) => 9u8, .Mass(.Kilogram) => 10u8, .Mass(.Ounce) => 11u8, .Mass(.Pound) => 12u8
+        .Temperature(.Celsius) => 13u8, .Temperature(.Fahrenheit) => 14u8, .Temperature(.Kelvin) => 15u8
+        .Duration(.Nanosecond) => 16u8, .Duration(.Microsecond) => 17u8, .Duration(.Millisecond) => 18u8
+        .Duration(.Second) => 19u8, .Duration(.Minute) => 20u8, .Duration(.Hour) => 21u8, .Duration(.Day) => 22u8
+        .Duration(.Week) => 23u8, .Duration(.Month) => 24u8, .Duration(.Year) => 25u8
+        .Digital(.Bit) => 26u8, .Digital(.Byte) => 27u8, .Digital(.Kilobyte) => 28u8, .Digital(.Megabyte) => 29u8
+        .Digital(.Gigabyte) => 30u8, .Digital(.Terabyte) => 31u8, .Digital(.Petabyte) => 32u8
+        .Digital(.Kibibyte) => 33u8, .Digital(.Mebibyte) => 34u8, .Digital(.Gibibyte) => 35u8, .Digital(.Tebibyte) => 36u8
+        .Speed(.KilometerPerHour) => 37u8, .Speed(.MeterPerSecond) => 38u8, .Speed(.MilePerHour) => 39u8
+        .Volume(.Milliliter) => 40u8, .Volume(.Liter) => 41u8, .Volume(.FluidOunce) => 42u8, .Volume(.Gallon) => 43u8
+        .Area(.SquareMeter) => 44u8, .Area(.SquareKilometer) => 45u8, .Area(.SquareFoot) => 46u8, .Area(.Acre) => 47u8
+    }
+}
+
+priv fn unit_width_id(width: UnitWidth) -> u8 {
+    match width { .Short => 0u8, .Narrow => 1u8, .Long => 2u8 }
+}
+
+priv fn resolve_measure_unit(unit: MeasureUnit) -> (SimpleUnit, Option<SimpleUnit>) {
+    match unit {
+        .Length(v) => (.Length(v), .None), .Mass(v) => (.Mass(v), .None)
+        .Temperature(v) => (.Temperature(v), .None), .Duration(v) => (.Duration(v), .None)
+        .Digital(v) => (.Digital(v), .None), .Speed(v) => (.Speed(v), .None)
+        .Volume(v) => (.Volume(v), .None), .Area(v) => (.Area(v), .None)
+        .Per(num, den) => match (num, den) {
+            (.Length(.Kilometer), .Duration(.Hour)) => (.Speed(.KilometerPerHour), .None)
+            (.Length(.Meter), .Duration(.Second)) => (.Speed(.MeterPerSecond), .None)
+            (.Length(.Mile), .Duration(.Hour)) => (.Speed(.MilePerHour), .None)
+            _ => (num, .Some(den))
+        }
+    }
+}

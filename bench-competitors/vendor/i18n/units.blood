@@ -1,10 +1,12 @@
-/// Locale-aware byte sizes, image/media units, and measurement formatting with NBSP glue.
+/// Locale-aware byte sizes, image/media units, and zero-alloc buffer writers with NBSP glue.
 namespace i18n
 
 /// Base system for byte-size scaling (`Decimal` 1000-based SI vs `Binary` 1024-based IEC).
 @derive(Copy, Eq, Show)
 pub enum ByteBase {
+    /// Powers of 1000 (SI prefixes: `B`, `KB`, `MB`, `GB`, `TB`).
     Decimal
+    /// Powers of 1024 (IEC prefixes: `B`, `KiB`, `MiB`, `GiB`, `TiB`).
     Binary
 }
 
@@ -13,6 +15,11 @@ pub enum ByteBase {
 /// joined with a non-breaking space (`\u{00A0}`).
 pub fn format_bytes(locale: Locale, bytes: u64) -> str {
     format_bytes_auto(locale, bytes, .Decimal)
+}
+
+/// Zero-allocation buffer writer for decimal SI byte sizes when `out` has capacity.
+pub fn format_bytes_into(locale: Locale, bytes: u64, mut out: std.bytes.Bytes) {
+    format_bytes_auto_into(locale, bytes, .Decimal, mut out)
 }
 
 @derive(Copy)
@@ -63,36 +70,97 @@ priv fn resolve_bytes(bytes: u64, base: ByteBase, fixed_dp: Option<u8>) -> Bytes
     BytesResolved { scaled, exact, tier, min_dp: 0u8, max_dp: chosen_dp }
 }
 
+priv fn format_bytes_with_syms_into(
+    locale: Locale,
+    bytes: u64,
+    base: ByteBase,
+    decimals: Option<u8>,
+    syms: NumberSymbols,
+    mut out: std.bytes.Bytes,
+) {
+    let labels = byte_unit_labels(locale, base)
+    let b = resolve_bytes(bytes, base, decimals)
+    if b.tier == 0u64 {
+        format_u64_with_symbols_into(bytes, syms, mut out)
+    } else {
+        let opts = NumberOptions { min_fraction_digits: b.min_dp, max_fraction_digits: b.max_dp, use_grouping: true, rounding: .HalfEven }
+        format_decimal_with_symbols_into(b.scaled, opts, syms, mut out)
+    }
+    out.push_str(NBSP)
+    out.push_str(labels[b.tier])
+}
+
+/// Zero-allocation buffer writer for byte counts with explicit `ByteBase` and fixed decimals.
+pub fn format_bytes_with_into(
+    locale: Locale,
+    bytes: u64,
+    base: ByteBase,
+    decimals: u8,
+    mut out: std.bytes.Bytes,
+) {
+    format_bytes_with_syms_into(locale, bytes, base, .Some(decimals), number_symbols(locale), mut out)
+}
+
 /// Formats a byte count with explicit `ByteBase` (`Decimal` or `Binary`) and fixed decimal places,
 /// promoting cleanly across tier boundaries when rounding reaches `step`.
 pub fn format_bytes_with(locale: Locale, bytes: u64, base: ByteBase, decimals: u8) -> str {
-    let labels = byte_unit_labels(locale, base)
-    let b = resolve_bytes(bytes, base, .Some(decimals))
-    let num_str = if b.tier == 0u64 {
-        format_u64(locale, bytes)
-    } else {
-        format_decimal(locale, b.scaled, NumberOptions.fixed(b.max_dp))
-    }
-    join_value_unit(move num_str, labels[b.tier])
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    format_bytes_with_into(locale, bytes, base, decimals, mut out)
+    (try out.into_str()).ok() ?? ""
+}
+
+/// Zero-allocation buffer writer for adaptive-precision byte sizes (1 dp below 100, 0 dp at 100+).
+pub fn format_bytes_auto_into(
+    locale: Locale,
+    bytes: u64,
+    base: ByteBase,
+    mut out: std.bytes.Bytes,
+) {
+    format_bytes_with_syms_into(locale, bytes, base, .None, number_symbols(locale), mut out)
 }
 
 /// Formats a byte count using `base` with single-pass adaptive precision (1 dp below 100,
 /// 0 dp at 100+), promoting cleanly across tier boundaries without double rounding.
 pub fn format_bytes_auto(locale: Locale, bytes: u64, base: ByteBase) -> str {
-    let labels = byte_unit_labels(locale, base)
-    let b = resolve_bytes(bytes, base, .None)
-    let num_str = if b.tier == 0u64 {
-        format_u64(locale, bytes)
-    } else {
-        let opts = NumberOptions { min_fraction_digits: b.min_dp, max_fraction_digits: b.max_dp, use_grouping: true, rounding: .HalfEven }
-        format_decimal(locale, b.scaled, opts)
-    }
-    join_value_unit(move num_str, labels[b.tier])
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    format_bytes_auto_into(locale, bytes, base, mut out)
+    (try out.into_str()).ok() ?? ""
+}
+
+/// Buffer writer for decimal SI byte sizes using number symbols from `service DataProvider`.
+pub fn format_bytes_with_provider_into(locale: Locale, bytes: u64, mut out: std.bytes.Bytes) needs { DataProvider } {
+    format_bytes_auto_provider_into(locale, bytes, .Decimal, mut out)
+}
+
+/// Formats a decimal SI byte count using number symbols from `service DataProvider`.
+pub fn format_bytes_with_provider(locale: Locale, bytes: u64) -> str needs { DataProvider } {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    format_bytes_with_provider_into(locale, bytes, mut out)
+    (try out.into_str()).ok() ?? ""
+}
+
+priv fn format_bytes_with_dp_provider_into(
+    locale: Locale,
+    bytes: u64,
+    base: ByteBase,
+    decimals: u8,
+    mut out: std.bytes.Bytes,
+) needs { DataProvider } {
+    format_bytes_with_syms_into(locale, bytes, base, .Some(decimals), DataProvider.number_symbols(locale), mut out)
+}
+
+priv fn format_bytes_auto_provider_into(
+    locale: Locale,
+    bytes: u64,
+    base: ByteBase,
+    mut out: std.bytes.Bytes,
+) needs { DataProvider } {
+    format_bytes_with_syms_into(locale, bytes, base, .None, DataProvider.number_symbols(locale), mut out)
 }
 
 /// Formats megapixels (`"48.7\u{00A0}MP"`, `"48,7\u{00A0}Mpx"` in `fr`, `"48,7\u{00A0}МП"` in `ru`).
 pub fn format_megapixels(locale: Locale, megapixels: decimal.Decimal, decimals: u8) -> str {
-    let unit = match locale.language {
+    let unit = match locale.language.to_str() {
         "fr" | "pl" => "Mpx"
         "ru" | "uk" => "МП"
         _ => "MP"
@@ -102,37 +170,39 @@ pub fn format_megapixels(locale: Locale, megapixels: decimal.Decimal, decimals: 
 
 /// Formats a pixel count (`"4,032\u{00A0}px"`).
 pub fn format_pixels(locale: Locale, pixels: u64) -> str {
-    let unit = match locale.language {
+    let unit = match locale.language.to_str() {
         "ru" => "пикс."
         "uk" => "пікс."
         _ => "px"
     }
-    join_value_unit(move format_u64(locale, pixels), unit)
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    format_u64_into(locale, pixels, mut out)
+    out.push_str(NBSP)
+    out.push_str(unit)
+    (try out.into_str()).ok() ?? ""
 }
 
 /// Formats 2D pixel dimensions (`"4,032\u{00A0}×\u{00A0}3,024\u{00A0}px"`).
 pub fn format_dimensions(locale: Locale, width: u64, height: u64) -> str {
-    let unit = match locale.language {
+    let unit = match locale.language.to_str() {
         "ru" => "пикс."
         "uk" => "пікс."
         _ => "px"
     }
-    let w_str = format_u64(locale, width)
-    let h_str = format_u64(locale, height)
-    let b = std.text.Builder.with_capacity(w_str.len() + h_str.len() + unit.len() + 12u64)
-    b.push_str(w_str)
-    b.push_str(NBSP)
-    b.push_str("×")
-    b.push_str(NBSP)
-    b.push_str(h_str)
-    b.push_str(NBSP)
-    b.push_str(unit)
-    b.finish()
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    format_u64_into(locale, width, mut out)
+    out.push_str(NBSP)
+    out.push_str("×")
+    out.push_str(NBSP)
+    format_u64_into(locale, height, mut out)
+    out.push_str(NBSP)
+    out.push_str(unit)
+    (try out.into_str()).ok() ?? ""
 }
 
 /// Formats a duration in milliseconds (`"14.2\u{00A0}ms"`, `"14,2\u{00A0}мс"` in `ru`/`uk`).
 pub fn format_milliseconds(locale: Locale, ms: decimal.Decimal, decimals: u8) -> str {
-    let unit = match locale.language {
+    let unit = match locale.language.to_str() {
         "ru" | "uk" => "мс"
         _ => "ms"
     }
@@ -141,7 +211,7 @@ pub fn format_milliseconds(locale: Locale, ms: decimal.Decimal, decimals: u8) ->
 
 /// Formats a signal quality / PSNR ratio in decibels (`"42.8\u{00A0}dB"`, `"42,8\u{00A0}дБ"` in `ru`/`uk`).
 pub fn format_decibels(locale: Locale, db: decimal.Decimal, decimals: u8) -> str {
-    let unit = match locale.language {
+    let unit = match locale.language.to_str() {
         "ru" | "uk" => "дБ"
         _ => "dB"
     }
@@ -150,7 +220,7 @@ pub fn format_decibels(locale: Locale, db: decimal.Decimal, decimals: u8) -> str
 
 /// Formats throughput in megapixels per second (`"128.4\u{00A0}MP/s"`).
 pub fn format_mp_per_sec(locale: Locale, rate: decimal.Decimal, decimals: u8) -> str {
-    let unit = match locale.language {
+    let unit = match locale.language.to_str() {
         "fr" | "pl" => "Mpx/s"
         "ru" | "uk" => "МП/с"
         _ => "MP/s"
@@ -162,15 +232,11 @@ pub fn format_mp_per_sec(locale: Locale, rate: decimal.Decimal, decimals: u8) ->
 /// and a `unit_label` joined by `\u{00A0}`.
 pub fn format_unit(locale: Locale, value: decimal.Decimal, decimals: u8, unit_label: str) -> str {
     let dp = std.num.min<u8>(decimals, decimal.Decimal.MAX_SCALE)
-    let num_str = format_decimal(locale, value, NumberOptions.fixed(dp))
-    join_value_unit(move num_str, unit_label)
-}
-
-priv fn join_value_unit(move num_str: str, unit_label: str) -> str {
-    let b = std.text.into_bytes(move num_str)
-    b.push_str(NBSP)
-    b.push_str(unit_label)
-    (try b.into_str()).ok() ?? ""
+    let out = std.bytes.Bytes.with_capacity(40u64)
+    format_decimal_into(locale, value, NumberOptions.fixed(dp), mut out)
+    out.push_str(NBSP)
+    out.push_str(unit_label)
+    (try out.into_str()).ok() ?? ""
 }
 
 priv fn select_byte_tier(bytes: u64, step: u64) -> (u64, u64) {
@@ -194,13 +260,13 @@ priv fn scale_u64_div(bytes: u64, divisor: u64, dp: u8) -> decimal.Decimal {
 }
 
 priv fn byte_unit_labels(locale: Locale, base: ByteBase) -> [str; 5] {
-    match (locale.language, base) {
-        ("fr", .Decimal) => ["o", "ko", "Mo", "Go", "To"]
-        ("fr", .Binary) => ["o", "Kio", "Mio", "Gio", "Tio"]
-        ("ru", .Decimal) => ["Б", "КБ", "МБ", "ГБ", "ТБ"]
-        ("ru", .Binary) => ["Б", "КиБ", "МиБ", "ГиБ", "ТиБ"]
-        ("uk", .Decimal) => ["Б", "КБ", "МБ", "ГБ", "ТБ"]
-        ("uk", .Binary) => ["Б", "КіБ", "МіБ", "ГіБ", "ТіБ"]
+    match (locale.language.raw, base) {
+        (0x6672000000000000u64, .Decimal) => ["o", "ko", "Mo", "Go", "To"]
+        (0x6672000000000000u64, .Binary) => ["o", "Kio", "Mio", "Gio", "Tio"]
+        (0x7275000000000000u64, .Decimal) => ["Б", "КБ", "МБ", "ГБ", "ТБ"]
+        (0x7275000000000000u64, .Binary) => ["Б", "КиБ", "МиБ", "ГиБ", "ТиБ"]
+        (0x756B000000000000u64, .Decimal) => ["Б", "КБ", "МБ", "ГБ", "ТБ"]
+        (0x756B000000000000u64, .Binary) => ["Б", "КіБ", "МіБ", "ГіБ", "ТіБ"]
         (_, .Decimal) => ["B", "KB", "MB", "GB", "TB"]
         (_, .Binary) => ["B", "KiB", "MiB", "GiB", "TiB"]
     }

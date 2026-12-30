@@ -1,0 +1,219 @@
+/// Phase 11 `@budget(max_heap_allocs: 0)` guards, `verify.property` proofs, and
+/// `@tag("fuzz")` VM tape fuzzers for `i18n.gen`, 16-section `BlobProvider`, and
+/// long-string (>500-char, >384-CE) `fr-CA` / `-u-kb` `Collator`.
+namespace i18n
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_phase11_v110_into_writers(
+    en: Locale,
+    de: Locale,
+    mut buf: std.bytes.Bytes,
+) -> u64 {
+    let acc = 0u64
+    buf.clear()
+    format_fixed_into(de, 123456i64, 2u8, mut buf)
+    acc = acc + buf.len()
+
+    buf.clear()
+    format_percent_i64_into(en, 85i64, mut buf)
+    acc = acc + buf.len()
+
+    buf.clear()
+    format_compact_into(en, 2400000i64, mut buf)
+    acc = acc + buf.len()
+
+    buf.clear()
+    format_currency_minor_into(en, 1999i64, .USD, CurrencyOptions.default(), mut buf)
+    acc = acc + buf.len()
+
+    buf.clear()
+    endonym_into(de, mut buf)
+    acc = acc + buf.len()
+
+    buf.clear()
+    buf.push_str("1'234")
+    escape_html_tail_into(mut buf, 0u64)
+    acc = acc + buf.len()
+    acc
+}
+
+test "Phase 11 v1.1.0 *_into writers and escape_html_tail_into run with zero heap allocs" {
+    let en = Locale.parse("en-US")?
+    let de = Locale.parse("de-DE")?
+    let buf = std.bytes.Bytes.with_capacity(128u64)
+    assert budget_phase11_v110_into_writers(en, de, mut buf) > 20u64
+    assert (try buf.to_str()).ok() == .Some("1&#39;234")
+}
+
+test "verify.property proves long-string (>500-char) fr-CA Collator.compare matches sort_key order" {
+    let fr_ca = Locale.parse("fr-CA")?
+    let coll = Collator.new(fr_ca, CollatorOptions.default())
+    let atoms = ["a", "e", "é", "è", "ê", "o", "ô", "c", "ç", "b"]
+
+    let pad = std.text.Builder.with_capacity(420u64)
+    let pi = 0u64
+    while pi < 410u64 { pad.push_byte(97u8); pi = pi + 1u64 }
+    let common_prefix = pad.finish()
+
+    verify.property(verify.TrialOptions { seed: 1101u64, trials: 60u64, name: "collator_fr_ca_long_key_eq" }) { mut t =>
+        let ba = std.text.Builder.with_capacity(540u64)
+        let bb = std.text.Builder.with_capacity(540u64)
+        ba.push_str(common_prefix)
+        bb.push_str(common_prefix)
+        let tail_len = t.uint_span(20u64, 110u64)
+        let i = 0u64
+        while i < tail_len {
+            ba.push_str(atoms[t.pick(atoms.len())])
+            bb.push_str(atoms[t.pick(atoms.len())])
+            i = i + 1u64
+        }
+        let sa = ba.finish()
+        let sb = bb.finish()
+        let c = coll.compare(sa, sb)
+        let ka = coll.sort_key(sa)
+        let kb = coll.sort_key(sb)
+        c == std.bytes.cmp(ka.view_of(), kb.view_of())
+    }
+}
+
+@tag("fuzz")
+test "fuzz long-string (>400-CE) fr-CA backwards Collator matches sort_key without truncation" (_seed: u64, mut t: std.Tape) {
+    let fr_ca = fuzz_loc("fr-CA")
+    let coll = Collator.new(fr_ca, CollatorOptions.default())
+    let atoms = ["a", "é", "è", "ê", "e", "ç", "c"]
+    let ba = std.text.Builder.with_capacity(512u64)
+    let bb = std.text.Builder.with_capacity(512u64)
+    let prefix_n = t.uint_span(390u64, 420u64)
+    let pi = 0u64
+    while pi < prefix_n { ba.push_byte(101u8); bb.push_byte(101u8); pi = pi + 1u64 }
+    let tail_n = t.uint_span(4u64, 24u64)
+    let ti = 0u64
+    while ti < tail_n {
+        ba.push_str(atoms[t.pick(atoms.len())])
+        bb.push_str(atoms[t.pick(atoms.len())])
+        ti = ti + 1u64
+    }
+    let sa = ba.finish()
+    let sb = bb.finish()
+    let c = coll.compare(sa, sb)
+    let ka = coll.sort_key(sa)
+    let kb = coll.sort_key(sb)
+    assert c == std.bytes.cmp(ka.view_of(), kb.view_of())
+}
+
+@tag("fuzz")
+test "fuzz 16-section BDAT BlobProvider.from_bytes never traps on arbitrary or mutated headers/sections" (_seed: u64, mut t: std.Tape) {
+    let raw = if t.pick(2u64) == 0u64 {
+        // Mutate a valid BDAT pack (including extending section count up to 16).
+        let pack = make_test_bdat_pack()
+        let v = std.bytes.Bytes.into_vec(move pack)
+        let flips = t.uint_span(1u64, 8u64)
+        let fi = 0u64
+        while fi < flips && !v.is_empty() {
+            let idx = t.pick(v.len())
+            v[idx] = t.uint_span(0u64, 255u64).to_u8()
+            fi = fi + 1u64
+        }
+        std.bytes.Bytes.from_vec(move v)
+    } else {
+        // Synthetic 16-section BDAT header with fuzzed directory offsets/lengths/counts.
+        let n_secs = t.uint_span(0u64, 18u64)
+        let buf = std.bytes.Bytes.with_capacity(512u64)
+        buf.push_str("BDAT")
+        buf.push_u16_le(1u16)
+        buf.push_u16_le(0u16)
+        buf.push_u32_le(n_secs.to_u32())
+        let payload_len = t.uint_span(0u64, 256u64)
+        buf.push_u32_le((64u64 + n_secs * 16u64 + payload_len).to_u32())
+        let hi = 0u64
+        while hi < 48u64 { buf.push_byte(t.uint_span(0u64, 255u64).to_u8()); hi = hi + 1u64 }
+        let si = 0u64
+        while si < n_secs {
+            buf.push_u32_le(t.uint_span(0u64, 17u64).to_u32())
+            buf.push_u32_le(t.uint_span(0u64, 1024u64).to_u32())
+            buf.push_u32_le(t.uint_span(0u64, 512u64).to_u32())
+            buf.push_u32_le(t.uint_span(0u64, 32u64).to_u32())
+            si = si + 1u64
+        }
+        let pi = 0u64
+        while pi < payload_len { buf.push_byte(t.uint_span(0u64, 255u64).to_u8()); pi = pi + 1u64 }
+        buf
+    }
+
+    assert raw.len() <= MAX_DATA_BLOB_BYTES
+    if (try BlobProvider.from_bytes(move raw)).ok() is .Some(blob) {
+        let loc = fuzz_loc("en-US")
+        provide { DataProvider.Blob(blob) } {
+            let _ = DataProvider.number_symbols(loc)
+            let _ = DataProvider.month_name(loc, 1u8, false, .Format)
+            let _ = DataProvider.time_separator(loc)
+            let _ = DataProvider.range_pattern(loc)
+            let _ = DataProvider.date_skeleton_pattern(loc, .YMMMd)
+        }
+    }
+}
+
+@tag("fuzz")
+test "fuzz i18n.gen.generate_from_sources never traps and enforces file/diagnostics contract" (_seed: u64, mut t: std.Tape) {
+    let keys = ["nav.home", "hero.welcome", "hero_welcome", "resolve_locale", "type", "items", "items_html"]
+    let tpls = [
+        "Home",
+        "Hi {name}!",
+        "{n, plural, one {# item} other {# items}}",
+        r#"{$xs :list}"#,
+        r#"{#bold}{$n :number}{/bold}"#,
+        "{#script}bad{/script}",
+        "Price: {p, currency, USD}",
+        "Bad {unclosed",
+    ]
+    let k1 = keys[t.pick(keys.len())]
+    let k2 = keys[t.pick(keys.len())]
+    let t1 = tpls[t.pick(tpls.len())]
+    let t2 = tpls[t.pick(tpls.len())]
+    let json_src = "{\"$k1\": \"$t1\", \"$k2\": \"$t2\"}"
+    let dm = if t.pick(2u64) == 0u64 { i18n.gen.DispatchMode.Translator } else { i18n.gen.DispatchMode.Localizer }
+    let em = match t.pick(3u64) {
+        0u64 => i18n.gen.EmitMode.Smart
+        1u64 => i18n.gen.EmitMode.TextAndMarkupHtml
+        _ => i18n.gen.EmitMode.TextOnly
+    }
+    let res = i18n.gen.generate_from_sources(
+        [i18n.gen.SourceFile { path: "en.json", locale: .Some("en"), source: json_src }],
+        i18n.gen.CodegenOptions {
+            target_namespace: "fuzz.msg"
+            base_locale: "en"
+            emit_mode: em
+            emit_into: t.pick(2u64) == 0u64
+            dispatch_mode: dm
+            ..i18n.gen.CodegenOptions.default()
+        },
+    )
+    assert res.file.is_none() || res.diagnostics.is_empty()
+}
+
+@tag("fuzz")
+test "fuzz Unicode 18.0.0 NFC idempotence, is_nfc agreement, normalize_nfc_into parity, and combining floods" (_seed: u64, mut t: std.Tape) {
+    let atoms = [
+        "a", "A", "e", "o", "c", "\u{00E9}", "\u{00C5}", "\u{01FA}", "\u{212B}",
+        "\u{0300}", "\u{0301}", "\u{0302}", "\u{0308}", "\u{030A}", "\u{0323}", "\u{0327}", "\u{0334}",
+        "\u{1100}", "\u{110B}", "\u{1161}", "\u{1169}", "\u{11A8}", "\u{11AF}", "\u{AC00}", "\u{AC01}",
+        "\u{0958}", "\u{0915}", "\u{093C}", "\u{F900}", "\u{FA6C}", "\u{2F800}", "\u{2F80F}",
+        "\u{11099}", "\u{110BA}", "\u{1109A}", "\u{113C5}", "\u{0344}", "\u{1EBF}",
+    ]
+    let n_atoms = if t.pick(8u64) == 0u64 { t.uint_span(65u64, 110u64) } else { t.uint_span(0u64, 24u64) }
+    let buf = std.bytes.Bytes.with_capacity(n_atoms * 4u64 + 8u64)
+    let i = 0u64
+    while i < n_atoms {
+        buf.push_str(atoms[t.pick(atoms.len())])
+        i = i + 1u64
+    }
+    let s = (try buf.into_str()).ok() ?? ""
+    let norm = normalize_nfc(s)
+    assert is_nfc(norm)
+    assert normalize_nfc(norm) == norm
+    assert is_nfc(s) == (norm == s)
+
+    let out = std.bytes.Bytes.with_capacity(norm.len() + 16u64)
+    normalize_nfc_into(s, mut out)
+    assert (try out.to_str()).ok() == .Some(norm)
+}

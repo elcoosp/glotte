@@ -1,0 +1,221 @@
+/// Direct zero-boxing Blood lowering for single-selector Unicode MF2 plural `.match`
+/// templates (including Gettext `.po` plural imports and inline allowlisted markup).
+namespace i18n.gen
+
+/// Attempts to lower a single-selector MF2 cardinal plural message of the form
+/// `[.input {$v :number|:integer}] .match $v <key> {{<body>}} ... * {{<body>}}`
+/// directly into zero-boxing Blood `match i18n.plural_cardinal_i64(loc, args.<v>)`
+/// statements writing into `mut out: std.bytes.Bytes`.
+priv fn try_lower_mf2_plural_match_into(
+    tpl: str,
+    params: [GenParam],
+    as_html: bool,
+    indent: str,
+    mut out: std.text.Builder,
+) -> bool {
+    let raw: [u8] = tpl
+    let n = raw.len()
+    let pos = skip_mf2_ws(raw, 0u64, n)
+
+    // Optional single `.input {$v :number}` or `.input {$v :integer}` declaration.
+    let declared_var: Option<str> = .None
+    if starts_ascii_at(raw, pos, n, ".input") {
+        pos = skip_mf2_ws(raw, pos + 6u64, n)
+        if pos >= n || raw[pos] != 123u8 { return false }
+        let close = find_balanced_brace(raw, pos, n)
+        if close >= n { return false }
+        let inner = tpl[(pos + 1u64)..close].trim()
+        let parsed = parse_simple_num_input(inner)
+        let .Some(vn) = parsed else { return false }
+        declared_var = .Some(move vn)
+        pos = skip_mf2_ws(raw, close + 1u64, n)
+    }
+
+    // Must now be `.match $var` with a single selector.
+    if !starts_ascii_at(raw, pos, n, ".match") { return false }
+    pos = skip_mf2_ws(raw, pos + 6u64, n)
+    if pos >= n || raw[pos] != 36u8 { return false } // '$'
+    let vs = pos + 1u64
+    pos = vs
+    while pos < n && !is_space(raw[pos]) && raw[pos] != 123u8 { pos = pos + 1u64 }
+    if pos == vs { return false }
+    let sel_var = tpl[vs..pos].clone()
+    if declared_var is .Some(dv) {
+        if dv != sel_var { return false }
+    }
+    let .Some(sel_param) = find_param(params, sel_var) else { return false }
+    if sel_param.value_type != .Int { return false }
+
+    // Reject multi-selector `.match $a $b`.
+    pos = skip_mf2_ws(raw, pos, n)
+    if pos < n && raw[pos] == 36u8 { return false }
+
+    // Parse variants: `<key> {{<body>}}`
+    let exacts: Vec<(i64, str)> = []
+    let cats: Vec<(str, str)> = []
+    let wild_body: Option<str> = .None
+
+    while pos < n {
+        pos = skip_mf2_ws(raw, pos, n)
+        if pos >= n { break }
+        let ks = pos
+        while pos < n && !is_space(raw[pos]) && raw[pos] != 123u8 { pos = pos + 1u64 }
+        if pos == ks { return false }
+        let key = tpl[ks..pos].clone()
+        pos = skip_mf2_ws(raw, pos, n)
+        if pos + 1u64 >= n || raw[pos] != 123u8 || raw[pos + 1u64] != 123u8 { return false }
+        let body_start = pos + 2u64
+        let body_end = find_mf2_double_close(raw, body_start, n)
+        if body_end >= n { return false }
+        let body = tpl[body_start..body_end].clone()
+
+        if key == "*" {
+            wild_body = .Some(move body)
+        } else if key == "zero" || key == "one" || key == "two" || key == "few" || key == "many" {
+            cats.push((move key, move body))
+        } else {
+            let parsed_num: Option<i64> = try std.text.parse_i64(key)
+            let .Some(ev) = parsed_num else { return false }
+            exacts.push((ev, move body))
+        }
+        pos = body_end + 2u64
+    }
+    let .Some(wb) = wild_body else { return false }
+
+    // Stage output so any unsupported branch body rolls back cleanly to fallback.
+    let staged = std.text.Builder.with_capacity(tpl.len() * 2u64 + 128u64)
+    let ind2 = "$indent    "
+    let ind3 = "$indent        "
+    let match_indent = if exacts.is_empty() { indent } else { ind2 }
+    let arm_indent = if exacts.is_empty() { ind2 } else { ind3 }
+
+    let ei = 0u64
+    while ei < exacts.len() {
+        staged.push_str(indent)
+        staged.push_str(if ei == 0u64 { "if " } else { "} else if " })
+        staged.push_str("args.${sel_param.field_ident} == ${exacts[ei].0}i64 {\n")
+        if !try_lower_mf2_pattern_into(exacts[ei].1, params, as_html, ind2, mut staged) { return false }
+        ei = ei + 1u64
+    }
+    if !exacts.is_empty() {
+        staged.push_str(indent)
+        staged.push_str("} else {\n")
+    }
+    if cats.is_empty() {
+        if !try_lower_mf2_pattern_into(wb, params, as_html, match_indent, mut staged) { return false }
+    } else {
+        staged.push_str(match_indent)
+        staged.push_str("match i18n.plural_cardinal_i64(loc, args.${sel_param.field_ident}) {\n")
+        let ci = 0u64
+        while ci < cats.len() {
+            let variant = match cats[ci].0 {
+                "zero" => ".Zero"
+                "one" => ".One"
+                "two" => ".Two"
+                "few" => ".Few"
+                "many" => ".Many"
+                _ => return false
+            }
+            staged.push_str(arm_indent)
+            staged.push_str("$variant => {\n")
+            if !try_lower_mf2_pattern_into(cats[ci].1, params, as_html, "$arm_indent    ", mut staged) { return false }
+            staged.push_str(arm_indent)
+            staged.push_str("}\n")
+            ci = ci + 1u64
+        }
+        staged.push_str(arm_indent)
+        staged.push_str("_ => {\n")
+        if !try_lower_mf2_pattern_into(wb, params, as_html, "$arm_indent    ", mut staged) { return false }
+        staged.push_str(arm_indent)
+        staged.push_str("}\n")
+        staged.push_str(match_indent)
+        staged.push_str("}\n")
+    }
+    if !exacts.is_empty() {
+        staged.push_str(indent)
+        staged.push_str("}\n")
+    }
+    out.push_str(staged.finish())
+    true
+}
+
+priv fn find_balanced_brace(raw: [u8], open_pos: u64, limit: u64) -> u64 {
+    let i = open_pos + 1u64
+    let depth = 1u64
+    while i < limit {
+        let b = raw[i]
+        if b == 92u8 && i + 1u64 < limit { i = i + 2u64; continue }
+        if b == 123u8 { depth = depth + 1u64 }
+        else if b == 125u8 {
+            if depth == 1u64 { return i }
+            depth = depth - 1u64
+        }
+        i = i + 1u64
+    }
+    limit
+}
+
+priv fn find_byte(raw: [u8], from: u64, limit: u64, target: u8) -> u64 {
+    let i = from
+    while i < limit {
+        if raw[i] == target { return i }
+        i = i + 1u64
+    }
+    limit
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn parse_simple_num_input(inner: str) -> Option<str> {
+    if !inner.starts_with("$") { return .None }
+    let raw: [u8] = inner
+    let n = raw.len()
+    let p = 1u64
+    while p < n && !is_space(raw[p]) && raw[p] != 58u8 { p = p + 1u64 }
+    if p == 1u64 { return .None }
+    let vname = inner[1u64..p].clone()
+    let rest = inner[p..n].trim()
+    if rest == ":number" || rest == ":integer" {
+        return .Some(move vname)
+    }
+    .None
+}
+
+priv fn find_mf2_double_close(raw: [u8], from: u64, limit: u64) -> u64 {
+    let i = from
+    let brace_depth = 0u64
+    while i < limit {
+        let b = raw[i]
+        if b == 92u8 && i + 1u64 < limit { i = i + 2u64; continue }
+        if b == 123u8 { brace_depth = brace_depth + 1u64; i = i + 1u64; continue }
+        if b == 125u8 {
+            if brace_depth == 0u64 && i + 1u64 < limit && raw[i + 1u64] == 125u8 {
+                return i
+            }
+            if brace_depth > 0u64 { brace_depth = brace_depth - 1u64 }
+            i = i + 1u64
+            continue
+        }
+        i = i + 1u64
+    }
+    limit
+}
+
+priv fn skip_mf2_ws(raw: [u8], from: u64, limit: u64) -> u64 {
+    let i = from
+    while i < limit && is_space(raw[i]) { i = i + 1u64 }
+    i
+}
+
+priv fn starts_ascii_at(raw: [u8], pos: u64, limit: u64, kw: str) -> bool {
+    let kb: [u8] = kw
+    if pos > limit || kb.len() > limit - pos { return false }
+    let i = 0u64
+    while i < kb.len() {
+        if raw[pos + i] != kb[i] { return false }
+        i = i + 1u64
+    }
+    true
+}

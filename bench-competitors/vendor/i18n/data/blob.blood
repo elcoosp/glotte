@@ -1,0 +1,169 @@
+/// Bounds-checked, zero-copy `BDAT` v1 binary CLDR v48 data pack reader (`BlobProvider`)
+/// backed by `std.bytes.Bytes` (`caps: []`, zero FFI, overflow-safe, fuzz-hardened).
+namespace i18n
+
+priv const BDAT_HEADER_SIZE: u64 = 64u64
+priv const BDAT_MIN_SECTION_COUNT: u64 = 12u64
+priv const BDAT_MID_SECTION_COUNT: u64 = 15u64
+priv const BDAT_MAX_SECTION_COUNT: u64 = 16u64
+priv const BDAT_VERSION: u16 = 1u16
+
+@derive(Copy, Eq, Show)
+priv struct BlobSection {
+    off: u32
+    len: u32
+    count: u32
+}
+
+@derive(Eq, Show)
+priv struct BlobHeader {
+    flags: u16
+    section_count: u8
+    ver_off: u32
+    ver_len: u32
+    sections: [BlobSection; 16]
+}
+
+/// Bounds-checked, zero-copy CLDR v48 binary data pack (`.bdat`) provider backed by
+/// `std.bytes.Bytes`. Validates magic, format version, section bounds, FNV-1a 64-bit
+/// integrity checksum, and string-pool UTF-8 up front in `BlobProvider.from_bytes`.
+pub struct BlobProvider {
+    priv data: std.bytes.Bytes
+    priv header: BlobHeader
+}
+
+impl Show for BlobProvider {
+    fn show(x: BlobProvider, mut s: str) {
+        let n = x.data.len()
+        s.push("BlobProvider($n bytes)")
+    }
+}
+
+priv const BDAT_REC_SIZES: [u8; 16] = [1u8, 16u8, 32u8, 32u8, 8u8, 48u8, 24u8, 24u8, 32u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8]
+
+/// Parses and validates a binary `.bdat` CLDR v48 pack with zero payload copying.
+/// Fails with `Error.InputTooLong` when `raw.len() > MAX_DATA_BLOB_BYTES` and
+/// `Error.InvalidDataBlob` on bad magic, version, checksum, bounds, or UTF-8.
+pub fn BlobProvider.from_bytes(move raw: std.bytes.Bytes) -> BlobProvider fails { Error } {
+    let total = raw.len()
+    if total > MAX_DATA_BLOB_BYTES { fail Error.InputTooLong { len: total, limit: MAX_DATA_BLOB_BYTES } }
+    if total < BDAT_HEADER_SIZE + BDAT_MIN_SECTION_COUNT * 16u64 {
+        fail Error.InvalidDataBlob { at: 0u64, detail: "truncated BDAT header or directory" }
+    }
+    let slice = raw.view_of()
+    if slice[0u64] != 66u8 || slice[1u64] != 68u8 || slice[2u64] != 65u8 || slice[3u64] != 84u8 {
+        fail Error.InvalidDataBlob { at: 0u64, detail: "invalid BDAT magic" }
+    }
+    if read_u16_le(slice, 4u64) != BDAT_VERSION {
+        fail Error.InvalidDataBlob { at: 4u64, detail: "unsupported BDAT version" }
+    }
+    let flags = read_u16_le(slice, 6u64)
+    if read_u32_le(slice, 8u64).to_u64() != total {
+        fail Error.InvalidDataBlob { at: 8u64, detail: "declared BDAT byte length mismatch" }
+    }
+    let sec_count = read_u32_le(slice, 12u64).to_u64()
+    if sec_count != BDAT_MIN_SECTION_COUNT && sec_count != BDAT_MID_SECTION_COUNT && sec_count != BDAT_MAX_SECTION_COUNT {
+        fail Error.InvalidDataBlob { at: 12u64, detail: "unexpected BDAT section count" }
+    }
+    let dir_end = BDAT_HEADER_SIZE + sec_count * 16u64
+    if total < dir_end { fail Error.InvalidDataBlob { at: 12u64, detail: "truncated BDAT section directory" } }
+    if blob_fnv1a_64(slice[24u64..total]) != read_u64_le(slice, 16u64) {
+        fail Error.InvalidDataBlob { at: 16u64, detail: "BDAT integrity checksum mismatch" }
+    }
+    let ver_off = read_u32_le(slice, 24u64).to_u64()
+    let ver_len = read_u32_le(slice, 28u64).to_u64()
+    let ri = 32u64
+    while ri < BDAT_HEADER_SIZE {
+        if slice[ri] != 0u8 { fail Error.InvalidDataBlob { at: ri, detail: "non-zero reserved BDAT header byte" } }
+        ri = ri + 1u64
+    }
+
+    let empty_sec = BlobSection { off: 0u32, len: 0u32, count: 0u32 }
+    let sections = [empty_sec; 16]
+    let i = 0u64
+    while i < sec_count {
+        let doff = BDAT_HEADER_SIZE + i * 16u64
+        let sid = read_u32_le(slice, doff).to_u64()
+        let soff = read_u32_le(slice, doff + 4u64).to_u64()
+        let slen = read_u32_le(slice, doff + 8u64).to_u64()
+        let scnt = read_u32_le(slice, doff + 12u64).to_u64()
+        if sid != i { fail Error.InvalidDataBlob { at: doff, detail: "out-of-order BDAT section id" } }
+        if soff < dir_end || soff > total || slen > total - soff {
+            fail Error.InvalidDataBlob { at: doff + 4u64, detail: "BDAT section out of bounds" }
+        }
+        let rsz = BDAT_REC_SIZES[i].to_u64()
+        if scnt > slen / rsz || scnt * rsz != slen {
+            fail Error.InvalidDataBlob { at: doff + 12u64, detail: "BDAT section record count mismatch" }
+        }
+        sections[i] = BlobSection { off: soff.to_u32(), len: slen.to_u32(), count: scnt.to_u32() }
+        i = i + 1u64
+    }
+
+    let pool = sections[0u64]
+    let pool_off = pool.off.to_u64()
+    let pool_len = pool.len.to_u64()
+    if (try std.bytes.validate_utf8(slice[pool_off..(pool_off + pool_len)])).is_err() {
+        fail Error.InvalidDataBlob { at: pool_off, detail: "BDAT string pool contains invalid UTF-8" }
+    }
+    if ver_off > pool_len || ver_len > pool_len - ver_off {
+        fail Error.InvalidDataBlob { at: 24u64, detail: "BDAT cldr_version ref out of bounds" }
+    }
+    let v_abs = pool_off + ver_off
+    let v_end = v_abs + ver_len
+    let splits_start = ver_off < pool_len && (slice[v_abs] & 0xC0u8) == 0x80u8
+    let splits_end = ver_off + ver_len < pool_len && (slice[v_end] & 0xC0u8) == 0x80u8
+    if splits_start || splits_end {
+        fail Error.InvalidDataBlob { at: 24u64, detail: "BDAT cldr_version ref splits UTF-8 codepoint" }
+    }
+
+    let header = BlobHeader { flags, section_count: sec_count.to_u8(), ver_off: ver_off.to_u32(), ver_len: ver_len.to_u32(), sections }
+    BlobProvider { data: move raw, header: move header }
+}
+
+/// Returns the CLDR release version string recorded inside this `.bdat` pack (e.g. `"48.2.3"`).
+pub fn BlobProvider.cldr_version(provider: BlobProvider) -> str {
+    blob_str(provider, provider.header.ver_off.to_u64(), provider.header.ver_len.to_u64()) ?? CLDR_VERSION
+}
+
+/// Returns the total byte length of the backing `.bdat` pack.
+pub fn BlobProvider.len_bytes(provider: BlobProvider) -> u64 {
+    provider.data.len()
+}
+
+/// Returns the entry count of section `section_id` (`0..16`), or `0` if out of range.
+pub fn BlobProvider.section_count(provider: BlobProvider, section_id: u32) -> u64 {
+    let idx = section_id.to_u64()
+    if idx < provider.header.section_count.to_u64() { provider.header.sections[idx].count.to_u64() } else { 0u64 }
+}
+
+/// Returns the profile flags bitmask stored in the `.bdat` header (`1=core`, `2=full`, `4=subset`).
+pub fn BlobProvider.profile_flags(provider: BlobProvider) -> u16 {
+    provider.header.flags
+}
+
+priv fn blob_fnv1a_64(bytes: [u8]) -> u64 {
+    let h: u64 = 0xCBF29CE484222325u64
+    let i = 0u64
+    while i < bytes.len() {
+        h = (h ^ bytes[i].to_u64()).wrapping_mul(0x00000100000001B3u64)
+        i = i + 1u64
+    }
+    h
+}
+
+priv fn blob_str(provider: BlobProvider, off: u64, len: u64) -> Option<str> {
+    let pool = provider.header.sections[0u64]
+    let plen = pool.len.to_u64()
+    if off > plen || len > plen - off {
+        return .None
+    }
+    let abs_off = pool.off.to_u64() + off
+    (try provider.data.to_str_range(abs_off, abs_off + len)).ok()
+}
+
+priv fn blob_sec_view(provider: BlobProvider, sec_idx: u64) -> ([u8], u64) {
+    let sec = provider.header.sections[sec_idx]
+    let off = sec.off.to_u64()
+    let len = sec.len.to_u64()
+    (provider.data.view_range(off, off + len), sec.count.to_u64())
+}

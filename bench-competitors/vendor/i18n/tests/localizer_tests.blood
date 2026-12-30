@@ -1,0 +1,460 @@
+/// Unit and `@budget(max_heap_allocs: 0)` zero-allocation tests for `service i18n.Localizer`,
+/// built-in layers (`Catalog`, `Static`, `Keys`, `Pseudo`), and `pseudolocalize` / `pseudolocalize_parts`.
+namespace i18n
+
+priv fn render_banner(key: str, args: [ArgEntry]) -> str needs { Localizer } fails { Error } {
+    let dir = Localizer.direction().as_str()
+    let text = Localizer.t(key, args)?
+    "[$dir] $text"
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_localizer_catalog_into(
+    args: [ArgEntry],
+    date: std.time.Date,
+    time: std.time.TimeOfDay,
+    items: [str],
+    mut buf: std.bytes.Bytes,
+) -> u64 needs { Localizer } {
+    let total = 0u64
+    buf.clear()
+    if (try Localizer.t_into("save", args, mut buf)).is_ok() {
+        total = total + buf.len()
+    }
+    buf.clear()
+    if (try Localizer.html_into("save", args, mut buf)).is_ok() {
+        total = total + buf.len()
+    }
+    buf.clear()
+    Localizer.bytes_into(2_500_000u64, mut buf)
+    total = total + buf.len()
+    buf.clear()
+    Localizer.date_into(date, .Long, mut buf)
+    total = total + buf.len()
+    buf.clear()
+    Localizer.time_into(time, .Short, .Auto, mut buf)
+    total = total + buf.len()
+    buf.clear()
+    Localizer.datetime_into(std.time.DateTime { date, time }, .Medium, .Short, mut buf)
+    total = total + buf.len()
+    buf.clear()
+    Localizer.relative_into(-1i64, .Day, .Auto, mut buf)
+    total = total + buf.len()
+    buf.clear()
+    Localizer.list_into(items, .Conjunction, mut buf)
+    total = total + buf.len()
+    total
+}
+
+test "Localizer.Catalog handles lookups, fallbacks, formatting ops, and zero-alloc *_into" {
+    let en = Locale.parse("en-US")?
+    let de = Locale.parse("de")?
+    let de_at = Locale.parse("de-AT")?
+    let ar = Locale.parse("ar-SA")?
+
+    let cat = Catalog.from_json(en, en, r#"{"save": "Save {#bold}{$n :number}{/bold} files", "hi": "Hello {$name}"}"#)?
+    cat.merge_json(de, r#"{"save": "{#bold}{$n :number}{/bold} Dateien speichern", "hi": "Hallo {$name}"}"#)?
+    cat.merge_json(ar, r#"{"save": "حفظ {#bold}{$n :number}{/bold} ملفات"}"#)?
+    let compiled = cat.compile()?
+
+    let args = [arg_i64("n", 1234i64), arg_str("name", "Ada")]
+    let d = std.time.date(2026i32, 12u8, 26u8)?
+    let tod = std.time.TimeOfDay { hour: 14u8, minute: 5u8, second: 0u8, nano: 0u32 }
+    let dt = std.time.DateTime { date: d, time: tod }
+    let price = decimal.Decimal.parse("19.99")?
+
+    provide { Localizer.Catalog(de, compiled) } {
+        assert Localizer.locale() == de
+        assert Localizer.direction() == .Ltr
+        assert !Localizer.is_rtl()
+        assert render_banner("hi", args)? == "[ltr] Hallo Ada"
+        assert Localizer.t("save", args)? == "1.234 Dateien speichern"
+        assert Localizer.t_or_key("missing.key", args) == "missing.key"
+        assert (try Localizer.t("missing.key", args)).is_err()
+        assert Localizer.html("save", args)?.as_str() == "<strong>1.234</strong> Dateien speichern"
+        assert Localizer.parts("save", args)?.len() == 4u64
+
+        assert Localizer.number(price, NumberOptions.fixed(2u8)) == "19,99"
+        assert Localizer.int(-1234i64) == "-1.234"
+        assert Localizer.uint(9876u64) == "9.876"
+        assert Localizer.percent(78i64) == "78\u{00A0}%"
+        assert Localizer.compact(1_200_000i64) == "1,2\u{00A0}Mio."
+        assert Localizer.currency(price, .EUR, CurrencyOptions.default()) == "19,99\u{00A0}€"
+        assert Localizer.currency_minor(1999i64, .EUR, CurrencyOptions.default()) == "19,99\u{00A0}€"
+        assert Localizer.bytes(2_500_000u64) == "2,5\u{00A0}MB"
+        assert Localizer.date(d, .Long) == "26. Dezember 2026"
+        assert Localizer.time(tod, .Short, .Auto) == "14:05"
+        assert Localizer.datetime(dt, .Short, .Short) == "26.12.2026, 14:05"
+        assert Localizer.relative(-1i64, .Day, .Auto) == "gestern"
+        assert Localizer.list(["A", "B", "C"], .Conjunction) == "A, B und C"
+        assert Localizer.endonym() == "Deutsch"
+        assert Localizer.language_name(Locale.parse("ja")?) == "Japanisch"
+        assert Localizer.currency_name(.USD) == "US-Dollar"
+        assert Localizer.region_name("US") == .Some("Vereinigte Staaten")
+        assert Localizer.parse_decimal("1.234,56")? == decimal.Decimal.parse("1234.56")?
+
+        let buf = std.bytes.Bytes.with_capacity(256u64)
+        let items = ["A", "B", "C"]
+        let total = budget_localizer_catalog_into(args, d, tod, items, mut buf)
+        assert total > 0u64
+    }
+
+    // Fallback for unregistered de-AT and RTL ar-SA.
+    provide { Localizer.Catalog(de_at, compiled) } {
+        assert Localizer.t("save", args)? == "1.234 Dateien speichern"
+    }
+    provide { Localizer.Catalog(ar, compiled) } {
+        assert Localizer.direction() == .Rtl
+        assert Localizer.is_rtl()
+        assert render_banner("save", args)? == "[rtl] حفظ ١٬٢٣٤ ملفات"
+    }
+    provide { Localizer.Catalog(Locale.parse("ar-SA-u-nu-latn")?, compiled) } {
+        assert render_banner("save", args)? == "[rtl] حفظ 1,234 ملفات"
+    }
+}
+
+test "Localizer.Static and Localizer.Keys support formatting and XSS-safe key diagnostics" {
+    let en = Locale.parse("en-US")?
+    let he = Locale.parse("he-IL")?
+
+    provide { Localizer.Static(he) } {
+        assert Localizer.locale() == he
+        assert Localizer.direction() == .Rtl
+        assert Localizer.is_rtl()
+        assert Localizer.t_or_key("nav.save", []) == "nav.save"
+        assert (try Localizer.t("nav.save", [])).is_err()
+        assert (try Localizer.html("nav.save", [])).is_err()
+        assert (try Localizer.parts("nav.save", [])).is_err()
+        assert Localizer.int(42i64) == "42"
+        assert Localizer.list(["א", "ב", "ג"], .Conjunction) == "א, ב וג"
+    }
+
+    provide { Localizer.Keys(en) } {
+        assert Localizer.t("nav.save", [])? == "[nav.save]"
+        assert Localizer.t_or_key("nav.save", []) == "[nav.save]"
+        assert Localizer.parts("nav.save", [])? == [MessagePart.Text("[nav.save]")]
+
+        let out = std.bytes.Bytes.with_capacity(64u64)
+        Localizer.t_into("nav.save", [], mut out)?
+        assert (try out.to_str()).ok() == .Some("[nav.save]")
+
+        // HTML escaping protects against keys containing HTML metacharacters.
+        assert Localizer.html("<script>x&y</script>", [])?.as_str() == "[&lt;script&gt;x&amp;y&lt;/script&gt;]"
+        out.clear()
+        Localizer.html_into("<b>k</b>", [], mut out)?
+        assert (try out.to_str()).ok() == .Some("[&lt;b&gt;k&lt;/b&gt;]")
+    }
+}
+
+test "pseudolocalize and pseudolocalize_parts preserve placeholders, escapes, and markup" {
+    // EnXa: accented letters + ~35% expansion + outer [!!  !!], preserving escapes/placeholders/tags.
+    let enxa = pseudolocalize(.EnXa, r#"Save {n} files \{ok\} \\ <b>123</b>"#)
+    assert enxa.starts_with("[!! ")
+    assert enxa.ends_with(" !!]")
+    assert enxa.contains("{n}")
+    assert enxa.contains(r#"\{øķ\}"#)
+    assert enxa.contains(r#"\\"#)
+    assert enxa.contains("<b>")
+    assert enxa.contains("</b>")
+    assert enxa.contains("123")
+    assert enxa.contains("Šàṽé")
+    assert enxa.contains("ƒîļéš")
+    assert enxa.contains(" ~")
+
+    // ArXb: token sequence + scalar reversal, preserving placeholders/tags/escapes, zero term hazards.
+    assert pseudolocalize(.ArXb, "Save {n} files") == "[!! selif {n} evaS !!]"
+    let arxb_utf8 = pseudolocalize(.ArXb, r#"Café {x} \{y\} <i>ab</i>"#)
+    assert arxb_utf8 == r#"[!! </i>ba<i> \}y\{ {x} éfaC !!]"#
+    let raw_bytes: [u8] = arxb_utf8
+    let bi = 0u64
+    while bi < raw_bytes.len() {
+        assert std.text.term_hazard_at(raw_bytes, bi).is_none()
+        bi = bi + 1u64
+    }
+
+    // pseudolocalize_parts(.EnXa): wraps outer message once so plain text matches pseudolocalize(.EnXa).
+    let parts = [
+        MessagePart.Text("Save "),
+        MessagePart.OpenTag { name: "bold", attrs: [] },
+        MessagePart.Text("1 file"),
+        MessagePart.CloseTag { name: "bold" },
+    ]
+    let p_enxa = pseudolocalize_parts(.EnXa, parts)
+    assert parts_to_plain_text(p_enxa.view_of()) == pseudolocalize(.EnXa, parts_to_plain_text(parts))
+    assert parts_to_html(p_enxa.view_of()).as_str().contains("<strong>1 ƒîļé</strong>")
+
+    // pseudolocalize_parts(.ArXb): keeps OpenTag/CloseTag pairs properly nested around mirrored inner content.
+    let nested_parts = [
+        MessagePart.Text("Read "),
+        MessagePart.OpenTag { name: "bold", attrs: [] },
+        MessagePart.Text("the "),
+        MessagePart.OpenTag {
+            name: "link"
+            attrs: [TagAttr { name: "href", value: "https://blood-lang.org" }]
+        },
+        MessagePart.Text("docs"),
+        MessagePart.CloseTag { name: "link" },
+        MessagePart.CloseTag { name: "bold" },
+        MessagePart.StandaloneTag { name: "br", attrs: [] },
+        MessagePart.Text("now!"),
+    ]
+    let p_arxb = pseudolocalize_parts(.ArXb, nested_parts)
+    assert parts_to_plain_text(p_arxb.view_of()) == "[!! !wonscod eht daeR !!]"
+    let arxb_html = parts_to_html(p_arxb.view_of()).as_str().to_owned()
+    assert arxb_html == "[!! !won<br><strong><a href=\"https://blood-lang.org\">scod</a> eht</strong> daeR !!]"
+}
+
+test "Localizer.Pseudo stacks over Localizer.Catalog for en-XA and ar-XB with XSS safety" {
+    let en = Locale.parse("en-US")?
+    let cat = Catalog.from_json(en, en, r#"{
+        "cta": "Read {#bold}{#link href=$url target=_blank}the docs{/link}{/bold} ({$n :number})",
+        "xss": "{#script}alert(1){/script}{#link href=$bad}{$name}{/link}"
+    }"#)?
+    let compiled = cat.compile()?
+    let args = [
+        arg_str("url", "https://blood-lang.org/guide"),
+        arg_i64("n", 42i64),
+        arg_str("bad", "javascript:alert(1)"),
+        arg_str("name", "<img src=x>"),
+    ]
+
+    provide { Localizer.Catalog(en, compiled), Localizer.Pseudo(.EnXa) } {
+        assert Localizer.locale().to_bcp47() == "en-XA"
+        assert Localizer.direction() == .Ltr
+        assert !Localizer.is_rtl()
+        let out_t = Localizer.t("cta", args)?
+        assert out_t.starts_with("[!! ") && out_t.ends_with(" !!]") && out_t.contains("42")
+        let h = Localizer.html("cta", args)?.as_str().to_owned()
+        assert h.starts_with("[!! ") && h.ends_with(" !!]")
+        assert h.contains("<strong><a href=\"https://blood-lang.org/guide\" target=\"_blank\" rel=\"noopener noreferrer\">")
+        let xss_h = Localizer.html("xss", args)?.as_str().to_owned()
+        assert !xss_h.contains("javascript:")
+        assert !xss_h.contains("<script>")
+        assert xss_h.contains("&lt;img src=x&gt;")
+        assert Localizer.int(1234i64) == "1,234"
+    }
+
+    provide { Localizer.Catalog(en, compiled), Localizer.Pseudo(.ArXb) } {
+        assert Localizer.locale().to_bcp47() == "ar-XB"
+        assert Localizer.direction() == .Rtl
+        assert Localizer.is_rtl()
+        let h = Localizer.html("cta", args)?.as_str().to_owned()
+        assert h == "[!! )24( <strong><a href=\"https://blood-lang.org/guide\" target=\"_blank\" rel=\"noopener noreferrer\">scod eht</a></strong> daeR !!]"
+        let out_buf = std.bytes.Bytes.with_capacity(128u64)
+        Localizer.t_into("cta", args, mut out_buf)?
+        assert (try out_buf.to_str()).ok() == .Some("[!! )24( scod eht daeR !!]")
+    }
+}
+
+test "AuditReport.to_json and AuditReport.to_sarif emit valid RFC 8259 JSON and SARIF 2.1.0" {
+    let en = Locale.parse("en")?
+    let pl = Locale.parse("pl")?
+    let cat = Catalog.new(en)
+    cat.add_locale(en, [
+        ("files", "{count, plural, one {# file} other {# files}}"),
+        ("quoted", "Say \"hi\" \\ test"),
+    ])
+    cat.add_locale(pl, [
+        ("files", "{count, plural, one {# plik} other {# plików}}"),
+        ("quoted", "Powiedz \"cześć\" \u{202E} \\"),
+    ])
+    let audit = CatalogAudit.new(AuditOptions { check_plural_branches: true, ..AuditOptions.default() })
+    let report = audit.verify(cat)
+    assert report.issues.len() == 2u64
+
+    // Parse and verify JSON output via std.json.Cursor.
+    let json_out = report.to_json()
+    let json_bytes: [u8] = json_out
+    let jcur = std.json.Cursor.new(json_bytes)
+    assert jcur.kind()? == .Object
+    assert jcur.field("checked_locales")?.as_u64()? == 2u64
+    assert jcur.field("base_keys")?.as_u64()? == 2u64
+    assert jcur.field("clean")?.as_bool()? == false
+    assert jcur.field("issue_count")?.as_u64()? == 2u64
+    let issues_cur = jcur.field("issues")?
+    assert issues_cur.kind()? == .Array
+    let iss0 = issues_cur.index(0u64)?
+    assert iss0.field("locale")?.as_str()? == "pl"
+    assert iss0.field("key")?.as_str()? == "files"
+    assert iss0.field("kind")?.as_str()? == "MissingPluralBranch"
+    assert iss0.field("rule_id")?.as_str()? == "i18n/missing-plural-branch"
+    assert iss0.field("level")?.as_str()? == "error"
+    let iss1 = issues_cur.index(1u64)?
+    assert iss1.field("kind")?.as_str()? == "TerminalHazard"
+    assert iss1.field("rule_id")?.as_str()? == "i18n/terminal-hazard"
+    assert iss1.field("detail")?.as_str()?.contains("U+202E")
+
+    // Parse and verify SARIF 2.1.0 output via std.json.Cursor.
+    let sarif_out = report.to_sarif()
+    let sarif_bytes: [u8] = sarif_out
+    let scur = std.json.Cursor.new(sarif_bytes)
+    assert scur.kind()? == .Object
+    assert scur.field("version")?.as_str()? == "2.1.0"
+    assert scur.field("$$schema")?.as_str()? == "https://json.schemastore.org/sarif-2.1.0.json"
+    let run0 = scur.field("runs")?.index(0u64)?
+    let driver = run0.field("tool")?.field("driver")?
+    assert driver.field("name")?.as_str()? == "blood-i18n CatalogAudit"
+    assert driver.field("version")?.as_str()? == VERSION
+    let rules = driver.field("rules")?
+    assert rules.index(0u64)?.field("id")?.as_str()? == "i18n/missing-key"
+    assert rules.index(10u64)?.field("id")?.as_str()? == "i18n/excessive-expansion"
+    let res0 = run0.field("results")?.index(0u64)?
+    assert res0.field("ruleId")?.as_str()? == "i18n/missing-plural-branch"
+    assert res0.field("level")?.as_str()? == "error"
+    assert res0.field("locations")?.index(0u64)?.field("logicalLocations")?.index(0u64)?.field("fullyQualifiedName")?.as_str()? == "pl:files"
+    assert res0.field("properties")?.field("locale")?.as_str()? == "pl"
+    assert res0.field("properties")?.field("kind")?.as_str()? == "MissingPluralBranch"
+}
+
+priv fn verify_localizer_formatting_defaults(
+    price: decimal.Decimal,
+    r1: decimal.Decimal,
+    r2: decimal.Decimal,
+    d: std.time.Date,
+    tod: std.time.TimeOfDay,
+    dt: std.time.DateTime,
+    dur: DurationFields,
+) needs { Localizer } {
+    assert Localizer.number(price) == Localizer.number(price, NumberOptions {})
+    assert Localizer.currency(price, .EUR) == Localizer.currency(price, .EUR, CurrencyOptions {})
+    assert Localizer.currency_minor(1999i64, .EUR) == Localizer.currency_minor(1999i64, .EUR, CurrencyOptions {})
+    assert Localizer.date(d) == Localizer.date(d, .Medium)
+    assert Localizer.time(tod) == Localizer.time(tod, .Short, .Auto)
+    assert Localizer.time(tod, .Medium) == Localizer.time(tod, .Medium, .Auto)
+    assert Localizer.datetime(dt) == Localizer.datetime(dt, .Medium, .Short)
+    assert Localizer.datetime(dt, .Long) == Localizer.datetime(dt, .Long, .Short)
+    assert Localizer.relative(-1i64, .Day) == Localizer.relative(-1i64, .Day, .Auto)
+    assert Localizer.list(["A", "B", "C"]) == Localizer.list(["A", "B", "C"], .Conjunction)
+    assert localizer_measure(price, .Length(.Kilometer))
+        == localizer_measure(price, .Length(.Kilometer), MeasureOptions {})
+    assert localizer_duration(dur) == localizer_duration(dur, .Long)
+    assert localizer_number_range(r1, r2) == localizer_number_range(r1, r2, NumberOptions {})
+    assert localizer_currency_range(r1, r2, .EUR)
+        == localizer_currency_range(r1, r2, .EUR, CurrencyOptions {})
+    assert localizer_collator().compare("ä", "z")
+        == localizer_collator(CollatorOptions {}).compare("ä", "z")
+}
+
+priv fn verify_translator_defaults(
+    tr: Translator,
+    price: decimal.Decimal,
+    r1: decimal.Decimal,
+    r2: decimal.Decimal,
+    d: std.time.Date,
+    tod: std.time.TimeOfDay,
+    dt: std.time.DateTime,
+    dur: DurationFields,
+) fails { Error } {
+    assert tr.t("nav.home")? == tr.t("nav.home", [])?
+    assert tr.t_or_key("nav.home") == tr.t_or_key("nav.home", [])
+    assert tr.t_or_key("missing.key") == "missing.key"
+    assert tr.html("rich")?.as_str() == tr.html("rich", [])?.as_str()
+    assert tr.parts("rich")? == tr.parts("rich", [])?
+    assert tr.number(price) == tr.number(price, NumberOptions {})
+    assert tr.currency(price, .EUR) == tr.currency(price, .EUR, CurrencyOptions {})
+    assert tr.currency_minor(1999i64, .EUR) == tr.currency_minor(1999i64, .EUR, CurrencyOptions {})
+    assert tr.date(d) == tr.date(d, .Medium)
+    assert tr.time(tod) == tr.time(tod, .Short, .Auto)
+    assert tr.time(tod, .Medium) == tr.time(tod, .Medium, .Auto)
+    assert tr.datetime(dt) == tr.datetime(dt, .Medium, .Short)
+    assert tr.datetime(dt, .Long) == tr.datetime(dt, .Long, .Short)
+    assert tr.relative(-1i64, .Day) == tr.relative(-1i64, .Day, .Auto)
+    assert tr.list(["A", "B", "C"]) == tr.list(["A", "B", "C"], .Conjunction)
+    assert tr.measure(price, .Length(.Kilometer))
+        == tr.measure(price, .Length(.Kilometer), MeasureOptions {})
+    assert tr.duration(dur) == tr.duration(dur, .Long)
+    assert tr.number_range(r1, r2) == tr.number_range(r1, r2, NumberOptions {})
+    assert tr.currency_range(r1, r2, .EUR) == tr.currency_range(r1, r2, .EUR, CurrencyOptions {})
+    assert tr.collator().compare("ä", "z") == tr.collator(CollatorOptions {}).compare("ä", "z")
+}
+
+test "Localizer, localizer_* helpers, and Translator trailing defaults match explicit calls across all 7 layers" {
+    let en = Locale.parse("en-US")?
+    let de = Locale.parse("de-DE")?
+    let cat = Catalog.from_json(
+        en,
+        en,
+        r#"{"nav": {"home": "Home"}, "rich": "Read {#bold}docs{/bold}"}"#,
+    )?
+    cat.merge_json(
+        de,
+        r#"{"nav": {"home": "Startseite"}, "rich": "{#bold}Doku{/bold} lesen"}"#,
+    )?
+    let compiled = cat.compile()?
+
+    let price = decimal.Decimal.parse("19.99")?
+    let r1 = decimal.Decimal.parse("10")?
+    let r2 = decimal.Decimal.parse("25")?
+    let d = std.time.date(2026i32, 12u8, 26u8)?
+    let tod = std.time.TimeOfDay { hour: 14u8, minute: 5u8, second: 9u8, nano: 0u32 }
+    let dt = std.time.DateTime { date: d, time: tod }
+    let dur = DurationFields { hours: 2i64, minutes: 30i64 }
+
+    // 1. Translator trailing defaults (both raw Catalog and CompiledCatalog).
+    verify_translator_defaults(Translator.new(de, cat), price, r1, r2, d, tod, dt, dur)?
+    verify_translator_defaults(Translator.from_compiled(de, compiled), price, r1, r2, d, tod, dt, dur)?
+
+    // 2. Localizer.Catalog
+    provide { Localizer.Catalog(de, compiled) } {
+        assert Localizer.t("nav.home")? == "Startseite"
+        assert Localizer.t_or_key("nav.home") == "Startseite"
+        assert Localizer.t_or_key("missing.key") == "missing.key"
+        assert Localizer.html("rich")?.as_str() == "<strong>Doku</strong> lesen"
+        assert Localizer.parts("rich")? == Localizer.parts("rich", [])?
+        verify_localizer_formatting_defaults(price, r1, r2, d, tod, dt, dur)
+    }
+
+    // 3. Localizer.CatalogWithProviders
+    provide { DataProvider.Baked, Mf2Functions.Empty, Localizer.CatalogWithProviders(de, compiled) } {
+        assert Localizer.t("nav.home")? == "Startseite"
+        assert Localizer.t_or_key("nav.home") == "Startseite"
+        assert Localizer.html("rich")?.as_str() == "<strong>Doku</strong> lesen"
+        assert Localizer.parts("rich")? == Localizer.parts("rich", [])?
+        verify_localizer_formatting_defaults(price, r1, r2, d, tod, dt, dur)
+    }
+
+    // 4. Localizer.CatalogWithFunctions
+    provide { Mf2Functions.Empty, Localizer.CatalogWithFunctions(de, compiled) } {
+        assert Localizer.t("nav.home")? == "Startseite"
+        assert Localizer.t_or_key("nav.home") == "Startseite"
+        assert Localizer.html("rich")?.as_str() == "<strong>Doku</strong> lesen"
+        assert Localizer.parts("rich")? == Localizer.parts("rich", [])?
+        verify_localizer_formatting_defaults(price, r1, r2, d, tod, dt, dur)
+    }
+
+    // 5. Localizer.Static
+    provide { Localizer.Static(de) } {
+        assert Localizer.t_or_key("nav.home") == "nav.home"
+        assert (try Localizer.t("nav.home")).is_err()
+        assert (try Localizer.html("rich")).is_err()
+        assert (try Localizer.parts("rich")).is_err()
+        verify_localizer_formatting_defaults(price, r1, r2, d, tod, dt, dur)
+    }
+
+    // 6. Localizer.StaticWithData
+    provide { DataProvider.Baked, Localizer.StaticWithData(de) } {
+        assert Localizer.t_or_key("nav.home") == "nav.home"
+        assert (try Localizer.t("nav.home")).is_err()
+        assert (try Localizer.html("rich")).is_err()
+        assert (try Localizer.parts("rich")).is_err()
+        verify_localizer_formatting_defaults(price, r1, r2, d, tod, dt, dur)
+    }
+
+    // 7. Localizer.Keys
+    provide { Localizer.Keys(de) } {
+        assert Localizer.t("nav.home")? == "[nav.home]"
+        assert Localizer.t_or_key("nav.home") == "[nav.home]"
+        assert Localizer.html("rich")?.as_str() == "[rich]"
+        assert Localizer.parts("rich")? == [MessagePart.Text("[rich]")]
+        verify_localizer_formatting_defaults(price, r1, r2, d, tod, dt, dur)
+    }
+
+    // 8. Localizer.Pseudo
+    provide { Localizer.Catalog(en, compiled), Localizer.Pseudo(.EnXa) } {
+        assert Localizer.t("nav.home")? == Localizer.t("nav.home", [])?
+        assert Localizer.t_or_key("nav.home") == Localizer.t_or_key("nav.home", [])
+        assert Localizer.html("rich")?.as_str() == Localizer.html("rich", [])?.as_str()
+        assert Localizer.parts("rich")? == Localizer.parts("rich", [])?
+        verify_localizer_formatting_defaults(price, r1, r2, d, tod, dt, dur)
+    }
+}

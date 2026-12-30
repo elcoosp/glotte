@@ -1,0 +1,126 @@
+/// Unit tests for ISO 4217 currency metadata, default currencies, exact decimal/minor formatting,
+/// and Standard vs Accounting styles.
+namespace i18n
+
+test "ISO 4217 currency parsing, minor units, and default locale mapping" {
+    assert CurrencyCode.parse("usd")? == .USD
+    assert CurrencyCode.parse("EUR")? == .EUR
+    assert CurrencyCode.parse("Jpy")? == .JPY
+    assert CurrencyCode.JPY.as_str() == "JPY"
+    assert (try CurrencyCode.parse("XX")).is_err()
+    assert (try CurrencyCode.parse("ZZZ")).is_err()
+
+    // Verify 0, 2, and 3 minor unit classes.
+    for c0 in [CurrencyCode.JPY, .KRW, .VND] {
+        assert currency_meta(c0).minor_units == 0u8
+    }
+    for c2 in [
+        CurrencyCode.USD, .EUR, .GBP, .CNY, .INR, .BRL, .PLN,
+        .RUB, .TRY, .IDR, .CAD, .AUD, .CHF, .MXN,
+    ] {
+        assert currency_meta(c2).minor_units == 2u8
+    }
+    for c3 in [CurrencyCode.KWD, .BHD] {
+        assert currency_meta(c3).minor_units == 3u8
+    }
+
+    assert default_currency(Locale.parse("en-US")?) == .USD
+    assert default_currency(Locale.parse("en-GB")?) == .GBP
+    assert default_currency(Locale.parse("de-DE")?) == .EUR
+    assert default_currency(Locale.parse("ja-JP")?) == .JPY
+    assert default_currency(Locale.parse("hi-IN")?) == .INR
+    assert default_currency(Locale.parse("pt-BR")?) == .BRL
+    assert default_currency(Locale.parse("pl-PL")?) == .PLN
+    assert default_currency(Locale.parse("ru-RU")?) == .RUB
+    assert default_currency(Locale.parse("tr-TR")?) == .TRY
+    assert default_currency(Locale.parse("id-ID")?) == .IDR
+    assert default_currency(Locale.parse("de-CH")?) == .CHF
+}
+
+test "exact currency formatting matches CLDR placement, grouping, and spacing" {
+    let opts = CurrencyOptions.default()
+    let p1999 = decimal.Decimal.parse("19.99")?
+
+    assert format_currency(Locale.parse("en-US")?, p1999, .USD, opts) == "$19.99"
+    assert format_currency(Locale.parse("de-DE")?, p1999, .EUR, opts) == "19,99\u{00A0}€"
+    assert format_currency(Locale.parse("fr-FR")?, p1999, .EUR, opts) == "19,99\u{00A0}€"
+    assert format_currency(Locale.parse("ja-JP")?, decimal.Decimal.from_i64(1500i64), .JPY, opts) == "¥1,500"
+    assert format_currency(Locale.parse("hi-IN")?, decimal.Decimal.parse("123456.00")?, .INR, opts) == "₹1,23,456.00"
+    assert format_currency(Locale.parse("pt-BR")?, p1999, .BRL, opts) == "R$\u{00A0}19,99"
+    assert format_currency(Locale.parse("pt-PT")?, p1999, .EUR, opts) == "19,99\u{00A0}€"
+    assert format_currency(Locale.parse("pl-PL")?, p1999, .PLN, opts) == "19,99\u{00A0}zł"
+    assert format_currency(Locale.parse("tr-TR")?, p1999, .TRY, opts) == "₺19,99"
+
+    // IDR defaults to ISO 4217 2 minor units and supports 0-decimal retail override.
+    let id_loc = Locale.parse("id-ID")?
+    let idr_val = decimal.Decimal.from_i64(19990i64)
+    assert format_currency(id_loc, idr_val, .IDR, opts) == "Rp19.990,00"
+    let idr_zero = CurrencyOptions { fraction_digits: .Some(0u8), ..opts }
+    assert format_currency(id_loc, idr_val, .IDR, idr_zero) == "Rp19.990"
+
+    // 3 minor units (KWD).
+    assert format_currency_minor(Locale.parse("en-US")?, 12345i64, .KWD, opts) == "KD12.345"
+    assert format_currency_minor(Locale.parse("en-US")?, 1999i64, .USD, opts) == "$19.99"
+    assert format_currency_minor(Locale.parse("ja-JP")?, 1500i64, .JPY, opts) == "¥1,500"
+    // i64.MIN minor-unit formatting does not trap.
+    let min_str = format_currency_minor(Locale.parse("en-US")?, std.i64.MIN, .USD, opts)
+    assert min_str.starts_with("-$")
+}
+
+test "currency Standard vs Accounting negatives and Symbol vs Code display" {
+    let en = Locale.parse("en-US")?
+    let fr = Locale.parse("fr-FR")?
+    let de = Locale.parse("de-DE")?
+    let neg = decimal.Decimal.parse("-19.99")?
+
+    let std_opts = CurrencyOptions { style: .Standard, display: .NarrowSymbol, ..CurrencyOptions.default() }
+    let acc_opts = CurrencyOptions { style: .Accounting, display: .NarrowSymbol, ..CurrencyOptions.default() }
+
+    assert format_currency(en, neg, .USD, std_opts) == "-$19.99"
+    assert format_currency(en, neg, .USD, acc_opts) == "($19.99)"
+    assert format_currency(fr, neg, .EUR, std_opts) == "-19,99\u{00A0}€"
+    assert format_currency(fr, neg, .EUR, acc_opts) == "(19,99\u{00A0}€)"
+    assert format_currency(de, neg, .EUR, acc_opts) == "-19,99\u{00A0}€"
+
+    // Symbol disambiguates foreign currency (`US$` in France) vs home (`$` in US).
+    let sym_opts = CurrencyOptions { display: .Symbol, ..CurrencyOptions.default() }
+    let code_opts = CurrencyOptions { display: .Code, ..CurrencyOptions.default() }
+    assert format_currency(en, decimal.Decimal.parse("19.99")?, .USD, sym_opts) == "$19.99"
+    assert format_currency(fr, decimal.Decimal.parse("19.99")?, .USD, sym_opts) == "19,99\u{00A0}US$"
+    assert format_currency(en, decimal.Decimal.parse("19.99")?, .USD, code_opts) == "USD\u{00A0}19.99"
+    assert format_currency(de, decimal.Decimal.parse("19.99")?, .EUR, code_opts) == "19,99\u{00A0}EUR"
+
+    // CLDR / ICU 78.3 Accounting style parity: parenthesized vs signed across locales.
+    assert format_currency(Locale.parse("pl-PL")?, neg, .PLN, acc_opts) == "(19,99\u{00A0}zł)"
+    assert format_currency(Locale.parse("ro-RO")?, neg, .RON, acc_opts) == "(19,99\u{00A0}lei)"
+    let acc_code = CurrencyOptions { style: .Accounting, display: .Code, ..CurrencyOptions.default() }
+    assert format_currency(Locale.parse("ro-RO")?, neg, .RON, acc_code) == "(19,99\u{00A0}RON)"
+    assert format_currency(Locale.parse("nl-NL")?, neg, .EUR, acc_opts) == "(€\u{00A0}19,99)"
+    assert format_currency(Locale.parse("pt-PT")?, neg, .EUR, acc_opts) == "(19,99\u{00A0}€)"
+    assert format_currency(Locale.parse("ja-JP")?, decimal.Decimal.from_i64(-1500i64), .JPY, acc_opts) == "(¥1,500)"
+    assert format_currency(Locale.parse("zh-CN")?, neg, .CNY, acc_opts) == "(¥19.99)"
+    assert format_currency(Locale.parse("ko-KR")?, decimal.Decimal.from_i64(-1500i64), .KRW, acc_opts) == "(₩1,500)"
+    assert format_currency(Locale.parse("th-TH")?, neg, .THB, acc_opts) == "(฿19.99)"
+
+    // Signed accounting locales (including pt-BR, es-MX, es-CO, es-PE, hi-IN, tr-TR, id-ID, vi-VN, de-CH).
+    assert format_currency(Locale.parse("pt-BR")?, neg, .BRL, acc_opts) == "-R$\u{00A0}19,99"
+    assert format_currency(Locale.parse("es-MX")?, neg, .MXN, acc_opts) == "-$19.99"
+    assert format_currency(Locale.parse("es-GT")?, neg, .USD, acc_opts) == "-$19.99"
+    assert format_currency(Locale.parse("es-DO")?, neg, .USD, acc_opts) == "($19.99)"
+    assert format_currency(Locale.parse("es-AR")?, neg, .USD, acc_opts) == "($\u{00A0}19,99)"
+    assert format_currency(Locale.parse("es-CO")?, neg, .USD, acc_opts) == "-$\u{00A0}19,99"
+    assert format_currency(Locale.parse("es-PE")?, neg, .USD, acc_opts) == "-$\u{00A0}19.99"
+    assert format_currency(Locale.parse("es-ES")?, neg, .EUR, acc_opts) == "-19,99\u{00A0}€"
+    assert format_currency(Locale.parse("it-IT")?, neg, .EUR, acc_opts) == "-19,99\u{00A0}€"
+    assert format_currency(Locale.parse("hi-IN")?, neg, .INR, acc_opts) == "-₹19.99"
+    assert format_currency(Locale.parse("ru-RU")?, neg, .RUB, acc_opts) == "-19,99\u{00A0}₽"
+    assert format_currency(Locale.parse("uk-UA")?, neg, .UAH, acc_opts) == "-19,99\u{00A0}₴"
+    assert format_currency(Locale.parse("tr-TR")?, neg, .TRY, acc_opts) == "-₺19,99"
+    assert format_currency(Locale.parse("id-ID")?, decimal.Decimal.from_i64(-19990i64), .IDR, CurrencyOptions { style: .Accounting, fraction_digits: .Some(0u8), ..CurrencyOptions.default() }) == "-Rp19.990"
+    assert format_currency(Locale.parse("vi-VN")?, decimal.Decimal.from_i64(-20i64), .VND, acc_opts) == "-20\u{00A0}₫"
+    assert format_currency(Locale.parse("sv-SE")?, neg, .SEK, acc_opts) == "−19,99\u{00A0}kr"
+    assert format_currency(Locale.parse("da-DK")?, neg, .DKK, acc_opts) == "-19,99\u{00A0}kr"
+    assert format_currency(Locale.parse("fi-FI")?, neg, .EUR, acc_opts) == "−19,99\u{00A0}€"
+    assert format_currency(Locale.parse("cs-CZ")?, neg, .CZK, acc_opts) == "-19,99\u{00A0}Kč"
+    assert format_currency(Locale.parse("de-CH")?, neg, .CHF, acc_opts) == "-CHF\u{00A0}19.99"
+}

@@ -1,0 +1,353 @@
+/// Universal CLDR v48 `MeasureUnit` formatting engine (`format_measure[_into]`,
+/// `format_measure_with_provider[_into]`, `format_measure_i64[_into]`) with exact CLDR
+/// pluralization across all 8 domains, compound `Per`, and zero-allocation buffer writers.
+namespace i18n
+
+priv fn plural_operands_for_number(value: decimal.Decimal, options: NumberOptions) -> PluralOperands {
+    let sc = value.scale()
+    if value.mantissa_hi() == 0u32 && sc == options.min_fraction_digits && sc <= options.max_fraction_digits && sc <= 6u8 {
+        let m = value.mantissa_lo()
+        if sc == 0u8 { return PluralOperands.from_decimal(value) }
+        let p10: u64 = match sc { 1u8 => 10u64, 2u8 => 100u64, 3u8 => 1000u64, 4u8 => 10000u64, 5u8 => 100000u64, _ => 1000000u64 }
+        let iv = m / p10
+        let fv = m % p10
+        let tv = fv
+        let wv = sc.to_u32()
+        if fv == 0u64 {
+            wv = 0u32
+        } else {
+            while tv % 10u64 == 0u64 { tv = tv / 10u64; wv = wv - 1u32 }
+        }
+        return PluralOperands {
+            neg: m > 0u64 && value.is_negative(), i: iv, v: sc.to_u32(), w: wv, f: fv, t: tv, c: 0u32,
+            i_big: false, i_mod_1m: iv % 1_000_000u64, f_nonzero: fv != 0u64,
+            f_mod_100: (fv % 100u64).to_u8(), t_mod_100: (tv % 100u64).to_u8(),
+        }
+    }
+    let min_dp = std.num.min<u8>(options.min_fraction_digits, decimal.Decimal.MAX_SCALE)
+    let max_dp = std.num.min<u8>(std.num.max<u8>(options.max_fraction_digits, min_dp), decimal.Decimal.MAX_SCALE)
+    let rounded = if value.scale() > max_dp {
+        (try value.round_dp_with(max_dp, options.rounding)).ok() ?? value
+    } else {
+        value
+    }
+    let buf = [0u8; 64]
+    let len = (try rounded.format_into(mut buf)).ok() ?? 0u64
+    if len == 0u64 { return PluralOperands.from_u64(0u64) }
+    let start = if buf[0u64] == 45u8 { 1u64 } else { 0u64 }
+    let dot = len
+    let i = start
+    while i < len { if buf[i] == 46u8 { dot = i; break }; i = i + 1u64 }
+    let raw_f_start = if dot < len { dot + 1u64 } else { len }
+    let keep_end = len
+    while keep_end > raw_f_start && (keep_end - raw_f_start) > min_dp.to_u64() && buf[keep_end - 1u64] == 48u8 {
+        keep_end = keep_end - 1u64
+    }
+    let have_f = keep_end - raw_f_start
+    let out_len = if have_f == 0u64 && min_dp == 0u8 { dot } else { keep_end }
+    if have_f < min_dp.to_u64() {
+        if have_f == 0u64 && out_len < 64u64 { buf[out_len] = 46u8; out_len = out_len + 1u64 }
+        let z = have_f
+        while z < min_dp.to_u64() && out_len < 64u64 {
+            buf[out_len] = 48u8; out_len = out_len + 1u64; z = z + 1u64
+        }
+    }
+    (try parse_operands_bytes_with_exp(buf[0u64..out_len], 0u32)).ok() ?? PluralOperands.from_u64(0u64)
+}
+
+priv fn format_unit_prefix_bytes_str(pfx: u8, body: [u8]) -> str {
+    if pfx == 0u8 { return (try std.bytes.to_str(body)).ok() ?? "" }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 6u64)
+    out.push_str("{0}")
+    if pfx == 1u8 { out.push_byte(32u8) }
+    else if pfx == 3u8 { out.push_str(NBSP) }
+    else if pfx == 4u8 { out.push_str("\u{202F}") }
+    out.push_bytes(body)
+    (try out.into_str()).ok() ?? ""
+}
+
+priv fn cldr_baked_unit_pattern_str(locale: Locale, unit: SimpleUnit, width: UnitWidth, cat: PluralCategory) -> str {
+    let (pfx, off, len, suf) = cldr_unit_span(locale, width, simple_unit_id(unit), cat)
+    let buf = [0u8; 128]
+    let n = cldr_unit_decode_buf(off, len, suf, mut buf)
+    format_unit_prefix_bytes_str(pfx, buf[0u64..n])
+}
+
+priv fn find_placeholder_bytes(pat: [u8], digit: u8) -> u64 {
+    let n = pat.len(); let i = 0u64
+    while i + 2u64 < n {
+        if pat[i] == 123u8 && pat[i + 1u64] == digit && pat[i + 2u64] == 125u8 { return i }
+        i = i + 1u64
+    }
+    n
+}
+
+priv fn trim_leading_unit_ws(raw: [u8]) -> [u8] {
+    let i = 0u64; let n = raw.len()
+    while i < n {
+        if raw[i] == 32u8 { i = i + 1u64; continue }
+        if i + 1u64 < n && raw[i] == 0xC2u8 && raw[i + 1u64] == 0xA0u8 { i = i + 2u64; continue }
+        if i + 2u64 < n && raw[i] == 0xE2u8 && raw[i + 1u64] == 0x80u8 && raw[i + 2u64] == 0xAFu8 { i = i + 3u64; continue }
+        break
+    }
+    raw[i..n]
+}
+
+priv fn trim_trailing_unit_ws(raw: [u8]) -> [u8] {
+    let end = raw.len()
+    while end > 0u64 {
+        if raw[end - 1u64] == 32u8 { end = end - 1u64; continue }
+        if end >= 2u64 && raw[end - 2u64] == 0xC2u8 && raw[end - 1u64] == 0xA0u8 { end = end - 2u64; continue }
+        if end >= 3u64 && raw[end - 3u64] == 0xE2u8 && raw[end - 2u64] == 0x80u8 && raw[end - 1u64] == 0xAFu8 { end = end - 3u64; continue }
+        break
+    }
+    raw[0u64..end]
+}
+
+priv fn trim_unit_ws(raw: [u8]) -> [u8] {
+    trim_trailing_unit_ws(trim_leading_unit_ws(raw))
+}
+
+priv fn extract_unit_stem_bytes(pfx: u8, body: [u8]) -> [u8] {
+    if pfx != 0u8 { return trim_unit_ws(body) }
+    let pos = find_placeholder_bytes(body, 48u8)
+    if pos + 3u64 <= body.len() {
+        let tail = trim_unit_ws(body[(pos + 3u64)..body.len()])
+        if !tail.is_empty() { return tail }
+        return trim_unit_ws(body[0u64..pos])
+    }
+    trim_unit_ws(body)
+}
+
+priv fn push_unit_val_into(
+    value: decimal.Decimal,
+    num_opts: NumberOptions,
+    syms: NumberSymbols,
+    pfx: u8,
+    body: [u8],
+    mut out: std.bytes.Bytes,
+) {
+    if pfx == 1u8 {
+        format_decimal_with_symbols_into(value, num_opts, syms, mut out); out.push_byte(32u8); out.push_bytes(body); return
+    }
+    if pfx == 2u8 {
+        format_decimal_with_symbols_into(value, num_opts, syms, mut out); out.push_bytes(body); return
+    }
+    if pfx == 3u8 {
+        format_decimal_with_symbols_into(value, num_opts, syms, mut out); out.push_str(NBSP); out.push_bytes(body); return
+    }
+    if pfx == 4u8 {
+        format_decimal_with_symbols_into(value, num_opts, syms, mut out); out.push_str("\u{202F}"); out.push_bytes(body); return
+    }
+    let pos = find_placeholder_bytes(body, 48u8)
+    if pos + 3u64 <= body.len() {
+        out.push_bytes(body[0u64..pos])
+        format_decimal_with_symbols_into(value, num_opts, syms, mut out)
+        out.push_bytes(body[(pos + 3u64)..body.len()])
+    } else if !body.is_empty() {
+        out.push_bytes(body)
+    } else {
+        format_decimal_with_symbols_into(value, num_opts, syms, mut out)
+    }
+}
+
+priv fn format_measure_with_data_into(
+    value: decimal.Decimal,
+    num_opts: NumberOptions,
+    syms: NumberSymbols,
+    num_pfx: u8,
+    num_body: [u8],
+    has_den: bool,
+    den_pfx: u8,
+    den_body: [u8],
+    per_bytes: [u8],
+    mut out: std.bytes.Bytes,
+) {
+    if !has_den {
+        push_unit_val_into(value, num_opts, syms, num_pfx, num_body, mut out)
+        return
+    }
+    let stem = extract_unit_stem_bytes(den_pfx, den_body)
+    let p0 = find_placeholder_bytes(per_bytes, 48u8)
+    let p1 = find_placeholder_bytes(per_bytes, 49u8)
+    let plen = per_bytes.len()
+    if p0 + 3u64 <= plen && p1 + 3u64 <= plen {
+        if p0 < p1 {
+            out.push_bytes(per_bytes[0u64..p0])
+            push_unit_val_into(value, num_opts, syms, num_pfx, num_body, mut out)
+            out.push_bytes(per_bytes[(p0 + 3u64)..p1])
+            out.push_bytes(stem)
+            out.push_bytes(per_bytes[(p1 + 3u64)..plen])
+        } else {
+            out.push_bytes(per_bytes[0u64..p1])
+            out.push_bytes(stem)
+            out.push_bytes(per_bytes[(p1 + 3u64)..p0])
+            push_unit_val_into(value, num_opts, syms, num_pfx, num_body, mut out)
+            out.push_bytes(per_bytes[(p0 + 3u64)..plen])
+        }
+    } else {
+        push_unit_val_into(value, num_opts, syms, num_pfx, num_body, mut out)
+        out.push_byte(47u8)
+        out.push_bytes(stem)
+    }
+}
+
+priv fn push_unit_pfx_sep_into(pfx: u8, mut out: std.bytes.Bytes) {
+    if pfx == 1u8 { out.push_byte(32u8) }
+    else if pfx == 3u8 { out.push_str(NBSP) }
+    else if pfx == 4u8 { out.push_str("\u{202F}") }
+}
+
+priv fn format_measure_u64_with_syms_into(
+    locale: Locale,
+    mag: u64,
+    neg: bool,
+    unit: SimpleUnit,
+    width: UnitWidth,
+    syms: NumberSymbols,
+    mut out: std.bytes.Bytes,
+) {
+    let cat = plural_cardinal(locale, PluralOperands.from_u64(mag))
+    let (np, no, nl, nsuf) = cldr_unit_span(locale, width, simple_unit_id(unit), cat)
+    let buf = [0u8; 24]
+    let start = write_u64_ascii_right(mag, mut buf)
+    if np != 0u8 {
+        format_digits_grouped_into(buf[start..24u64], buf[0u64..0u64], neg && mag > 0u64, syms, true, mut out)
+        push_unit_pfx_sep_into(np, mut out)
+        cldr_unit_write_into(no, nl, nsuf, mut out)
+        return
+    }
+    let num_buf = [0u8; 128]
+    let num_len = cldr_unit_decode_buf(no, nl, nsuf, mut num_buf)
+    let body = num_buf[0u64..num_len]
+    let pos = find_placeholder_bytes(body, 48u8)
+    if pos + 3u64 <= num_len {
+        out.push_bytes(body[0u64..pos])
+        format_digits_grouped_into(buf[start..24u64], buf[0u64..0u64], neg && mag > 0u64, syms, true, mut out)
+        out.push_bytes(body[(pos + 3u64)..num_len])
+    } else if !body.is_empty() {
+        out.push_bytes(body)
+    } else {
+        format_digits_grouped_into(buf[start..24u64], buf[0u64..0u64], neg && mag > 0u64, syms, true, mut out)
+    }
+}
+
+/// Zero-allocation buffer writer for CLDR `MeasureUnit` formatting when `out` has capacity.
+pub fn format_measure_into(
+    locale: Locale,
+    value: decimal.Decimal,
+    unit: MeasureUnit,
+    options: MeasureOptions,
+    mut out: std.bytes.Bytes,
+) {
+    let syms = number_symbols(locale)
+    let cat = plural_cardinal(locale, plural_operands_for_number(value, options.number))
+    let (num_u, den_opt) = resolve_measure_unit(unit)
+    let n_uid = simple_unit_id(num_u)
+    let (np, no, nl, nsuf) = cldr_unit_span(locale, options.width, n_uid, cat)
+    let .Some(den_u) = den_opt else {
+        if np != 0u8 {
+            format_decimal_with_symbols_into(value, options.number, syms, mut out)
+            push_unit_pfx_sep_into(np, mut out)
+            cldr_unit_write_into(no, nl, nsuf, mut out)
+            return
+        }
+        let num_buf = [0u8; 128]
+        let num_len = cldr_unit_decode_buf(no, nl, nsuf, mut num_buf)
+        push_unit_val_into(value, options.number, syms, 0u8, num_buf[0u64..num_len], mut out)
+        return
+    }
+    let d_uid = simple_unit_id(den_u)
+    let (po, pl) = cldr_unit_per_span(locale, unit_width_id(options.width))
+    let (dp, doff, dlen, dsuf) = cldr_unit_span(locale, options.width, d_uid, .One)
+    if nsuf == 0u8 && dsuf == 0u8 && cldr_unit_is_literal(po, pl) && cldr_unit_is_literal(no, nl) && cldr_unit_is_literal(doff, dlen) {
+        format_measure_with_data_into(
+            value, options.number, syms, np, CLDR_UNIT_STRS[no..(no + nl)],
+            true, dp, CLDR_UNIT_STRS[doff..(doff + dlen)], CLDR_UNIT_STRS[po..(po + pl)], mut out,
+        )
+        return
+    }
+    let per_buf = [0u8; 64]
+    let per_len = cldr_unit_decode_buf(po, pl, 0u8, mut per_buf)
+    let num_buf = [0u8; 128]
+    let num_len = cldr_unit_decode_buf(no, nl, nsuf, mut num_buf)
+    let den_buf = [0u8; 128]
+    let den_len = cldr_unit_decode_buf(doff, dlen, dsuf, mut den_buf)
+    format_measure_with_data_into(
+        value, options.number, syms, np, num_buf[0u64..num_len],
+        true, dp, den_buf[0u64..den_len], per_buf[0u64..per_len], mut out,
+    )
+}
+
+/// Formats an exact `decimal.Decimal` measurement with localized CLDR unit patterns and pluralization.
+pub fn format_measure(
+    locale: Locale,
+    value: decimal.Decimal,
+    unit: MeasureUnit,
+    options: MeasureOptions,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    format_measure_into(locale, value, unit, options, mut out)
+    (try out.into_str()).ok() ?? ""
+}
+
+/// Zero-allocation buffer writer for an integer `i64` measurement at `width`.
+pub fn format_measure_i64_into(
+    locale: Locale,
+    value: i64,
+    unit: MeasureUnit,
+    width: UnitWidth,
+    mut out: std.bytes.Bytes,
+) {
+    let opts = MeasureOptions { width, number: NumberOptions.fixed(0u8) }
+    format_measure_into(locale, decimal.Decimal.from_i64(value), unit, opts, mut out)
+}
+
+/// Formats a signed 64-bit integer measurement with localized CLDR unit patterns and pluralization.
+///
+/// ```blood
+/// let de = i18n.Locale.parse("de-DE")?
+/// assert i18n.format_measure_i64(de, 5i64, .Simple(.Length(.Kilometer)), .Short) == "5 km"
+/// ```
+pub fn format_measure_i64(locale: Locale, value: i64, unit: MeasureUnit, width: UnitWidth) -> str {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    format_measure_i64_into(locale, value, unit, width, mut out)
+    (try out.into_str()).ok() ?? ""
+}
+
+/// Buffer writer for CLDR `MeasureUnit` formatting routed through `service DataProvider`.
+pub fn format_measure_with_provider_into(
+    locale: Locale,
+    value: decimal.Decimal,
+    unit: MeasureUnit,
+    options: MeasureOptions,
+    mut out: std.bytes.Bytes,
+) needs { DataProvider } {
+    let syms = DataProvider.number_symbols(locale)
+    let cat = DataProvider.plural_cardinal(locale, plural_operands_for_number(value, options.number))
+    let (num_u, den_opt) = resolve_measure_unit(unit)
+    let num_pat = DataProvider.unit_pattern(locale, num_u, options.width, cat)
+    let nb: [u8] = num_pat
+    if den_opt is .Some(den_u) {
+        let den_pat = DataProvider.unit_pattern(locale, den_u, options.width, .One)
+        let per_pat = DataProvider.unit_per_pattern(locale, options.width)
+        let db: [u8] = den_pat
+        let pb: [u8] = per_pat
+        format_measure_with_data_into(value, options.number, syms, 0u8, nb, true, 0u8, db, pb, mut out)
+    } else {
+        let empty: [u8] = ""
+        format_measure_with_data_into(value, options.number, syms, 0u8, nb, false, 0u8, empty, empty, mut out)
+    }
+}
+
+/// Formats an exact `decimal.Decimal` measurement routed through `service DataProvider`.
+pub fn format_measure_with_provider(
+    locale: Locale,
+    value: decimal.Decimal,
+    unit: MeasureUnit,
+    options: MeasureOptions,
+) -> str needs { DataProvider } {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    format_measure_with_provider_into(locale, value, unit, options, mut out)
+    (try out.into_str()).ok() ?? ""
+}

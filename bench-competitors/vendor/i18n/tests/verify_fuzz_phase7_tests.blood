@@ -1,0 +1,257 @@
+/// Phase 7 `@budget(max_heap_allocs: 0)` zero-allocation guards, 16-section BDAT v1
+/// collation tailoring round-trip, and `@tag("fuzz")` VM tape fuzzers for `Collator`,
+/// `case_map`, `WordSegmenter`, and `SentenceSegmenter`.
+namespace i18n
+
+// ---------------------------------------------------------------------------
+// Phase 7 Zero-Allocation `@budget` Guards & 16-Section BDAT Round-Trip
+// ---------------------------------------------------------------------------
+
+priv fn make_test_bdat_pack_v16() -> std.bytes.Bytes {
+    // Minimal valid 16-section BDAT v1 pack with Section 0 ("48.2.3") and Section 15 (1 tailoring record:
+    // custom locale "zz" -> TAILOR_SV (2) + backwards_secondary=true + CaseFirst.Upper + REORDER_NONE).
+    let pool_str = "48.2.3"
+    let pool_b: [u8] = pool_str
+    let sec15 = std.bytes.Bytes.with_capacity(24u64)
+    // lang = "zz" = 0x7A7A000000000000u64, qual = 0, co = 0, tid = 2 (sv), flags = 3 (bwd|upper), reorder = 0, pad = 0
+    sec15.push_u64_le(0x7A7A000000000000u64)
+    sec15.push_u32_le(0u32)
+    sec15.push_u64_le(0u64)
+    sec15.push_byte(2u8)
+    sec15.push_byte(3u8)
+    sec15.push_byte(0u8)
+    sec15.push_byte(0u8)
+
+    let dir_end: u32 = 64u32 + 16u32 * 16u32 // 320
+    let s0_off = dir_end
+    let s0_len = pool_b.len().to_u32()
+    let s15_off = s0_off + s0_len
+    let total = s15_off + 24u32
+
+    let body = std.bytes.Bytes.with_capacity(total.to_u64())
+    // Bytes 24..64: ver_off(0), ver_len(6), 32 zero reserved bytes
+    body.push_u32_le(0u32)
+    body.push_u32_le(s0_len)
+    let zi = 0u64
+    while zi < 32u64 { body.push_byte(0u8); zi = zi + 1u64 }
+    // Directory: 16 entries (16 B each)
+    let si = 0u32
+    while si < 16u32 {
+        body.push_u32_le(si)
+        if si == 0u32 {
+            body.push_u32_le(s0_off); body.push_u32_le(s0_len); body.push_u32_le(s0_len)
+        } else if si == 15u32 {
+            body.push_u32_le(s15_off); body.push_u32_le(24u32); body.push_u32_le(1u32)
+        } else {
+            body.push_u32_le(s15_off); body.push_u32_le(0u32); body.push_u32_le(0u32)
+        }
+        si = si + 1u32
+    }
+    body.push_bytes(pool_b)
+    body.push_bytes(sec15.view_of())
+
+    let checksum = blob_fnv1a_64(body.view_of())
+    let out = std.bytes.Bytes.with_capacity(total.to_u64())
+    out.push_str("BDAT")
+    out.push_u16_le(1u16)
+    out.push_u16_le(4u16)
+    out.push_u32_le(total)
+    out.push_u32_le(16u32)
+    out.push_u64_le(checksum)
+    out.push_bytes(body.view_of())
+    out
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_phase7_collator_case_segmenter(
+    en: Locale,
+    sv: Locale,
+    tr: Locale,
+    el: Locale,
+    nl: Locale,
+    mut buf: std.bytes.Bytes,
+) -> u64 {
+    let acc = 0u64
+    let c_en = Collator.new(en, CollatorOptions.default())
+    let c_sv = Collator.new(sv, CollatorOptions.default())
+
+    // 1. SIMD ASCII compare + full Unicode UCA compare + sort_key_into (0 allocs)
+    if c_en.compare("alpha-0123456789abcdef", "alpha-0123456789abcdeg") == .Less { acc = acc + 1u64 }
+    if c_sv.compare("z", "å") == .Less { acc = acc + 2u64 }
+    buf.clear()
+    c_sv.sort_key_into("Åbo Ängelholm Örebro", mut buf)
+    acc = acc + buf.len()
+
+    // 2. Locale-aware case mapping *_into (0 allocs)
+    buf.clear()
+    to_upper_into(tr, "istanbul", mut buf)
+    acc = acc + buf.len()
+    buf.clear()
+    to_lower_into(el, "ΟΔΥΣΣΕΥΣ", mut buf)
+    acc = acc + buf.len()
+    buf.clear()
+    to_title_into(nl, "ijsland", mut buf)
+    acc = acc + buf.len()
+
+    // 3. Zero-copy WordSegmenter & SentenceSegmenter (0 allocs)
+    let wseg = WordSegmenter.new("Hello, don't 3.14 мир!")
+    while wseg.next() is .Some((s, e)) {
+        if WordSegmenter.is_word_like("Hello, don't 3.14 мир!", (s, e)) { acc = acc + (e - s) }
+    }
+    let sseg = SentenceSegmenter.for_locale(en, "Dr. Ada met Mr. Smith. Next!")
+    while sseg.next() is .Some((s, e)) {
+        acc = acc + (e - s)
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_phase7_blob16_zero_copy(move raw: std.bytes.Bytes) -> u64 {
+    match (try BlobProvider.from_bytes(move raw)) {
+        .Ok(b) => b.len_bytes()
+        .Err(_) => 0u64
+    }
+}
+
+test "Phase 7 Collator, case_map, Segmenter, and 16-section BlobProvider run with zero heap allocs" {
+    let en = Locale.parse("en-US")?
+    let sv = Locale.parse("sv-SE")?
+    let tr = Locale.parse("tr-TR")?
+    let el = Locale.parse("el-GR")?
+    let nl = Locale.parse("nl-NL")?
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+
+    assert budget_phase7_collator_case_segmenter(en, sv, tr, el, nl, mut buf) > 64u64
+
+    // Verify 16-section zero-copy BlobProvider.from_bytes AND DataProvider.Blob collation tailoring!
+    let raw16 = make_test_bdat_pack_v16()
+    let expected_len = raw16.len()
+    assert budget_phase7_blob16_zero_copy(move raw16) == expected_len
+
+    let blob16 = BlobProvider.from_bytes(make_test_bdat_pack_v16())?
+    assert blob16.section_count(15u32) == 1u64
+    let zz = Locale.parse("zz")?
+    provide { DataProvider.Blob(blob16) } {
+        let c_zz = Collator.new_with_provider(zz, CollatorOptions.default())
+        // Custom Section 15 tailoring assigned sv (z < å) + backwards accents + CaseFirst.Upper to "zz"!
+        // Note: in CLDR sv, `ô` sorts with `ö` (primary > o), so test backwards accents on `ê`/`é`.
+        assert c_zz.compare("z", "å") == .Less
+        assert c_zz.compare("A", "a") == .Less
+        assert c_zz.compare("cête", "ceté") == .Less
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 7 Coverage-Guided VM Fuzz Targets (`@tag("fuzz")`)
+// ---------------------------------------------------------------------------
+
+priv fn fuzz_phase7_str(mut t: std.Tape) -> str {
+    let pieces = [
+        "a", "A", "b", "z", "0", "2", "10", "-", " ", ".", "!",
+        "ä", "ö", "ü", "ß", "ñ", "ç", "ł", "č", "ch", "ll", "å", "æ", "ø",
+        "i", "I", "ı", "İ", "Σ", "ς", "σ", "ij", "IJ", "é", "e\u{0301}",
+        "I\u{0307}", "i\u{0307}\u{0301}", "а", "я", "北京", "上海", "あ", "ア", "は", "ば", "🇯🇵",
+    ]
+    let n = t.uint_span(0u64, 10u64)
+    let b = std.text.Builder.with_capacity(64u64)
+    let k = 0u64
+    while k < n {
+        b.push_str(pieces[t.pick(pieces.len())])
+        k = k + 1u64
+    }
+    b.finish()
+}
+
+@tag("fuzz")
+test "fuzz Collator compare, sort_key_into parity, antisymmetry, and contains never trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let loc_tags = [
+        "en-US", "de-DE", "de-u-co-phonebk", "sv", "es", "es-u-co-trad",
+        "fr-CA", "pl", "cs", "tr", "ru", "da", "zh-Hans", "zh-u-co-stroke", "ja",
+        "en-u-kn-true", "en-u-kf-upper",
+    ]
+    let loc = fuzz_loc(loc_tags[t.pick(loc_tags.len())])
+    let strength: CollationStrength = match t.pick(4u64) {
+        0u64 => .Primary
+        1u64 => .Secondary
+        2u64 => .Tertiary
+        _ => .Quaternary
+    }
+    let cf: CaseFirst = match t.pick(3u64) { 0u64 => .Off, 1u64 => .Upper, _ => .Lower }
+    let opts = CollatorOptions {
+        strength
+        numeric: t.pick(2u64) == 0u64
+        case_first: cf
+        ignore_punctuation: t.pick(2u64) == 0u64
+        usage: if t.pick(4u64) == 0u64 { .Search } else { .Sort }
+    }
+    let col = Collator.new(loc, opts)
+    let a = fuzz_phase7_str(mut t)
+    let b = fuzz_phase7_str(mut t)
+
+    // Reflexivity and antisymmetry
+    assert col.compare(a, a) == .Equal
+    let ab = col.compare(a, b)
+    let ba = col.compare(b, a)
+    match ab {
+        .Less => assert ba == .Greater
+        .Equal => assert ba == .Equal
+        .Greater => assert ba == .Less
+    }
+
+    // sort_key_into strict equivalence with compare
+    let ka = col.sort_key(a)
+    let kb = col.sort_key(b)
+    assert cmp_bytes_lex(ka.view_of(), kb.view_of()) == ab
+
+    // contains reflexivity on non-empty/empty strings
+    assert col.contains(a, "")
+    assert col.contains(a, a)
+    let _ = col.contains(a, b)
+}
+
+@tag("fuzz")
+test "fuzz case_map to_upper_into, to_lower_into, and to_title_into produce valid UTF-8 and never trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let loc_tags = ["en-US", "tr-TR", "az-AZ", "de-DE", "el-GR", "nl-NL", "lt-LT"]
+    let loc = fuzz_loc(loc_tags[t.pick(loc_tags.len())])
+    let s = fuzz_phase7_str(mut t)
+
+    let up = to_upper(loc, s)
+    let lo = to_lower(loc, s)
+    let ti = to_title(loc, s)
+    let up_b: [u8] = up
+    let lo_b: [u8] = lo
+    let ti_b: [u8] = ti
+    assert (try std.bytes.validate_utf8(up_b)).is_ok()
+    assert (try std.bytes.validate_utf8(lo_b)).is_ok()
+    assert (try std.bytes.validate_utf8(ti_b)).is_ok()
+}
+
+@tag("fuzz")
+test "fuzz WordSegmenter and SentenceSegmenter tile input UTF-8 boundaries cleanly with zero traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let loc_tags = ["en-US", "de-DE", "fr-FR", "es-ES", "it-IT", "pt-BR", "ru-RU"]
+    let loc = fuzz_loc(loc_tags[t.pick(loc_tags.len())])
+    let s = fuzz_phase7_str(mut t)
+    let n = s.len()
+
+    let wseg = WordSegmenter.new(s)
+    let w_pos = 0u64
+    while wseg.next() is .Some((a, b)) {
+        assert a == w_pos && b > a && b <= n
+        assert s.is_char_boundary(a) && s.is_char_boundary(b)
+        let _ = WordSegmenter.is_word_like(s, (a, b))
+        w_pos = b
+    }
+    assert w_pos == n
+
+    let sseg = SentenceSegmenter.for_locale(loc, s)
+    let s_pos = 0u64
+    while sseg.next() is .Some((a, b)) {
+        assert a == s_pos && b > a && b <= n
+        assert s.is_char_boundary(a) && s.is_char_boundary(b)
+        s_pos = b
+    }
+    assert s_pos == n
+}

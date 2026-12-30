@@ -1,0 +1,143 @@
+// Kernel: ascii_compare_fast uses std.simd.u8x16 to validate pure-ASCII chunks and skip matching 16-byte prefixes before comparing ASCII CLDR collation weights.
+// Reference: tests/collator_tests.blood#ref_ascii_compare_fast
+// Test: tests/collator_tests.blood#SIMD ascii_compare_fast matches scalar reference across lengths, non-ASCII, and punctuation
+namespace i18n
+
+/// Returns `true` when every byte in `bytes[from..]` is strictly `< 0x80` using 16-byte SIMD strides.
+priv fn simd_is_ascii_from(bytes: [u8], from: u64) -> bool {
+    let n = bytes.len()
+    let i = from
+    let limit = std.simd.u8x16.splat(0x80u8)
+    while i + 16u64 <= n {
+        let v = std.simd.u8x16.load_slice(bytes, i)
+        if !std.simd.boolx16.all(v < limit) {
+            return false
+        }
+        i = i + 16u64
+    }
+    while i < n {
+        if bytes[i] >= 0x80u8 { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Fast SIMD ASCII comparison for root/ASCII-safe CLDR collation (`numeric == false`).
+/// Returns `.Some(ordering)` when both inputs are pure ASCII, or `.None` to fall back to full UCA.
+priv fn ascii_compare_fast(
+    a: [u8],
+    b: [u8],
+    strength: CollationStrength,
+    case_first: CaseFirst,
+    shifted: bool,
+) -> Option<Ordering> {
+    let na = a.len()
+    let nb = b.len()
+    let min_n = if na < nb { na } else { nb }
+    let limit = std.simd.u8x16.splat(0x80u8)
+
+    // 1. Scan matching 16-byte pure-ASCII prefixes in one SIMD pass.
+    let i = 0u64
+    while i + 16u64 <= min_n {
+        let va = std.simd.u8x16.load_slice(a, i)
+        let vb = std.simd.u8x16.load_slice(b, i)
+        if !std.simd.boolx16.all(va < limit) || !std.simd.boolx16.all(vb < limit) {
+            return .None
+        }
+        if !std.simd.boolx16.all(va == vb) {
+            break
+        }
+        i = i + 16u64
+    }
+    let prefix_end = i
+    if !simd_is_ascii_from(a, prefix_end) || !simd_is_ascii_from(b, prefix_end) {
+        return .None
+    }
+
+    // 2. When bytes match through `prefix_end` and both end at `prefix_end`, strings are identical.
+    if prefix_end == na && prefix_end == nb {
+        return .Some(.Equal)
+    }
+
+    // 3. Compare ASCII CLDR weights directly across Levels 1, 3, and (if shifted+Quaternary) 4.
+    // All ASCII bytes have secondary weight 0x0020 (or 0 for ignorable controls), so L2 equals L1 cardinality.
+    let start_idx: u64 = if shifted { 0u64 } else { prefix_end }
+    let ord1 = ascii_cmp_l1(a, b, start_idx, shifted)
+    if ord1 != .Equal || strength == .Primary { return .Some(ord1) }
+    // For ASCII, every non-ignorable has constant secondary 0x0020, so equal L1 implies equal L2.
+    if strength == .Secondary { return .Some(.Equal) }
+    let ord3 = ascii_cmp_l3(a, b, start_idx, case_first, shifted)
+    if ord3 != .Equal || strength == .Tertiary { return .Some(ord3) }
+    if shifted {
+        return .Some(ascii_cmp_l4_shifted(a, b))
+    }
+    .Some(.Equal)
+}
+
+priv fn ascii_next_ce(bytes: [u8], mut idx: u64, shifted: bool) -> (u32, u64) {
+    let n = bytes.len()
+    while idx < n {
+        let ce = UCA_ASCII_CE[bytes[idx].to_u64()]
+        idx = idx + 1u64
+        let p = ce_primary(ce)
+        if p == 0u16 { continue }
+        if shifted && ce_is_var(ce) { continue }
+        return (ce, idx)
+    }
+    (0u32, idx)
+}
+
+priv fn ascii_cmp_l1(a: [u8], b: [u8], start: u64, shifted: bool) -> Ordering {
+    let ia = start
+    let ib = start
+    loop {
+        let (cea, nia) = ascii_next_ce(a, mut ia, shifted)
+        let (ceb, nib) = ascii_next_ce(b, mut ib, shifted)
+        ia = nia; ib = nib
+        let pa = ce_primary(cea)
+        let pb = ce_primary(ceb)
+        if pa != pb { return if pa < pb { .Less } else { .Greater } }
+        if pa == 0u16 { return .Equal }
+    }
+}
+
+priv fn ascii_cmp_l3(a: [u8], b: [u8], start: u64, cf: CaseFirst, shifted: bool) -> Ordering {
+    let ia = start
+    let ib = start
+    loop {
+        let (cea, nia) = ascii_next_ce(a, mut ia, shifted)
+        let (ceb, nib) = ascii_next_ce(b, mut ib, shifted)
+        ia = nia; ib = nib
+        let ta = ce_tertiary(cea)
+        let tb = ce_tertiary(ceb)
+        let ma = if ta == 0u8 { 0u8 } else { apply_case_first_tertiary(cf, ta) }
+        let mb = if tb == 0u8 { 0u8 } else { apply_case_first_tertiary(cf, tb) }
+        if ma != mb { return if ma < mb { .Less } else { .Greater } }
+        if ta == 0u8 { return .Equal }
+    }
+}
+
+priv fn ascii_next_l4_shifted(bytes: [u8], mut idx: u64) -> (u16, u64) {
+    let n = bytes.len()
+    while idx < n {
+        let ce = UCA_ASCII_CE[bytes[idx].to_u64()]
+        idx = idx + 1u64
+        let p = ce_primary(ce)
+        if p == 0u16 { continue }
+        if ce_is_var(ce) { return (p, idx) }
+        return (0xFFFFu16, idx)
+    }
+    (0u16, idx)
+}
+
+priv fn ascii_cmp_l4_shifted(a: [u8], b: [u8]) -> Ordering {
+    let ia = 0u64
+    let ib = 0u64
+    loop {
+        let (qa, nia) = ascii_next_l4_shifted(a, mut ia)
+        let (qb, nib) = ascii_next_l4_shifted(b, mut ib)
+        ia = nia; ib = nib
+        if qa != qb { return if qa < qb { .Less } else { .Greater } }
+        if qa == 0u16 { return .Equal }
+    }
+}

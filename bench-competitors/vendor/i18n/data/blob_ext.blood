@@ -1,0 +1,204 @@
+/// Zero-copy BDAT v1 lookup helpers for extended sections 12..14
+/// (units & compound `per`, number ranges & time separators, date skeletons & intervals).
+namespace i18n
+
+priv fn blob_decode_unit_pattern(provider: BlobProvider, pfx: u8, off: u64, len: u64) -> Option<str> {
+    let body = blob_str(provider, off, len)?
+    match pfx {
+        1u8 => .Some("{0} $body")
+        2u8 => .Some("{0}$body")
+        3u8 => .Some("{0}${NBSP}$body")
+        4u8 => .Some("{0}\u{202F}$body")
+        _ => .Some(body)
+    }
+}
+
+priv fn blob_unit_exact(
+    provider: BlobProvider,
+    lang_raw: u64,
+    qual_raw: u32,
+    uid: u8,
+    wid: u8,
+    want_cat: u8,
+) -> Option<str> {
+    let (buf, count) = blob_sec_view(provider, 12u64)
+    if count == 0u64 { return .None }
+    let lo = 0u64
+    let hi = count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let off = mid * 24u64
+        let cl = read_u64_le(buf, off)
+        let cq = read_u32_le(buf, off + 8u64)
+        let cu = buf[off + 12u64]
+        let cw = buf[off + 13u64]
+        let less = cl < lang_raw || (cl == lang_raw && (cq < qual_raw || (cq == qual_raw && (cu < uid || (cu == uid && cw < wid)))))
+        if less { lo = mid + 1u64 } else { hi = mid }
+    }
+    let fb: Option<(u8, u64, u64)> = .None
+    let i = lo
+    while i < count {
+        let off = i * 24u64
+        if read_u64_le(buf, off) != lang_raw || read_u32_le(buf, off + 8u64) != qual_raw
+            || buf[off + 12u64] != uid || buf[off + 13u64] != wid
+        {
+            break
+        }
+        let cc = buf[off + 14u64]
+        let pfx = buf[off + 15u64]
+        let sl = read_u16_le(buf, off + 16u64).to_u64()
+        let so = read_u32_le(buf, off + 20u64).to_u64()
+        if cc == want_cat || cc == 0xFFu8 {
+            return blob_decode_unit_pattern(provider, pfx, so, sl)
+        }
+        if cc == 5u8 { fb = .Some((pfx, so, sl)) }
+        i = i + 1u64
+    }
+    if fb is .Some((pfx, so, sl)) { return blob_decode_unit_pattern(provider, pfx, so, sl) }
+    .None
+}
+
+priv fn blob_resolve_unit_pattern(
+    provider: BlobProvider,
+    locale: Locale,
+    uid: u8,
+    wid: u8,
+    cat: PluralCategory,
+) -> Option<str> {
+    let want = plural_category_index(cat).to_u8()
+    if locale.r#region is .Some(r) {
+        if blob_unit_exact(provider, locale.language.raw, r.raw, uid, wid, want) is .Some(v) { return .Some(v) }
+    }
+    if locale.script is .Some(s) {
+        if blob_unit_exact(provider, locale.language.raw, s.raw, uid, wid, want) is .Some(v) { return .Some(v) }
+    }
+    blob_unit_exact(provider, locale.language.raw, 0u32, uid, wid, want)
+}
+
+priv fn blob_resolve_unit_per(provider: BlobProvider, locale: Locale, wid: u8) -> Option<str> {
+    if locale.r#region is .Some(r) {
+        if blob_unit_exact(provider, locale.language.raw, r.raw, 254u8, wid, 0xFFu8) is .Some(v) { return .Some(v) }
+    }
+    if locale.script is .Some(s) {
+        if blob_unit_exact(provider, locale.language.raw, s.raw, 254u8, wid, 0xFFu8) is .Some(v) { return .Some(v) }
+    }
+    blob_unit_exact(provider, locale.language.raw, 0u32, 254u8, wid, 0xFFu8)
+}
+
+priv fn blob_range_tsep_exact(provider: BlobProvider, lang_raw: u64, qual_raw: u32, want_tsep: bool) -> Option<str> {
+    let (buf, count) = blob_sec_view(provider, 13u64)
+    if count == 0u64 { return .None }
+    let lo = 0u64
+    let hi = count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let off = mid * 24u64
+        let cl = read_u64_le(buf, off)
+        let cq = read_u32_le(buf, off + 8u64)
+        if cl == lang_raw && cq == qual_raw {
+            if want_tsep {
+                return blob_str(provider, read_u32_le(buf, off + 20u64).to_u64(), read_u16_le(buf, off + 18u64).to_u64())
+            }
+            return blob_str(provider, read_u32_le(buf, off + 12u64).to_u64(), read_u16_le(buf, off + 16u64).to_u64())
+        }
+        if cl < lang_raw || (cl == lang_raw && cq < qual_raw) { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn blob_resolve_range_or_tsep(provider: BlobProvider, locale: Locale, want_tsep: bool) -> Option<str> {
+    if locale.r#region is .Some(r) {
+        if blob_range_tsep_exact(provider, locale.language.raw, r.raw, want_tsep) is .Some(v) { return .Some(v) }
+    }
+    if locale.script is .Some(s) {
+        if blob_range_tsep_exact(provider, locale.language.raw, s.raw, want_tsep) is .Some(v) { return .Some(v) }
+    }
+    blob_range_tsep_exact(provider, locale.language.raw, 0u32, want_tsep)
+}
+
+priv fn blob_skel_iv_exact(
+    provider: BlobProvider,
+    lang_raw: u64,
+    qual_raw: u32,
+    kind: u8,
+    sub: u8,
+) -> Option<str> {
+    let (buf, count) = blob_sec_view(provider, 14u64)
+    if count == 0u64 { return .None }
+    let lo = 0u64
+    let hi = count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let off = mid * 24u64
+        let cl = read_u64_le(buf, off)
+        let cq = read_u32_le(buf, off + 8u64)
+        let ck = buf[off + 12u64]
+        let cs = buf[off + 13u64]
+        if cl == lang_raw && cq == qual_raw && ck == kind && cs == sub {
+            return blob_str(provider, read_u32_le(buf, off + 16u64).to_u64(), read_u16_le(buf, off + 14u64).to_u64())
+        }
+        let less = cl < lang_raw || (cl == lang_raw && (cq < qual_raw || (cq == qual_raw && (ck < kind || (ck == kind && cs < sub)))))
+        if less { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn blob_resolve_skel_iv(provider: BlobProvider, locale: Locale, kind: u8, sub: u8) -> Option<str> {
+    if locale.r#region is .Some(r) {
+        if blob_skel_iv_exact(provider, locale.language.raw, r.raw, kind, sub) is .Some(v) { return .Some(v) }
+    }
+    if locale.script is .Some(s) {
+        if blob_skel_iv_exact(provider, locale.language.raw, s.raw, kind, sub) is .Some(v) { return .Some(v) }
+    }
+    blob_skel_iv_exact(provider, locale.language.raw, 0u32, kind, sub)
+}
+
+priv fn blob_collation_exact(
+    provider: BlobProvider,
+    lang_raw: u64,
+    qual_raw: u32,
+    co_raw: u64,
+) -> Option<CollationTailoring> {
+    if provider.header.section_count <= 15u8 { return .None }
+    let (buf, count) = blob_sec_view(provider, 15u64)
+    if count == 0u64 { return .None }
+    let lo = 0u64
+    let hi = count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let off = mid * 24u64
+        let cl = read_u64_le(buf, off)
+        let cq = read_u32_le(buf, off + 8u64)
+        let cc = read_u64_le(buf, off + 12u64)
+        if cl == lang_raw && cq == qual_raw && cc == co_raw {
+            let tid = buf[off + 20u64]
+            let fl = buf[off + 21u64]
+            let ro = buf[off + 22u64]
+            let cf: CaseFirst = match (fl >> 1u8) & 3u8 { 1u8 => .Upper, 2u8 => .Lower, _ => .Off }
+            return .Some(CollationTailoring { id: tid, backwards_secondary: (fl & 1u8) != 0u8, default_case_first: cf, reorder: ro })
+        }
+        let less = cl < lang_raw || (cl == lang_raw && (cq < qual_raw || (cq == qual_raw && cc < co_raw)))
+        if less { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn blob_resolve_collation_tailoring(provider: BlobProvider, locale: Locale) -> Option<CollationTailoring> {
+    let co_raw: u64 = match locale.extensions.collation() { .Some(c) => c.raw, .None => 0u64 }
+    if co_raw != 0u64 {
+        if locale.r#region is .Some(r) {
+            if blob_collation_exact(provider, locale.language.raw, r.raw, co_raw) is .Some(v) { return .Some(v) }
+        }
+        if locale.script is .Some(s) {
+            if blob_collation_exact(provider, locale.language.raw, s.raw, co_raw) is .Some(v) { return .Some(v) }
+        }
+        if blob_collation_exact(provider, locale.language.raw, 0u32, co_raw) is .Some(v) { return .Some(v) }
+    }
+    if locale.r#region is .Some(r) {
+        if blob_collation_exact(provider, locale.language.raw, r.raw, 0u64) is .Some(v) { return .Some(v) }
+    }
+    if locale.script is .Some(s) {
+        if blob_collation_exact(provider, locale.language.raw, s.raw, 0u64) is .Some(v) { return .Some(v) }
+    }
+    blob_collation_exact(provider, locale.language.raw, 0u32, 0u64)
+}

@@ -1,0 +1,243 @@
+/// Phase 11 message, MF2, TMS, codegen, Translator, and Localizer hardening tests.
+namespace i18n
+
+priv fn hardening_custom_echo(context: Mf2FunctionContext) -> Result<str, FormatErrorKind> {
+    match context.operand {
+        .Some(.Text(s)) => .Ok(s.clone())
+        _ => .Err(.BadOperand)
+    }
+}
+
+test "CompiledMessage vs interpreted MF2 parity: :unit width, :currency fractionDigits, chained .local, dynamic u:dir, HTML BiDi" {
+    let en = Locale.parse("en-US")?
+    let ar = Locale.parse("ar-SA")?
+    let de_ch = Locale.parse("de-CH")?
+    let qty = decimal.Decimal.parse("5")?
+    let price = decimal.Decimal.parse("19.987")?
+
+    let reg = FunctionRegistry.new()
+    reg.register_formatter("acme:echo", hardening_custom_echo)
+
+    let cases: Vec<(Locale, str, Vec<ArgEntry>)> = [
+        (en.clone(), r#"{$q :unit unit=kilometer width=long}"#, [arg_decimal("q", qty)]),
+        (en.clone(), r#"{$q :unit unit=kilometer width=narrow}"#, [arg_decimal("q", qty)]),
+        (en.clone(), r#"{$p :currency code=USD minFractionDigits=0 maxFractionDigits=0}"#, [arg_decimal("p", price)]),
+        (en.clone(), r#"{$p :currency code=USD minFractionDigits=3 maxFractionDigits=3}"#, [arg_decimal("p", price)]),
+        (en.clone(), ".local $$a = {$$n :offset subtract=1}\n.local $$b = {$$a :offset subtract=1}\n{{{$$b}}}", [arg_i64("n", 5i64)]),
+        (en.clone(), ".local $$x = {$$n :number minFractionDigits=2}\n.local $$y = {$$x}\n{{{$$y}}}", [arg_i64("n", 7i64)]),
+        (en.clone(), r#"{$n :offset add=$delta}"#, [arg_i64("n", 10i64), arg_i64("delta", 4i64)]),
+        (en.clone(), r#"{|fallback| :unknown:fn}"#, []),
+        (en.clone(), r#"{$t :acme:echo u:dir=$d}"#, [arg_str("t", "Hello"), arg_str("d", "rtl")]),
+    ]
+
+    provide { Mf2Functions.Registry(reg) } {
+        for c in cases {
+            let interp = format_mf2_result_with_service(c.0, c.1, c.2.view_of(), Mf2Options.default()).output
+            let compiled = CompiledMessage.compile(c.1)?
+            let comp_txt = compiled.format_with_service(c.0, c.2.view_of())
+            assert comp_txt == interp
+        }
+    }
+
+    // Dynamic :offset failing when both add and subtract are set
+    let both_res = format_mf2_result(en, r#"{$n :offset add=$a subtract=$b}"#, [arg_i64("n", 5i64), arg_i64("a", 1i64), arg_i64("b", 1i64)], Mf2Options.default())
+    assert !both_res.is_ok()
+
+    // P0: CompiledMessage.format_html_into detects BiDi BEFORE HTML escaping ("<שלום>" is RTL, "\"123\"" has no strong LTR!).
+    let c_msg = CompiledMessage.compile(r#"Hi {$u}"#)?
+    let h_heb = c_msg.format_html(en, [arg_str("u", "<שלום>")]).as_str()
+    assert h_heb == "Hi <bdi>&lt;שלום&gt;</bdi>"
+
+    let h_quote = c_msg.format_html(ar, [arg_str("u", "\"123\"")]).as_str()
+    assert h_quote == "Hi &quot;123&quot;"
+
+    // Swiss de-CH numeric apostrophe escaped in compiled HTML (`'` -> `&#39;`).
+    let c_num = CompiledMessage.compile(r#"{$n :number}"#)?
+    let h_ch = c_num.format_html(de_ch, [arg_i64("n", 1234i64)]).as_str()
+    assert h_ch.contains("&#39;") || h_ch.contains("\u{2019}")
+
+    // Core shared HTML/URL helpers
+    assert allowlisted_html_tag("underline", false) == .Some("u")
+    assert allowlisted_html_tag("strike", false) == .Some("del")
+    assert allowlisted_html_tag("script", false) == .None
+    assert sanitize_href("https://example.com") == .Some("https://example.com")
+    assert sanitize_href("javascript:alert(1)") == .None
+
+    let hb = std.bytes.Bytes.with_capacity(64u64)
+    escape_html_bdi_into("${BIDI_RLI}<a>${BIDI_PDI}", mut hb)
+    assert (try hb.to_str()).ok() == .Some("<bdi dir=\"rtl\">&lt;a&gt;</bdi>")
+
+    hb.clear()
+    hb.push_str("1'234")
+    escape_html_tail_into(mut hb, 0u64)
+    assert (try hb.to_str()).ok() == .Some("1&#39;234")
+}
+
+test "TMS P0 fixes: XLIFF combined budget, metadata_store budget, PO non-plural .match & Plural-Forms, ARB omitted type" {
+    let en = Locale.parse("en")?
+
+    // 1. XLIFF combined srcLang + trgLang budget rejection under tight cap
+    let xlf = "<xliff version=\"2.0\" srcLang=\"en\" trgLang=\"de\"><file id=\"f\"><unit id=\"k1\"><segment><source>A</source><target>B</target></segment></unit><unit id=\"k2\"><segment><source>C</source><target>D</target></segment></unit></file></xliff>"
+    let tight_cat = Catalog.with_budget(en, default_catalog_sip_key(), 64u64)
+    assert (try tight_cat.merge_xliff(xlf)).is_err()
+
+    // 2. metadata_store budget rejection on untrusted ARB merge
+    let arb_meta = r#"{"@@locale":"en","k1":"Hi {name}","@k1":{"description":"Long metadata description","placeholders":{"name":{"type":"str","example":"Ada"}}}}"#
+    let tight_meta = Catalog.with_budget(en, default_catalog_sip_key(), 64u64)
+    assert (try tight_meta.merge_arb(en, arb_meta)).is_err()
+
+    // 3. PO non-plural .match (gender) is NOT corrupted into msgid_plural, and CLDR Plural-Forms headers are accurate
+    let c_po = Catalog.new(en)
+    let gender_tpl = ".input {$$g :string}\n.match $$g\nfemale {{She}}\nmale {{He}}\n* {{They}}"
+    c_po.insert(en, "pronoun", gender_tpl)
+    let po_out = c_po.to_po(en)
+    assert !po_out.contains("msgid_plural")
+    assert po_out.contains(".match $$g")
+
+    for pair in [
+        ("ru", "nplurals=4;"), ("uk", "nplurals=4;"), ("cs", "nplurals=4;"),
+        ("sk", "nplurals=4;"), ("sl", "nplurals=4;"), ("lt", "nplurals=4;"),
+        ("ro", "nplurals=3;"), ("cy", "nplurals=6;"), ("ga", "nplurals=5;"),
+        ("fr", "nplurals=3;"), ("es", "nplurals=3;"), ("it", "nplurals=3;"), ("pt", "nplurals=3;"),
+    ] {
+        let loc = Locale.parse(pair.0)?
+        let cp = Catalog.new(loc)
+        cp.insert(loc, "hi", "Hi")
+        let exported = cp.to_po(loc)
+        assert exported.contains(pair.1)
+    }
+
+    // 4. ARB omitted "type" infers from template (:number / :percent input=ratio / "decimal")
+    let arb_infer = r#"{
+        "@@locale": "en",
+        "pct": "{$r :percent input=ratio}",
+        "@pct": { "placeholders": { "r": { "example": "0.75" } } },
+        "amt": "{$a :number minFractionDigits=2}",
+        "@amt": { "placeholders": { "a": { "type": "decimal" } } }
+    }"#
+    let c_arb = Catalog.from_arb(en, en, arb_infer)?
+    let rep = CatalogAudit.default().verify(c_arb)
+    assert rep.issues.is_empty()
+}
+
+test "i18n.gen P0 & v1.1.0: .List XSS, derived/reserved collisions, Localizer mode, and direct lowering" {
+    let en = Locale.parse("en-US")?
+    let de_ch = Locale.parse("de-CH")?
+
+    // 1. Derived-name collision (foo + foo_html) and reserved internal symbol collision (resolve_locale)
+    let c_der = Catalog.from_json(en, en, r#"{"foo":"{#bold}A{/bold}","foo_html":"B"}"#)?
+    let r_der = i18n.gen.generate_from_catalog(c_der, i18n.gen.CodegenOptions { emit_mode: .TextAndMarkupHtml, ..i18n.gen.CodegenOptions.default() })
+    assert !r_der.is_ok()
+    assert r_der.diagnostics[0u64].code == .NameCollision
+
+    let c_res = Catalog.from_json(en, en, r#"{"resolve_locale":"A"}"#)?
+    c_res.merge_json(de_ch, r#"{"resolve_locale":"B"}"#)?
+    let r_res = i18n.gen.generate_from_catalog(c_res, i18n.gen.CodegenOptions.default())
+    assert !r_res.is_ok()
+    assert r_res.diagnostics[0u64].code == .NameCollision
+
+    // 2. .List HTML XSS escape, Swiss numeric HTML escape, DispatchMode.Localizer, and direct MF2 formatters
+    let arb = r#"{
+        "@@locale": "en-US",
+        "tags": "Tags: {#bold}{$items :list}{/bold}",
+        "@tags": { "placeholders": { "items": { "type": "List" } } },
+        "metric": "Size {$b :bytes base=binary}, score {$p :percent}, views {$v :compact}, dist {$d :unit unit=kilometer}",
+        "@metric": {
+            "placeholders": {
+                "b": { "type": "u64" },
+                "p": { "type": "int" },
+                "v": { "type": "int" },
+                "d": { "type": "Decimal" }
+            }
+        }
+    }"#
+    let res = i18n.gen.generate_from_sources(
+        [i18n.gen.SourceFile { path: "en.arb", source: arb }],
+        i18n.gen.CodegenOptions {
+            target_namespace: "loc.msg"
+            base_locale: "en-US"
+            dispatch_mode: .Localizer
+            emit_into: true
+            ..i18n.gen.CodegenOptions.default()
+        },
+    )
+    assert res.is_ok()
+    let .Some(gen_file) = res.file else { assert false; return }
+    assert gen_file.content.contains("needs { i18n.Localizer }")
+    assert gen_file.content.contains("i18n.escape_html_bdi_into(i18n.format_list(")
+    assert gen_file.content.contains("i18n.format_bytes_auto_into(")
+    assert gen_file.content.contains("i18n.format_percent_i64_into(")
+    assert gen_file.content.contains("i18n.format_compact_into(")
+    assert gen_file.content.contains("i18n.format_measure_into(")
+}
+
+test "v1.1.0 Translator methods and needs { Localizer } free helpers cover all v0.5/v0.6 core APIs" {
+    let en = Locale.parse("en-US")?
+    let tr_loc = Locale.parse("tr-TR")?
+    let tr = Translator.for_locale(en)
+    let tr_tr = Translator.for_locale(tr_loc)
+
+    let qty = decimal.Decimal.parse("12.5")?
+    let ten = decimal.Decimal.parse("10")?
+    let twenty = decimal.Decimal.parse("20")?
+    let dur = DurationFields { hours: 1i64, minutes: 30i64 }
+    let d1 = std.time.date(2026i32, 3u8, 10u8)?
+    let d2 = std.time.date(2026i32, 3u8, 15u8)?
+
+    // Translator methods (13)
+    assert tr.measure(qty, .Length(.Kilometer), MeasureOptions.default()) == format_measure(en, qty, .Length(.Kilometer), MeasureOptions.default())
+    let mb = std.bytes.Bytes.with_capacity(32u64)
+    tr.measure_into(qty, .Length(.Kilometer), MeasureOptions.default(), mut mb)
+    assert (try mb.into_str()).ok() == .Some(tr.measure(qty, .Length(.Kilometer), MeasureOptions.default()))
+    assert tr.duration(dur, .Short) == format_duration(en, dur, .Short)
+    assert tr.date_skeleton(d1, .YMMMd) == format_date_skeleton(en, d1, .YMMMd)
+    assert tr.number_range(ten, twenty, NumberOptions.default()) == format_number_range(en, ten, twenty, NumberOptions.default())
+    assert tr.currency_range(ten, twenty, .USD, CurrencyOptions.default()) == format_currency_range(en, ten, twenty, .USD, CurrencyOptions.default())
+    assert tr.date_range(d1, d2, .YMMMd) == format_date_range(en, d1, d2, .YMMMd)
+    assert tr.collator(CollatorOptions.default()).compare("a", "b") == .Less
+    assert tr_tr.to_upper("i") == "İ"
+    assert tr_tr.to_lower("I") == "ı"
+    assert tr.to_title("hello world") == "Hello World"
+    assert tr.script_name("Arab") == script_name(en, "Arab")
+    let seg_tr = tr.sentence_segmenter("Hi. Bye.")
+    assert seg_tr.next().is_some()
+
+    // needs { Localizer } free helpers (13)
+    provide { Localizer.Static(en) } {
+        assert localizer_measure(qty, .Length(.Kilometer), MeasureOptions.default()) == format_measure(en, qty, .Length(.Kilometer), MeasureOptions.default())
+        let lb = std.bytes.Bytes.with_capacity(32u64)
+        localizer_measure_into(qty, .Length(.Kilometer), MeasureOptions.default(), mut lb)
+        assert (try lb.into_str()).ok() == .Some(localizer_measure(qty, .Length(.Kilometer), MeasureOptions.default()))
+        assert localizer_duration(dur, .Short) == format_duration(en, dur, .Short)
+        assert localizer_date_skeleton(d1, .YMMMd) == format_date_skeleton(en, d1, .YMMMd)
+        assert localizer_number_range(ten, twenty, NumberOptions.default()) == format_number_range(en, ten, twenty, NumberOptions.default())
+        assert localizer_currency_range(ten, twenty, .USD, CurrencyOptions.default()) == format_currency_range(en, ten, twenty, .USD, CurrencyOptions.default())
+        assert localizer_date_range(d1, d2, .YMMMd) == format_date_range(en, d1, d2, .YMMMd)
+        assert localizer_collator(CollatorOptions.default()).compare("a", "b") == .Less
+        assert localizer_to_upper("abc") == "ABC"
+        assert localizer_to_lower("ABC") == "abc"
+        assert localizer_to_title("hello world") == "Hello World"
+        assert localizer_script_name("Arab") == script_name(en, "Arab")
+        let seg_loc = localizer_sentence_segmenter("One. Two.")
+        assert seg_loc.next().is_some()
+    }
+}
+
+test "CompiledMessage: NFC canonicalization for MF2 variable names and :string selector keys" {
+    let en = Locale.parse("en-US")?
+    // Non-NFC (NFD) variable name in template matches NFC arg name, and vice versa
+    let c1 = CompiledMessage.compile("Hi {$$cafe\u{0301}}!")?
+    assert c1.format(en, [arg_str("caf\u{00E9}", "Ada")]) == "Hi Ada!"
+    assert c1.format(en, [arg_str("cafe\u{0301}", "Ada")]) == "Hi Ada!"
+
+    // Non-NFC :string selector operand matches NFC variant key (and NFD variant key matches NFC operand)
+    let c2 = CompiledMessage.compile(".input {$$k :string} .match $$k caf\u{00E9} {{matched-nfc}} * {{fallback}}")?
+    assert c2.format(en, [arg_str("k", "cafe\u{0301}")]) == "matched-nfc"
+    assert c2.format(en, [arg_str("k", "caf\u{00E9}")]) == "matched-nfc"
+    assert c2.format(en, [arg_str("k", "other")]) == "fallback"
+
+    // Duplicate variant keys that are canonically equivalent under NFC are rejected at compile time
+    assert (try CompiledMessage.compile(".input {$$k :string} .match $$k caf\u{00E9} {{a}} cafe\u{0301} {{b}} * {{c}}")).is_err()
+    // Duplicate declarations that are canonically equivalent under NFC are rejected at compile time
+    assert (try CompiledMessage.compile(".local $$caf\u{00E9} = {1} .local $$cafe\u{0301} = {2} {{ok}}")).is_err()
+}

@@ -1,0 +1,469 @@
+/// BCP 47 / RFC 5646 locale tag parser, canonicalizer, Unicode `-u-` extensions,
+/// likely subtags, RTL directionality, and `NonEmptyVec` fallback chains.
+namespace i18n
+
+/// Writing direction of a locale's script (`Ltr` or `Rtl`).
+@derive(Copy, Eq, Hash, Show)
+pub enum TextDirection {
+    /// Left-to-right writing direction (e.g. Latin, Cyrillic, Greek, CJK, Devanagari).
+    Ltr
+    /// Right-to-left writing direction (e.g. Arabic, Hebrew, Syriac, Thaana, Adlam).
+    Rtl
+}
+
+/// Returns the HTML/CSS `dir` attribute value (`"ltr"` or `"rtl"`).
+pub fn TextDirection.as_str(d: TextDirection) -> str {
+    match d { .Ltr => "ltr", .Rtl => "rtl" }
+}
+
+/// Canonical BCP 47 locale tag (`language[-Script][-REGION][-variant]*[-u-...]`).
+/// Core subtags (`language`, `script`, `r#region`, `extensions`) are inline `Copy` ASCII
+/// values (zero heap allocations). Note: `region` is a reserved keyword in Blood, so the
+/// struct field is `r#region` and `Locale.region_code()` provides a keyword-free accessor.
+@derive(Eq, Ord, Hash, Show)
+pub struct Locale {
+    /// Canonical lowercase ISO 639 primary language subtag (e.g. `"en"`, `"zh"`, `"fil"`).
+    pub language: Language
+    /// Optional title-cased ISO 15924 script subtag (e.g. `"Hans"`, `"Latn"`, `"Cyrl"`).
+    pub script: Option<Script> = .None
+    /// Optional ISO 3166-1 alpha-2 or UN M.49 numeric region subtag (e.g. `"US"`, `"419"`).
+    pub r#region: Option<Region> = .None
+    /// Canonical lowercase BCP 47 variant subtags, sorted and deduplicated (max `MAX_VARIANT_COUNT`).
+    pub variants: Vec<str> = []
+    /// Preserved BCP 47 `-u-` Unicode locale extensions (`ca`, `co`, `hc`, `kb`, `kf`, `kn`, `ms`, `nu`).
+    pub extensions: UnicodeExtensions = UnicodeExtensions {}
+}
+
+impl std.SipHash for Locale {
+    fn sip_hash(x: Locale, key: std.crypto.SipKey) -> u64 {
+        let h = std.SipHash.sip_hash(x.language, key)
+        if x.script is .Some(s) { h = h ^ std.SipHash.sip_hash(s, key).rotate_left(11u64) ^ 0xA1u64 }
+        if x.r#region is .Some(r) { h = h ^ std.SipHash.sip_hash(r, key).rotate_left(23u64) ^ 0xB2u64 }
+        if !x.extensions.is_empty() { h = h ^ std.SipHash.sip_hash(x.extensions, key).rotate_left(37u64) ^ 0xC3u64 }
+        let vi = 0u64
+        while vi < x.variants.len() {
+            let vb: [u8] = x.variants[vi]
+            h = h ^ key.hash13(vb).rotate_left((vi * 7u64 + 5u64) & 63u64) ^ 0xD4u64
+            vi = vi + 1u64
+        }
+        key.hash13_le(h, 8u64)
+    }
+}
+
+/// Returns the writing direction (`Ltr` or `Rtl`) for `l`, honoring explicit script
+/// overrides (e.g. `ar-Latn` -> `.Ltr`, `az-Arab` / `pa-PK` / `ff-Adlm` -> `.Rtl`)
+/// and CLDR v48 likely scripts for multi-script regions and RTL languages. Zero heap allocs.
+pub fn Locale.direction(l: Locale) -> TextDirection {
+    if l.script is .Some(s) { return if is_rtl_script(s) { .Rtl } else { .Ltr } }
+    if l.r#region is .Some(r) {
+        if cldr_likely_lr(l.language, r) is .Some(s) {
+            return if is_rtl_script(s) { .Rtl } else { .Ltr }
+        }
+    }
+    if is_rtl_language(l.language) { .Rtl } else { .Ltr }
+}
+
+/// Returns `true` when `l` uses a right-to-left script. Zero heap allocations.
+pub fn Locale.is_rtl(l: Locale) -> bool { l.direction() == .Rtl }
+
+/// Parses and canonicalizes a BCP 47 / RFC 5646 locale tag (also accepting `_`
+/// separators such as `"pt_BR"`). Normalizes case (`ll-Ssss-RR`), resolves legacy
+/// aliases (`iw` -> `he`, `in` -> `id`, `zh-CN` -> `zh-Hans-CN`, `zh-SG` -> `zh-Hans-SG`),
+/// preserves Unicode `-u-` extensions (`ca`, `co`, `hc`, `kb`, `kf`, `kn`, `ms`, `nu`) in canonical order,
+/// validates all other extensions, and performs zero heap allocations on variant-free tags.
+///
+/// ```blood
+/// let loc = i18n.Locale.parse("zh_cn")?
+/// assert loc.to_bcp47() == "zh-Hans-CN"
+/// ```
+pub fn Locale.parse(input: str) -> Locale fails { Error } {
+    let n = input.len()
+    if n == 0u64 { fail Error.InvalidLocale { input: "" } }
+    if n > MAX_LOCALE_TAG_LEN { fail Error.InputTooLong { len: n, limit: MAX_LOCALE_TAG_LEN } }
+    let raw: [u8] = input
+    let starts = [0u8; 32]
+    let lens = [0u8; 32]
+    let .Some(count) = split_locale_spans(raw, mut starts, mut lens) else {
+        fail Error.InvalidLocale { input: input.clone() }
+    }
+
+    if n <= 16u64 && count >= 2u64 {
+        let gf_buf = [0u8; 16]
+        let gi = 0u64
+        while gi < n {
+            let ch = raw[gi]
+            gf_buf[gi] = if ch == 95u8 { 45u8 } else { std.text.ascii_lower(ch) }
+            gi = gi + 1u64
+        }
+        let lower_full = (try std.bytes.to_str_ascii(gf_buf[0u64..n])).ok() ?? ""
+        if canonical_grandfathered(lower_full) is .Some(mapped) {
+            return parse_canonical_str(mapped)?
+        }
+    }
+    let .Some(loc) = parse_subtag_spans(raw, input, starts, lens, count) else {
+        fail Error.InvalidLocale { input: input.clone() }
+    }
+    loc
+}
+
+/// Constructs and canonicalizes a `Locale` from explicit subtag components,
+/// validating that each argument belongs to its respective BCP 47 slot.
+pub fn Locale.from_parts(
+    language: str,
+    script: Option<str>,
+    region_val: Option<str>,
+    variants: Vec<str>,
+) -> Locale fails { Error } {
+    let l_len = language.len()
+    if !all_ascii_alpha(language) || !((l_len >= 2u64 && l_len <= 3u64) || (l_len >= 5u64 && l_len <= 8u64)) {
+        fail Error.InvalidLocale { input: language.clone() }
+    }
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    b.push_str(language)
+    if script is .Some(s) {
+        if s.len() != 4u64 || !all_ascii_alpha(s) { fail Error.InvalidLocale { input: s.clone() } }
+        b.push_byte(45u8)
+        b.push_str(s)
+    }
+    if region_val is .Some(r) {
+        let valid_reg = (r.len() == 2u64 && all_ascii_alpha(r)) || (r.len() == 3u64 && all_ascii_digit(r))
+        if !valid_reg { fail Error.InvalidLocale { input: r.clone() } }
+        b.push_byte(45u8)
+        b.push_str(r)
+    }
+    if variants.len() > MAX_VARIANT_COUNT { fail Error.InvalidLocale { input: language.clone() } }
+    for v in variants {
+        if !all_ascii_alnum(v) || !is_variant_subtag(v) { fail Error.InvalidLocale { input: v.clone() } }
+        b.push_byte(45u8)
+        b.push_str(v)
+    }
+    Locale.parse((try b.into_str()).ok() ?? "")?
+}
+
+/// Returns the canonical lowercase primary language string (inline SSO, zero heap allocs).
+pub fn Locale.language_code(l: Locale) -> str { l.language.to_str() }
+
+/// Returns the optional region subtag string without requiring raw identifier syntax.
+pub fn Locale.region_code(l: Locale) -> Option<str> {
+    match l.r#region { .Some(r) => .Some(r.to_str()), .None => .None }
+}
+
+/// Returns the optional script subtag string.
+pub fn Locale.script_code(l: Locale) -> Option<str> {
+    match l.script { .Some(s) => .Some(s.to_str()), .None => .None }
+}
+
+/// Returns the preserved BCP 47 `-u-hc-*` hour cycle extension, if present.
+pub fn Locale.hour_cycle(l: Locale) -> Option<HourCycle> { l.extensions.hour_cycle }
+
+/// Returns the preserved BCP 47 `-u-nu-*` numbering system extension, if present.
+pub fn Locale.numbering_system(l: Locale) -> Option<str> {
+    match l.extensions.numbering_system() { .Some(v) => .Some(v.to_str()), .None => .None }
+}
+
+/// Returns the preserved BCP 47 `-u-ca-*` calendar extension, if present.
+pub fn Locale.calendar(l: Locale) -> Option<str> {
+    match l.extensions.calendar() { .Some(v) => .Some(v.to_str()), .None => .None }
+}
+
+/// Returns the preserved BCP 47 `-u-co-*` collation extension, if present.
+pub fn Locale.collation(l: Locale) -> Option<str> {
+    match l.extensions.collation() { .Some(v) => .Some(v.to_str()), .None => .None }
+}
+
+/// Returns the preserved BCP 47 `-u-kf-*` collation case-first extension, if present.
+pub fn Locale.case_first(l: Locale) -> Option<CaseFirst> { l.extensions.case_first() }
+
+/// Returns the preserved BCP 47 `-u-kn-*` collation numeric extension, if present.
+pub fn Locale.collation_numeric(l: Locale) -> Option<bool> { l.extensions.collation_numeric() }
+
+/// Returns the preserved BCP 47 `-u-kb-*` collation backwards-accents extension, if present.
+pub fn Locale.collation_backwards(l: Locale) -> Option<bool> { l.extensions.collation_backwards() }
+
+/// Returns the preserved BCP 47 `-u-ms-*` measurement system extension, if present.
+pub fn Locale.measurement(l: Locale) -> Option<str> {
+    match l.extensions.measurement() { .Some(v) => .Some(v.to_str()), .None => .None }
+}
+
+/// Returns a copy of `l` with all Unicode `-u-` extensions removed.
+pub fn Locale.without_extensions(l: Locale) -> Locale {
+    Locale { language: l.language, script: l.script, r#region: l.r#region, variants: l.variants.clone(), extensions: UnicodeExtensions.empty() }
+}
+
+/// Returns a copy of `l` with its BCP 47 `-u-hc-*` hour-cycle extension set to `hour_cycle`,
+/// preserving all other subtags, variants, and `-u-` Unicode extensions (`nu`, `ca`, `co`, `ms`, etc.).
+pub fn Locale.with_hour_cycle(l: Locale, hour_cycle: HourCycle) -> Locale
+    ensures { r => match r.extensions.hour_cycle { .Some(hc) => hc == hour_cycle, .None => false } }
+{
+    let ext = UnicodeExtensions { hour_cycle: .Some(hour_cycle), ..l.extensions }
+    Locale { language: l.language, script: l.script, r#region: l.r#region, variants: l.variants.clone(), extensions: ext }
+}
+
+priv fn effective_script_subtag(l: Locale) -> Option<Script> {
+    if l.script is .Some(s) { return .Some(s) }
+    likely_subtags_lookup(l.language, .None, l.r#region).0
+}
+
+priv fn effective_region_subtag(l: Locale) -> Option<Region> {
+    if l.r#region is .Some(r) { return .Some(r) }
+    likely_subtags_lookup(l.language, l.script, .None).1
+}
+
+/// Returns the effective script (explicit script if present, else CLDR likely script).
+pub fn Locale.effective_script(l: Locale) -> Option<str> {
+    match effective_script_subtag(l) { .Some(s) => .Some(s.to_str()), .None => .None }
+}
+
+/// Returns the effective region (explicit region if present, else CLDR likely region).
+pub fn Locale.effective_region(l: Locale) -> Option<str> {
+    match effective_region_subtag(l) { .Some(r) => .Some(r.to_str()), .None => .None }
+}
+
+/// Expands missing script and region subtags using CLDR likely-subtag defaults,
+/// preserving variants and `-u-` Unicode extensions.
+pub fn Locale.add_likely_subtags(l: Locale) -> Locale {
+    let res = likely_subtags_lookup(l.language, l.script, l.r#region)
+    Locale { language: l.language, script: res.0, r#region: res.1, variants: l.variants.clone(), extensions: l.extensions }
+}
+
+/// Removes script and region subtags that `add_likely_subtags()` recovers cleanly
+/// (CLDR UTS #35 §4.3 `removeLikelySubtags`), preserving variants and `-u-` extensions.
+pub fn Locale.minimize(l: Locale) -> Locale {
+    let target = likely_subtags_lookup(l.language, l.script, l.r#region)
+    if likely_subtags_lookup(l.language, .None, .None) == target {
+        return Locale { language: l.language, script: .None, r#region: .None, variants: l.variants.clone(), extensions: l.extensions }
+    }
+    if target.1 is .Some(r) {
+        if likely_subtags_lookup(l.language, .None, .Some(r)) == target {
+            return Locale { language: l.language, script: .None, r#region: .Some(r), variants: l.variants.clone(), extensions: l.extensions }
+        }
+    }
+    if target.0 is .Some(s) {
+        if likely_subtags_lookup(l.language, .Some(s), .None) == target {
+            return Locale { language: l.language, script: .Some(s), r#region: .None, variants: l.variants.clone(), extensions: l.extensions }
+        }
+    }
+    Locale { language: l.language, script: target.0, r#region: target.1, variants: l.variants.clone(), extensions: l.extensions }
+}
+
+/// Zero-allocation buffer writer for the canonical BCP 47 tag (`"en"`, `"pt-BR"`,
+/// `"zh-Hans-CN"`, `"en-US-u-ca-gregory-hc-h23"`).
+pub fn Locale.to_bcp47_into(l: Locale, mut out: std.bytes.Bytes) {
+    l.language.write_into(mut out)
+    if l.script is .Some(s) { out.push_byte(45u8); s.write_into(mut out) }
+    if l.r#region is .Some(r) { out.push_byte(45u8); r.write_into(mut out) }
+    for v in l.variants { out.push_byte(45u8); out.push_str(v) }
+    l.extensions.write_bcp47_into(mut out)
+}
+
+/// Formats the canonical BCP 47 tag (`"en"`, `"pt-BR"`, `"zh-Hans-CN"`, `"en-US-u-hc-h23"`).
+pub fn Locale.to_bcp47(l: Locale) -> str {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    l.to_bcp47_into(mut out)
+    (try out.into_str()).ok() ?? ""
+}
+
+/// Formats the Open Graph `og:locale` identifier (`"en_US"`, `"pt_BR"`, `"zh_CN"`,
+/// `"de_DE"`), filling missing regions via CLDR likely subtags.
+pub fn Locale.to_og_locale(l: Locale) -> str {
+    match effective_region_subtag(l) {
+        .Some(r) => {
+            let out = std.bytes.Bytes.with_capacity(l.language.len() + r.len() + 1u64)
+            l.language.write_into(mut out)
+            out.push_byte(95u8)
+            r.write_into(mut out)
+            (try out.into_str()).ok() ?? ""
+        }
+        .None => l.language.to_str()
+    }
+}
+
+/// Formats a lowercase URL path slug (`"en"`, `"es"`, `"zh-hans"`, `"pt-br"`).
+pub fn Locale.to_url_slug(l: Locale) -> str { ascii_lower_compact(l.to_bcp47()) }
+
+/// Generates the ordered, deduplicated, guaranteed non-empty fallback chain from
+/// most-specific to least-specific (stripping `-u-` extensions, then variants
+/// right-to-left, then region, then script).
+pub fn Locale.fallback_chain(l: Locale) -> std.NonEmptyVec<Locale>
+    ensures { r => r.len() >= 1u64 }
+{
+    let cur = l.clone()
+    let chain = std.NonEmptyVec.one<Locale>(cur.clone())
+    if !cur.extensions.is_empty() {
+        cur = Locale { language: cur.language, script: cur.script, r#region: cur.r#region, variants: cur.variants.clone(), extensions: UnicodeExtensions.empty() }
+        chain.push(cur.clone())
+    }
+    while !cur.variants.is_empty() {
+        let next_v = cur.variants.clone()
+        let _ = (try next_v.pop()).ok()
+        cur = Locale { language: cur.language, script: cur.script, r#region: cur.r#region, variants: move next_v, extensions: UnicodeExtensions.empty() }
+        chain.push(cur.clone())
+    }
+    if cur.r#region.is_some() {
+        cur = Locale { language: cur.language, script: cur.script, r#region: .None, variants: [], extensions: UnicodeExtensions.empty() }
+        chain.push(cur.clone())
+    }
+    if cur.script.is_some() {
+        cur = Locale { language: cur.language, script: .None, r#region: .None, variants: [], extensions: UnicodeExtensions.empty() }
+        chain.push(cur)
+    }
+    chain
+}
+
+priv fn parse_canonical_str(canonical: str) -> Locale fails { Error } {
+    let raw: [u8] = canonical
+    let starts = [0u8; 32]
+    let lens = [0u8; 32]
+    if split_locale_spans(raw, mut starts, mut lens) is .Some(count) {
+        if parse_subtag_spans(raw, canonical, starts, lens, count) is .Some(loc) { return loc }
+    }
+    fail Error.InvalidLocale { input: canonical.clone() }
+}
+
+priv fn split_locale_spans(raw: [u8], mut starts: [u8; 32], mut lens: [u8; 32]) -> Option<u64> {
+    let count = 0u64
+    let start = 0u64
+    let i = 0u64
+    let n = raw.len()
+    while i <= n {
+        let is_sep = i == n || raw[i] == 45u8 || raw[i] == 95u8
+        if is_sep {
+            if i == start { return .None }
+            let sub_len = i - start
+            if sub_len > 8u64 || count >= 32u64 { return .None }
+            starts[count] = start.to_u8()
+            lens[count] = sub_len.to_u8()
+            count = count + 1u64
+            start = i + 1u64
+        } else if !is_ascii_alnum(raw[i]) {
+            return .None
+        }
+        i = i + 1u64
+    }
+    if count == 0u64 { .None } else { .Some(count) }
+}
+
+priv fn parse_locale_variants(
+    raw: [u8],
+    input: str,
+    starts: [u8],
+    lens: [u8],
+    start_idx: u64,
+    count: u64,
+) -> Option<(Vec<str>, u64, u64)> {
+    let variants: Vec<str> = []
+    let variants_bcp47_len = 0u64
+    let idx = start_idx
+    while idx < count {
+        let vs = starts[idx].to_u64()
+        let vl = lens[idx].to_u64()
+        if !is_variant_span(raw, vs, vs + vl) { break }
+        if variants.len() >= MAX_VARIANT_COUNT { return .None }
+        let v_lower = ascii_lower_compact(input[vs..(vs + vl)].clone())
+        if variants.contains(v_lower) { return .None }
+        variants_bcp47_len = variants_bcp47_len + 1u64 + vl
+        variants.push(move v_lower)
+        let k = variants.len() - 1u64
+        while k > 0u64 && variants[k].cmp(variants[k - 1u64]) == .Less {
+            variants.swap(k, k - 1u64)
+            k = k - 1u64
+        }
+        idx = idx + 1u64
+    }
+    .Some((move variants, variants_bcp47_len, idx))
+}
+
+priv fn parse_locale_extensions(
+    raw: [u8],
+    starts: [u8],
+    lens: [u8],
+    start_idx: u64,
+    count: u64,
+) -> Option<UnicodeExtensions> {
+    let seen_mask = 0u64
+    let extensions = UnicodeExtensions.empty()
+    let idx = start_idx
+    while idx < count {
+        if lens[idx] != 1u8 { return .None }
+        let sb = std.text.ascii_lower(raw[starts[idx].to_u64()])
+        if sb == 120u8 {
+            idx = idx + 1u64
+            if idx >= count { return .None }
+            while idx < count {
+                let pl = lens[idx]
+                if pl < 1u8 || pl > 8u8 { return .None }
+                idx = idx + 1u64
+            }
+        } else {
+            let bit_idx: u64 = if sb >= 48u8 && sb <= 57u8 { (sb - 48u8).to_u64() } else { (10u8 + (sb - 97u8)).to_u64() }
+            let mask = 1u64 << bit_idx
+            if (seen_mask & mask) != 0u64 { return .None }
+            seen_mask = seen_mask | mask
+            idx = idx + 1u64
+            let ext_start = idx
+            while idx < count && lens[idx] >= 2u8 { idx = idx + 1u64 }
+            if idx == ext_start { return .None }
+            if sb == 117u8 { extensions = parse_unicode_extensions(raw, starts, lens, ext_start, idx) }
+        }
+    }
+    .Some(extensions)
+}
+
+priv fn parse_subtag_spans(raw: [u8], input: str, starts: [u8; 32], lens: [u8; 32], count: u64) -> Option<Locale> {
+    let p0_s = starts[0u64].to_u64()
+    let p0_len = lens[0u64].to_u64()
+    if !span_all_alpha(raw, p0_s, p0_s + p0_len) || !((p0_len >= 2u64 && p0_len <= 3u64) || (p0_len >= 5u64 && p0_len <= 8u64)) {
+        return .None
+    }
+    let lang = Language { raw: pack_lower_u64_span(raw, p0_s, p0_s + p0_len) }
+    let idx = 1u64
+
+    if p0_len <= 3u64 && idx < count {
+        let cs = starts[idx].to_u64()
+        let cl = lens[idx].to_u64()
+        if cl == 3u64 && span_all_alpha(raw, cs, cs + cl) {
+            let ext_lang = Language { raw: pack_lower_u64_span(raw, cs, cs + cl) }
+            lang = canonical_extlang(lang, ext_lang) ?? ext_lang
+            idx = idx + 1u64
+        }
+    }
+
+    let lang_alias = canonical_language_alias(lang)
+    lang = lang_alias.0
+    let script: Option<Script> = lang_alias.1
+    let reg: Option<Region> = lang_alias.2
+
+    if idx < count {
+        let cs = starts[idx].to_u64()
+        let cl = lens[idx].to_u64()
+        if cl == 4u64 && span_all_alpha(raw, cs, cs + cl) {
+            script = .Some(canonical_script_alias(Script { raw: pack_title_u32_span(raw, cs) }))
+            idx = idx + 1u64
+        }
+    }
+
+    if idx < count {
+        let cs = starts[idx].to_u64()
+        let cl = lens[idx].to_u64()
+        if cl == 2u64 && span_all_alpha(raw, cs, cs + cl) {
+            reg = .Some(canonical_region_alias(Region { raw: pack_upper_u32_span(raw, cs, 2u64) }))
+            idx = idx + 1u64
+        } else if cl == 3u64 && span_all_digit(raw, cs, cs + cl) {
+            reg = .Some(Region { raw: pack_upper_u32_span(raw, cs, 3u64) })
+            idx = idx + 1u64
+        }
+    }
+    if script.is_none() { script = canonical_implied_script(lang, reg) }
+
+    let .Some((variants, variants_bcp47_len, next_idx)) = parse_locale_variants(raw, input, starts, lens, idx, count) else { return .None }
+    let .Some(extensions) = parse_locale_extensions(raw, starts, lens, next_idx, count) else { return .None }
+
+    let canon_len = lang.len()
+        + (if script.is_some() { 5u64 } else { 0u64 })
+        + (match reg { .Some(r) => 1u64 + r.len(), .None => 0u64 })
+        + variants_bcp47_len
+        + unicode_extensions_bcp47_len(extensions)
+    if canon_len > MAX_LOCALE_TAG_LEN { return .None }
+
+    .Some(Locale { language: lang, script, r#region: reg, variants: move variants, extensions })
+}

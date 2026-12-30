@@ -1,0 +1,237 @@
+/// Official Unicode MessageFormat 2.0 Working Group (LDML48.2) conformance test runner.
+/// Executes all 461 embedded vectors from `tests/conformance_mf2_data.blood` offline with
+/// `caps: []` and zero host filesystem access.
+namespace i18n
+
+priv fn cf_read_u16_le(blob: [u8], pos: u64) -> u64 {
+    blob[pos].to_u64() | (blob[pos + 1u64].to_u64() << 8u64)
+}
+
+priv fn cf_slice_str(blob: [u8], pos: u64, len: u64) -> str {
+    if len == 0u64 { return "" }
+    (try std.bytes.to_str(blob[pos..pos + len])).ok() ?? ""
+}
+
+priv fn cf_err_from_code(code: u8) -> FormatErrorKind {
+    match code {
+        0u8 => .SyntaxError
+        1u8 => .DuplicateDeclaration
+        2u8 => .DuplicateOptionName
+        3u8 => .DuplicateVariant
+        4u8 => .MissingFallbackVariant
+        5u8 => .MissingSelectorAnnotation
+        6u8 => .VariantKeyMismatch
+        7u8 => .UnknownFunction
+        8u8 => .UnresolvedVariable
+        9u8 => .BadOperand
+        10u8 => .BadOption
+        11u8 => .BadSelector
+        _ => .NotFormattable
+    }
+}
+
+@derive(Copy)
+priv struct WgTestParsed {
+    input: decimal.Decimal
+    dp: u8
+    fails_format: bool
+    fails_select: bool
+}
+
+priv fn wg_parse_test_ctx(context: Mf2FunctionContext) -> Result<WgTestParsed, FormatErrorKind> {
+    let .Some(dec) = arg_to_decimal_strict(context.operand, true) else {
+        return .Err(.BadOperand)
+    }
+    let dp = 0u8
+    if context.option("decimalPlaces") is .Some(dp_s) {
+        if dp_s == "0" { dp = 0u8 }
+        else if dp_s == "1" { dp = 1u8 }
+        else { return .Err(.BadOption) }
+    }
+    let fails_format = false
+    let fails_select = false
+    if context.option("fails") is .Some(f_s) {
+        if f_s == "always" { fails_format = true; fails_select = true }
+        else if f_s == "format" { fails_format = true }
+        else if f_s == "select" { fails_select = true }
+        else if f_s != "never" { return .Err(.BadOption) }
+    }
+    .Ok(WgTestParsed { input: dec, dp, fails_format, fails_select })
+}
+
+priv fn wg_format_decimal(dec: decimal.Decimal, dp: u8) -> str {
+    let neg = dec.is_negative()
+    let mag = dec.abs()
+    let trunc_int = (try mag.round_dp_with(0u8, .TowardZero)).ok() ?? decimal.Decimal.ZERO
+    let int_s = "$trunc_int"
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    if neg { out.push_byte(45u8) }
+    out.push_str(int_s)
+    if dp == 1u8 {
+        let frac = (try mag.checked_sub(trunc_int)).ok() ?? decimal.Decimal.ZERO
+        let tenth = (try frac.checked_mul(decimal.Decimal.TEN)).ok() ?? decimal.Decimal.ZERO
+        let d1 = (try tenth.round_dp_with(0u8, .TowardZero)).ok() ?? decimal.Decimal.ZERO
+        out.push_byte(46u8)
+        out.push_str("$d1")
+    }
+    (try out.into_str()).ok() ?? "0"
+}
+
+/// Official MF2 WG test-only function registry (`:test:function`, `:test:select`, `:test:format`).
+priv layer WgTestMf2Functions: Mf2Functions {
+    fn has_function(name: str) -> bool {
+        name == "test:function" || name == "test:select" || name == "test:format"
+    }
+
+    fn format_value(context: Mf2FunctionContext) -> Result<str, FormatErrorKind> {
+        if context.name == "test:select" {
+            let _ = wg_parse_test_ctx(context)?
+            return .Err(.NotFormattable)
+        }
+        if context.name != "test:function" && context.name != "test:format" {
+            return .Err(.UnknownFunction)
+        }
+        let p = wg_parse_test_ctx(context)?
+        if p.fails_format { return .Err(.BadOption) }
+        .Ok(wg_format_decimal(p.input, p.dp))
+    }
+
+    fn match_selector(context: Mf2FunctionContext, key: str) -> Result<u8, FormatErrorKind> {
+        if context.name == "test:format" {
+            let _ = wg_parse_test_ctx(context)?
+            return .Err(.BadSelector)
+        }
+        if context.name != "test:function" && context.name != "test:select" {
+            return .Err(.UnknownFunction)
+        }
+        let p = wg_parse_test_ctx(context)?
+        if !key.is_empty() && p.fails_select { return .Err(.BadOption) }
+        if p.input == decimal.Decimal.ONE {
+            if p.dp == 1u8 {
+                if key == "1.0" { return .Ok(2u8) }
+                if key == "1" { return .Ok(1u8) }
+            } else if key == "1" {
+                return .Ok(1u8)
+            }
+        }
+        .Ok(0u8)
+    }
+}
+
+priv fn err_lists_match(got: [FormatError], want: [FormatErrorKind]) -> bool {
+    if got.len() != want.len() { return false }
+    // Verify multiset / ordered match (all expected error kinds present).
+    let used: Vec<bool> = Vec.with_capacity<bool>(got.len())
+    let k = 0u64
+    while k < got.len() { used.push(false); k = k + 1u64 }
+    let wi = 0u64
+    while wi < want.len() {
+        let found = false
+        let gi = 0u64
+        while gi < got.len() {
+            if !used[gi] && got[gi].kind == want[wi] {
+                used[gi] = true
+                found = true
+                break
+            }
+            gi = gi + 1u64
+        }
+        if !found { return false }
+        wi = wi + 1u64
+    }
+    true
+}
+
+test "conformance: official Unicode MF2 WG LDML48.2 suite (461 vectors)" {
+    let blob = MF2_WG_BLOB
+    let pos = 0u64
+    let n = blob.len()
+    let total = 0u64
+    let nfc_skipped = 0u64
+    let passed = 0u64
+    let failures: Vec<str> = []
+
+    provide { WgTestMf2Functions } {
+        while pos < n {
+            let sid = blob[pos].to_u64(); pos = pos + 1u64
+            let idx = cf_read_u16_le(blob, pos); pos = pos + 2u64
+            let flags = blob[pos]; pos = pos + 1u64
+            let bidi_default = (flags & 1u8) != 0u8
+            let has_exp = (flags & 2u8) != 0u8
+            let is_nfc = (flags & 4u8) != 0u8
+
+            let loc_len = blob[pos].to_u64(); pos = pos + 1u64
+            let loc_s = cf_slice_str(blob, pos, loc_len); pos = pos + loc_len
+            let src_len = cf_read_u16_le(blob, pos); pos = pos + 2u64
+            let src = cf_slice_str(blob, pos, src_len); pos = pos + src_len
+            let exp_len = cf_read_u16_le(blob, pos); pos = pos + 2u64
+            let exp = cf_slice_str(blob, pos, exp_len); pos = pos + exp_len
+
+            let param_count = blob[pos].to_u64(); pos = pos + 1u64
+            let args: Vec<ArgEntry> = []
+            let pi = 0u64
+            while pi < param_count {
+                let nlen = blob[pos].to_u64(); pos = pos + 1u64
+                let pname = cf_slice_str(blob, pos, nlen); pos = pos + nlen
+                let kind = blob[pos]; pos = pos + 1u64
+                let vlen = cf_read_u16_le(blob, pos); pos = pos + 2u64
+                let vstr = cf_slice_str(blob, pos, vlen); pos = pos + vlen
+                if kind == 1u8 {
+                    let iv: Option<i64> = try std.text.parse_i64(vstr)
+                    if iv is .Some(v) { args.push(arg_i64(pname, v)) }
+                    else { args.push(arg_str(pname, vstr)) }
+                } else if kind == 2u8 {
+                    let dv: Option<decimal.Decimal> = try decimal.Decimal.parse(vstr)
+                    if dv is .Some(d) { args.push(arg_decimal(pname, d)) }
+                    else { args.push(arg_str(pname, vstr)) }
+                } else {
+                    args.push(arg_str(pname, vstr))
+                }
+                pi = pi + 1u64
+            }
+
+            let err_count = blob[pos].to_u64(); pos = pos + 1u64
+            let want_errs: Vec<FormatErrorKind> = []
+            let ei = 0u64
+            while ei < err_count {
+                want_errs.push(cf_err_from_code(blob[pos]))
+                pos = pos + 1u64
+                ei = ei + 1u64
+            }
+
+            total = total + 1u64
+            if is_nfc {
+                nfc_skipped = nfc_skipped + 1u64
+                continue
+            }
+
+            let loc = (try Locale.parse(loc_s)).ok() ?? Locale { language: LANG_EN }
+            let opts = if bidi_default { Mf2Options.ldml_default() } else { Mf2Options.ldml_no_bidi() }
+            let res = format_mf2_result_with_service(loc, src, args.view_of(), opts)
+
+            let ok_out = !has_exp || res.output == exp
+            let ok_err = err_lists_match(res.errors.view_of(), want_errs.view_of())
+            if ok_out && ok_err {
+                passed = passed + 1u64
+            } else if failures.len() < 40u64 {
+                let sname = MF2_WG_SUITE_NAMES[sid]
+                let got_e: Vec<str> = []
+                for fe in res.errors { got_e.push(fe.kind.as_str()) }
+                let want_e: Vec<str> = []
+                for we in want_errs { want_e.push(we.as_str()) }
+                let ge = std.text.join(got_e, ",")
+                let we_s = std.text.join(want_e, ",")
+                failures.push("$sname[$idx] out=[${res.output}] exp=[$exp] has_exp=$has_exp errs=[$ge] want=[$we_s] src=[$src]")
+            }
+        }
+    }
+
+    assert total == MF2_WG_TEST_COUNT
+    assert MF2_WG_NFC_EXCLUDED == 0u64
+    assert nfc_skipped == 0u64
+    assert passed == MF2_WG_TEST_COUNT
+    if !failures.is_empty() {
+        let report = std.text.join(failures, "\n")
+        std.test.fail_msg("MF2 WG passed $passed / $total (failed ${total - passed}):\n$report")
+    }
+}

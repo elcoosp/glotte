@@ -1,0 +1,286 @@
+/// LDML Part 9 `.match` variant selector, pattern & markup evaluator, and `CatalogAudit` bridges.
+namespace i18n
+
+priv fn select_mf2_variant_diag(
+    locale: Locale,
+    selectors: [str],
+    variants: [Mf2Variant],
+    env: [Mf2Binding],
+    args: [ArgEntry],
+    options: Mf2Options,
+    mut errors: Vec<FormatError>,
+) -> u64 needs { DataProvider, Mf2Functions } {
+    let sel_ok: Vec<bool> = Vec.with_capacity<bool>(selectors.len())
+    let si0 = 0u64
+    while si0 < selectors.len() {
+        sel_ok.push(check_selector_valid(locale, selectors[si0], env, args, options, mut errors))
+        si0 = si0 + 1u64
+    }
+
+    let best_idx = 0u64
+    let best_ranks: Vec<u8> = []
+    let found_any = false
+    let vi = 0u64
+    while vi < variants.len() {
+        let v = variants[vi]
+        let ranks: Vec<u8> = []
+        let matched = true
+        let si = 0u64
+        while si < selectors.len() {
+            let r = if !sel_ok[si] {
+                if is_catchall_key(v.keys[si], v.key_quoted[si]) { 1u8 } else { 0u8 }
+            } else {
+                score_selector_key_diag(locale, selectors[si], v.keys[si], v.key_quoted[si], env, args, options)
+            }
+            if r == 0u8 { matched = false; break }
+            ranks.push(r)
+            si = si + 1u64
+        }
+        if matched && (!found_any || ranks_greater(ranks.view_of(), best_ranks.view_of())) {
+            found_any = true
+            best_idx = vi
+            best_ranks = move ranks
+        }
+        vi = vi + 1u64
+    }
+    best_idx
+}
+
+priv fn check_selector_valid(
+    locale: Locale,
+    sel_name: str,
+    env: [Mf2Binding],
+    args: [ArgEntry],
+    options: Mf2Options,
+    mut errors: Vec<FormatError>,
+) -> bool needs { Mf2Functions } {
+    let binding = lookup_binding(sel_name, env)
+    if binding is .Some(b) {
+        if b.failed || b.select_opt_bad {
+            if b.func != .Some("string") {
+                errors.push(FormatError { kind: .BadSelector, at: 0u64, detail: "selector '$$$sel_name' failed resolution" })
+            }
+            return false
+        }
+        if b.func is .Some(fn_name) {
+            if fn_name == "currency" && options.strict_ldml_drafts {
+                errors.push(FormatError { kind: .BadSelector, at: 0u64, detail: ":currency cannot be used as a selector" })
+                return false
+            }
+            if fn_name == "date" || fn_name == "time" || fn_name == "datetime" || fn_name == "list" {
+                errors.push(FormatError { kind: .BadSelector, at: 0u64, detail: ":$fn_name cannot be used as a selector" })
+                return false
+            }
+            if !is_known_mf2_func(fn_name) {
+                if !Mf2Functions.has_function(fn_name) {
+                    errors.push(FormatError { kind: .BadSelector, at: 0u64, detail: "unknown selector ':$fn_name'" })
+                    return false
+                }
+                let ctx = build_custom_fn_context(locale, fn_name, b.raw_arg, b.options.view_of(), b.attrs.view_of(), env, args)
+                if Mf2Functions.match_selector(ctx, "*") is .Err(_) {
+                    errors.push(FormatError { kind: .BadSelector, at: 0u64, detail: "selector ':$fn_name' rejected selection" })
+                    return false
+                }
+            }
+        }
+        return true
+    }
+    true
+}
+
+priv fn score_selector_key_diag(
+    locale: Locale,
+    sel_name: str,
+    key: str,
+    quoted: bool,
+    env: [Mf2Binding],
+    args: [ArgEntry],
+    options: Mf2Options,
+) -> u8 needs { DataProvider, Mf2Functions } {
+    if is_catchall_key(key, quoted) { return 1u8 }
+    let binding = lookup_binding(sel_name, env)
+    let raw_arg = match binding {
+        .Some(b) => b.raw_arg.clone()
+        .None => lookup_arg(sel_name, args)
+    }
+    let sel_func: Option<str> = match binding { .Some(b) => b.func.clone(), .None => .None }
+    let sel_opts: Vec<Mf2Option> = match binding { .Some(b) => b.options.clone(), .None => [] }
+    let sel_attrs: Vec<TagAttr> = match binding { .Some(b) => b.attrs.clone(), .None => [] }
+    let sel_dec: Option<decimal.Decimal> = match binding { .Some(b) => b.resolved_dec, .None => .None }
+
+    if sel_func is .Some(fn_name) {
+        if !is_known_mf2_func(fn_name) {
+            let ctx = build_custom_fn_context(locale, fn_name, raw_arg, sel_opts.view_of(), sel_attrs.view_of(), env, args)
+            return match Mf2Functions.match_selector(ctx, key) {
+                .Ok(rank) => rank
+                .Err(_) => 0u8
+            }
+        }
+    }
+
+    if raw_arg.is_none() && sel_dec.is_none() { return 0u8 }
+    let is_ord = sel_func == .Some("ordinal") || has_option_eq(sel_opts.view_of(), "select", "ordinal", env, args)
+    let is_num = if is_numeric_mf2_selector_func(sel_func) { true } else if sel_func == .Some("string") { false } else { is_numeric_arg(raw_arg) }
+
+    if is_num {
+        let .Some((dec, op)) = selector_decimal_and_operands(
+            locale, raw_arg, sel_dec, sel_func, sel_opts.view_of(), options.strict_ldml_drafts, env, args,
+        ) else { return 0u8 }
+        let key_dec: Option<decimal.Decimal> = try decimal.Decimal.parse(key)
+        if key_dec == .Some(dec) { return 3u8 }
+        if !has_option_eq(sel_opts.view_of(), "select", "exact", env, args) {
+            if parse_plural_category_exact(key) is .Some(want_cat) {
+                let got_cat = if is_ord { DataProvider.plural_ordinal(locale, op) } else { DataProvider.plural_cardinal(locale, op) }
+                if got_cat == want_cat { return 2u8 }
+            }
+        }
+        return 0u8
+    }
+
+    let val_str = match binding {
+        .Some(b) => if b.is_local { b.formatted.clone() } else { arg_to_raw_str(raw_arg) }
+        .None => arg_to_raw_str(raw_arg)
+    }
+    if nfc_eq(val_str, key) { 3u8 } else { 0u8 }
+}
+
+priv fn eval_mf2_pattern_diag(
+    locale: Locale,
+    src: str,
+    raw: [u8],
+    start: u64,
+    end: u64,
+    env: [Mf2Binding],
+    args: [ArgEntry],
+    options: Mf2Options,
+    emit: bool,
+    mut parts: Vec<MessagePart>,
+    mut names: Vec<str>,
+    mut errors: Vec<FormatError>,
+) -> Result<(), FormatError> needs { DataProvider, Mf2Functions } {
+    let i = start
+    let lit_start = start
+    let tag_stack: Vec<str> = []
+    let msg_dir = locale.direction()
+
+    while i < end {
+        let b = raw[i]
+        if b == 0u8 { return .Err(FormatError { kind: .SyntaxError, at: i, detail: "NUL byte forbidden in MF2 pattern" }) }
+        if b == 92u8 {
+            if i + 1u64 >= end { return .Err(FormatError { kind: .SyntaxError, at: i, detail: "dangling backslash escape in MF2 pattern" }) }
+            let next = raw[i + 1u64]
+            if next != 92u8 && next != 123u8 && next != 125u8 && next != 124u8 {
+                return .Err(FormatError { kind: .SyntaxError, at: i, detail: "invalid MF2 escape sequence" })
+            }
+            if emit && i > lit_start { push_text_part(mut parts, src[lit_start..i].clone()) }
+            if emit {
+                let ch_arr = [next]
+                push_text_part(mut parts, (try std.text.from_utf8_slice(ch_arr)).ok() ?? "")
+            }
+            i = i + 2u64
+            lit_start = i
+            continue
+        }
+        if b == 125u8 { return .Err(FormatError { kind: .SyntaxError, at: i, detail: "unmatched '}' in MF2 pattern" }) }
+        if b == 123u8 {
+            if emit && i > lit_start { push_text_part(mut parts, src[lit_start..i].clone()) }
+            let after_ws = mf2_skip_o(raw, i + 1u64, end)
+            if after_ws >= end { return .Err(FormatError { kind: .SyntaxError, at: i, detail: "unclosed '{' in MF2 pattern" }) }
+            if raw[after_ws] == 35u8 {
+                let (mname, mopts, _mattrs, standalone, after_tag) = parse_mf2_open_markup_checked(src, raw, after_ws, end)?
+                let tag_attrs: Vec<TagAttr> = []
+                for opt in mopts {
+                    if opt.is_var { names.push(opt.value.clone()) }
+                    if opt.name == "u:dir" && emit {
+                        errors.push(FormatError { kind: .BadOption, at: after_ws, detail: "u:dir option is not permitted on markup" })
+                    } else if emit {
+                        tag_attrs.push(TagAttr { name: opt.name.clone(), value: resolve_option_str(opt, env, args) })
+                    }
+                }
+                if standalone {
+                    if emit { parts.push(.StandaloneTag { name: move mname, attrs: move tag_attrs }) }
+                } else {
+                    if options.strict_markup_balance {
+                        if tag_stack.len() >= MAX_TEMPLATE_DEPTH {
+                            return .Err(FormatError { kind: .SyntaxError, at: i, detail: "markup nesting depth exceeded" })
+                        }
+                        tag_stack.push(mname.clone())
+                    }
+                    if emit { parts.push(.OpenTag { name: move mname, attrs: move tag_attrs }) }
+                }
+                i = after_tag
+                lit_start = i
+                continue
+            }
+            if raw[after_ws] == 47u8 {
+                let (cname, copts, _cattrs, after_tag) = parse_mf2_close_markup_checked(src, raw, after_ws, end)?
+                for opt in copts {
+                    if opt.is_var { names.push(opt.value.clone()) }
+                    if opt.name == "u:dir" && emit {
+                        errors.push(FormatError { kind: .BadOption, at: after_ws, detail: "u:dir option is not permitted on markup" })
+                    }
+                }
+                if options.strict_markup_balance {
+                    if tag_stack.is_empty() || tag_stack[tag_stack.len() - 1u64] != cname {
+                        return .Err(FormatError { kind: .SyntaxError, at: i, detail: "mismatched closing markup tag '{/$cname}'" })
+                    }
+                    let _ = (try tag_stack.pop()).ok()
+                }
+                if emit { parts.push(.CloseTag { name: move cname }) }
+                i = after_tag
+                lit_start = i
+                continue
+            }
+            let (expr, after_expr) = parse_mf2_expr_checked(src, raw, i, end, options.strict_markup_balance && !options.strict_ldml_drafts)?
+            collect_expr_external_vars(expr, [], mut names)
+            if emit {
+                let res = eval_mf2_expr_core(locale, expr, env, args, options, false, mut errors)
+                let final_text = apply_bidi_isolation(
+                    res.text, msg_dir, options.bidi_isolation, res.bidi_dir, res.has_explicit_dir, res.is_auto_expr,
+                )
+                push_text_part(mut parts, final_text)
+            }
+            i = after_expr
+            lit_start = i
+            continue
+        }
+        i = i + 1u64
+    }
+
+    if options.strict_markup_balance && !tag_stack.is_empty() {
+        return .Err(FormatError { kind: .SyntaxError, at: end, detail: "unclosed inline markup tag" })
+    }
+    if emit && end > lit_start { push_text_part(mut parts, src[lit_start..end].clone()) }
+    .Ok(())
+}
+
+/// Compatibility bridge for `CatalogAudit` (`catalog/catalog_audit.blood`).
+priv fn parse_mf2_open_markup(
+    src: str,
+    raw: [u8],
+    hash_pos: u64,
+    limit: u64,
+    env: [Mf2Binding],
+    args: [ArgEntry],
+    emit: bool,
+    mut names: Vec<str>,
+) -> (str, Vec<TagAttr>, bool, u64) fails { Error } {
+    let (name, mopts, _attrs, standalone, after_tag) = match parse_mf2_open_markup_checked(src, raw, hash_pos, limit) {
+        .Ok(v) => v
+        .Err(fe) => fail Error.InvalidTemplate { at: fe.at, detail: move fe.detail }
+    }
+    let attrs: Vec<TagAttr> = []
+    for opt in mopts {
+        if opt.is_var { names.push(opt.value.clone()) }
+        if emit { attrs.push(TagAttr { name: opt.name.clone(), value: resolve_option_str(opt, env, args) }) }
+    }
+    (move name, move attrs, standalone, after_tag)
+}
+
+/// Compatibility bridge for `CatalogAudit` and `CompiledMessage`.
+priv fn parse_mf2_close_markup(src: str, raw: [u8], slash_pos: u64, limit: u64) -> (str, u64) fails { Error } {
+    match parse_mf2_close_markup_checked(src, raw, slash_pos, limit) {
+        .Ok((name, _, _, after_tag)) => (move name, after_tag)
+        .Err(fe) => fail Error.InvalidTemplate { at: fe.at, detail: move fe.detail }
+    }
+}

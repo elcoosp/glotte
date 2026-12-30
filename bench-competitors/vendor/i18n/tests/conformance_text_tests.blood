@@ -1,0 +1,297 @@
+/// Official Unicode 18.0.0 `SpecialCasing.txt` (120 entries), `WordBreakTest.txt` (1,944 tests),
+/// `SentenceBreakTest.txt` (512 tests), and CLDR 48.2 UCA `CollationTest` conformance runner.
+/// Runs 100% offline with `caps: []` against SHA-256-pinned tables in `tests/conformance_text_data.blood`.
+namespace i18n
+
+test "conformance: official Unicode 18.0.0 SpecialCasing.txt (all 120 entries)" {
+    let en = Locale.parse("en")?
+    let tr = Locale.parse("tr")?
+    let az = Locale.parse("az")?
+    let lt = Locale.parse("lt")?
+    let el = Locale.parse("el")?
+
+    let blob = TEXT_CF_SPECIAL_BLOB
+    let pos = 0u64
+    let n = blob.len()
+    let checked = 0u64
+    let failures: Vec<str> = []
+
+    while pos < n {
+        let cid = blob[pos]
+        let (src, p1) = cldr_read_str8(blob, pos + 1u64)
+        let (want_low, p2) = cldr_read_str8(blob, p1)
+        let (want_tit, p3) = cldr_read_str8(blob, p2)
+        let (want_up, p4) = cldr_read_str8(blob, p3)
+        pos = p4
+        checked = checked + 1u64
+
+        if cid == 0u8 {
+            // Unconditional entry (104 rules)
+            let gl = to_lower(en, src)
+            let gt = to_title(en, src)
+            let gu = to_upper(en, src)
+            if gl != want_low && failures.len() < 20u64 { failures.push("uncond lower [$src]: got=[$gl] want=[$want_low]") }
+            if gt != want_tit && failures.len() < 20u64 { failures.push("uncond title [$src]: got=[$gt] want=[$want_tit]") }
+            if gu != want_up && failures.len() < 20u64 { failures.push("uncond upper [$src]: got=[$gu] want=[$want_up]") }
+        } else if cid == 1u8 {
+            // Final_Sigma: preceded by cased, not followed by cased -> ς; medial -> σ
+            let gl = to_lower(el, "Α$src")
+            if gl != "α$want_low" { failures.push("Final_Sigma: got=[$gl] want=[α$want_low]") }
+            assert to_lower(el, "Α${src}Α") == "ασα"
+        } else if cid == 2u8 {
+            // lt After_Soft_Dotted: U+0307 dropped when uppercasing/titlecasing after soft-dotted 'i'
+            let gu = to_upper(lt, "i$src")
+            let gt = to_title(lt, "i$src")
+            if gu != "I$want_up" { failures.push("lt After_Soft_Dotted upper: got=[$gu]") }
+            if gt != "I$want_tit" { failures.push("lt After_Soft_Dotted title: got=[$gt]") }
+        } else if cid == 3u8 {
+            // lt More_Above: followed by ccc=230 combining acute U+0301
+            let gl = to_lower(lt, "${src}\u{0301}")
+            if gl != "${want_low}\u{0301}" { failures.push("lt More_Above [$src]: got=[$gl]") }
+        } else if cid == 4u8 {
+            // lt unconditional (Ì, Í, Ĩ)
+            let gl = to_lower(lt, src)
+            if gl != want_low { failures.push("lt [$src]: got=[$gl] want=[$want_low]") }
+        } else if cid == 5u8 || cid == 6u8 {
+            // tr / az unconditional (İ -> i lower, i -> İ upper/title)
+            let loc = if cid == 5u8 { tr } else { az }
+            let gl = to_lower(loc, src)
+            let gt = to_title(loc, src)
+            let gu = to_upper(loc, src)
+            if gl != want_low || gt != want_tit || gu != want_up {
+                failures.push("tr/az [$src]: l=[$gl/$want_low] t=[$gt/$want_tit] u=[$gu/$want_up]")
+            }
+        } else if cid == 7u8 || cid == 8u8 {
+            // tr/az After_I: I + U+0307 -> i (U+0307 removed)
+            let loc = if cid == 7u8 { tr } else { az }
+            let gl = to_lower(loc, "I$src")
+            if gl != "i$want_low" { failures.push("tr/az After_I: got=[$gl]") }
+        } else if cid == 9u8 || cid == 10u8 {
+            // tr/az Not_Before_Dot: I -> ı
+            let loc = if cid == 9u8 { tr } else { az }
+            let gl = to_lower(loc, src)
+            if gl != want_low { failures.push("tr/az Not_Before_Dot: got=[$gl] want=[$want_low]") }
+        }
+    }
+    assert checked == TEXT_CF_SPECIAL_COUNT
+    if !failures.is_empty() {
+        let msg = std.text.join(failures, "\n")
+        std.test.fail_msg("SpecialCasing failures:\n$msg")
+    }
+}
+
+test "conformance: official Unicode 18.0.0 UAX #29 WordBreakTest.txt (all 1,944 tests)" {
+    let blob = TEXT_CF_WB_BLOB
+    let pos = 0u64
+    let n = blob.len()
+    let checked = 0u64
+    let failures: Vec<str> = []
+
+    while pos < n {
+        let slen = cf_read_u16_le(blob, pos)
+        let text = cf_slice_str(blob, pos + 2u64, slen)
+        let p1 = pos + 2u64 + slen
+        let bcnt = blob[p1].to_u64()
+        let exp: Vec<u64> = Vec.with_capacity<u64>(bcnt)
+        let bi = 0u64
+        let bp = p1 + 1u64
+        while bi < bcnt {
+            exp.push(cf_read_u16_le(blob, bp))
+            bp = bp + 2u64
+            bi = bi + 1u64
+        }
+        pos = bp
+        checked = checked + 1u64
+
+        let got: Vec<u64> = Vec.with_capacity<u64>(bcnt)
+        got.push(0u64)
+        let seg = WordSegmenter.new(text)
+        while seg.next() is .Some((s, e)) {
+            assert s == got[got.len() - 1u64]
+            got.push(e)
+        }
+        if got != exp && failures.len() < 20u64 {
+            failures.push("WB #$checked: got=$got exp=$exp")
+        }
+    }
+    assert checked == TEXT_CF_WB_COUNT
+    if !failures.is_empty() {
+        let msg = std.text.join(failures, "\n")
+        std.test.fail_msg("WordBreakTest failures:\n$msg")
+    }
+}
+
+test "conformance: official Unicode 18.0.0 UAX #29 SentenceBreakTest.txt (all 512 tests)" {
+    let blob = TEXT_CF_SB_BLOB
+    let pos = 0u64
+    let n = blob.len()
+    let checked = 0u64
+    let failures: Vec<str> = []
+
+    while pos < n {
+        let slen = cf_read_u16_le(blob, pos)
+        let text = cf_slice_str(blob, pos + 2u64, slen)
+        let p1 = pos + 2u64 + slen
+        let bcnt = blob[p1].to_u64()
+        let exp: Vec<u64> = Vec.with_capacity<u64>(bcnt)
+        let bi = 0u64
+        let bp = p1 + 1u64
+        while bi < bcnt {
+            exp.push(cf_read_u16_le(blob, bp))
+            bp = bp + 2u64
+            bi = bi + 1u64
+        }
+        pos = bp
+        checked = checked + 1u64
+
+        let got: Vec<u64> = Vec.with_capacity<u64>(bcnt)
+        got.push(0u64)
+        let seg = SentenceSegmenter.new(text)
+        while seg.next() is .Some((s, e)) {
+            assert s == got[got.len() - 1u64]
+            got.push(e)
+        }
+        if got != exp && failures.len() < 20u64 {
+            failures.push("SB #$checked: got=$got exp=$exp")
+        }
+    }
+    assert checked == TEXT_CF_SB_COUNT
+    if !failures.is_empty() {
+        let msg = std.text.join(failures, "\n")
+        std.test.fail_msg("SentenceBreakTest failures:\n$msg")
+    }
+}
+
+priv fn cmp_bytes_lex(a: [u8], b: [u8]) -> Ordering {
+    let min_n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i = 0u64
+    while i < min_n {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+        i = i + 1u64
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+test "conformance: official CLDR 48.2 UCA CollationTest NON_IGNORABLE (3,000 stratified vectors)" {
+    let en = Locale.parse("en")?
+    let col = Collator.new(en, CollatorOptions { strength: .Tertiary, ignore_punctuation: false })
+    let blob = TEXT_CF_COL_NI_BLOB
+    let pos = 0u64
+    let n = blob.len()
+    let checked = 0u64
+    let prev = ""
+    let has_prev = false
+    let prev_key = std.bytes.Bytes.with_capacity(64u64)
+    let cur_key = std.bytes.Bytes.with_capacity(64u64)
+    let failures: Vec<str> = []
+
+    while pos < n {
+        let (cur, p1) = cldr_read_str8(blob, pos)
+        pos = p1
+        checked = checked + 1u64
+        cur_key.clear()
+        col.sort_key_into(cur, mut cur_key)
+        if has_prev {
+            let ord_cmp = col.compare(prev, cur)
+            let ord_key = cmp_bytes_lex(prev_key.view_of(), cur_key.view_of())
+            if ord_cmp == .Greater && failures.len() < 15u64 {
+                failures.push("NI compare order #$checked failed")
+            }
+            if ord_cmp != ord_key && failures.len() < 15u64 {
+                failures.push("NI compare vs sort_key mismatch #$checked: cmp=$ord_cmp key=$ord_key")
+            }
+        }
+        prev = cur
+        prev_key.clear()
+        prev_key.push_bytes(cur_key.view_of())
+        has_prev = true
+    }
+    assert checked == TEXT_CF_COL_NI_COUNT
+    if !failures.is_empty() {
+        let msg = std.text.join(failures, "\n")
+        std.test.fail_msg("UCA NON_IGNORABLE failures:\n$msg")
+    }
+}
+
+test "conformance: official CLDR 48.2 UCA CollationTest SHIFTED (3,000 stratified vectors)" {
+    let en = Locale.parse("en")?
+    let col = Collator.new(en, CollatorOptions { strength: .Quaternary, ignore_punctuation: true })
+    let blob = TEXT_CF_COL_SH_BLOB
+    let pos = 0u64
+    let n = blob.len()
+    let checked = 0u64
+    let prev = ""
+    let has_prev = false
+    let prev_key = std.bytes.Bytes.with_capacity(64u64)
+    let cur_key = std.bytes.Bytes.with_capacity(64u64)
+    let failures: Vec<str> = []
+
+    while pos < n {
+        let (cur, p1) = cldr_read_str8(blob, pos)
+        pos = p1
+        checked = checked + 1u64
+        cur_key.clear()
+        col.sort_key_into(cur, mut cur_key)
+        if has_prev {
+            let ord_cmp = col.compare(prev, cur)
+            let ord_key = cmp_bytes_lex(prev_key.view_of(), cur_key.view_of())
+            if ord_cmp == .Greater && failures.len() < 15u64 {
+                failures.push("SH compare order #$checked failed")
+            }
+            if ord_cmp != ord_key && failures.len() < 15u64 {
+                failures.push("SH compare vs sort_key mismatch #$checked: cmp=$ord_cmp key=$ord_key")
+            }
+        }
+        prev = cur
+        prev_key.clear()
+        prev_key.push_bytes(cur_key.view_of())
+        has_prev = true
+    }
+    assert checked == TEXT_CF_COL_SH_COUNT
+    if !failures.is_empty() {
+        let msg = std.text.join(failures, "\n")
+        std.test.fail_msg("UCA SHIFTED failures:\n$msg")
+    }
+}
+
+test "conformance: official Unicode 18.0.0 NormalizationTest.txt NFC (1,452 stratified rows, 7,260 strings)" {
+    let blob = TEXT_CF_NFC_BLOB
+    let pos = 0u64
+    let n = blob.len()
+    let checked = 0u64
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let failures: Vec<str> = []
+
+    while pos < n {
+        let (c1, p1) = cldr_read_str8(blob, pos)
+        let (c2, p2) = cldr_read_str8(blob, p1)
+        let (c3, p3) = cldr_read_str8(blob, p2)
+        let (c4, p4) = cldr_read_str8(blob, p3)
+        let (c5, p5) = cldr_read_str8(blob, p4)
+        pos = p5
+        checked = checked + 1u64
+
+        let n1 = normalize_nfc(c1)
+        let n2 = normalize_nfc(c2)
+        let n3 = normalize_nfc(c3)
+        let n4 = normalize_nfc(c4)
+        let n5 = normalize_nfc(c5)
+        if (n1 != c2 || n2 != c2 || n3 != c2 || n4 != c4 || n5 != c4) && failures.len() < 20u64 {
+            failures.push("NFC #$checked mismatch")
+        }
+        if (is_nfc(c1) != (c1 == c2) || !is_nfc(c2) || is_nfc(c3) != (c3 == c2) || !is_nfc(c4) || is_nfc(c5) != (c5 == c4)) && failures.len() < 20u64 {
+            failures.push("is_nfc #$checked mismatch")
+        }
+        out.clear()
+        normalize_nfc_into(c3, mut out)
+        if (try out.to_str()).ok() != .Some(c2) && failures.len() < 20u64 {
+            failures.push("normalize_nfc_into #$checked mismatch")
+        }
+    }
+    assert checked == TEXT_CF_NFC_COUNT
+    if !failures.is_empty() {
+        let msg = std.text.join(failures, "\n")
+        std.test.fail_msg("NormalizationTest NFC failures:\n$msg")
+    }
+}

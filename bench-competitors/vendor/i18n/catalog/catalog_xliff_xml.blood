@@ -1,0 +1,254 @@
+/// Bounded XML 1.0 tag, attribute, entity, comment, CDATA, and escaping helpers for XLIFF 2.0.
+namespace i18n
+
+priv fn parse_xml_open_tag(
+    src: str,
+    raw: [u8],
+    open_pos: u64,
+    limit: u64,
+) -> (str, Vec<XmlAttr>, bool, u64) fails { Error } {
+    let p = open_pos + 1u64
+    let ns = p
+    while p < limit && is_xml_name_byte(raw[p], p == ns) { p = p + 1u64 }
+    if p == ns {
+        fail Error.InvalidXliff { at: open_pos, detail: "expected XML element name after '<'" }
+    }
+    let tag_name = src[ns..p].clone()
+    let attrs: Vec<XmlAttr> = []
+
+    loop {
+        p = skip_ws(raw, p, limit)
+        if p >= limit { fail Error.InvalidXliff { at: open_pos, detail: "unclosed XML start tag" } }
+        if raw[p] == 62u8 { // '>'
+            return (move tag_name, move attrs, false, p + 1u64)
+        }
+        if raw[p] == 47u8 { // '/'
+            if p + 1u64 >= limit || raw[p + 1u64] != 62u8 {
+                fail Error.InvalidXliff { at: p, detail: "expected '>' after '/' in self-closing tag" }
+            }
+            return (move tag_name, move attrs, true, p + 2u64)
+        }
+        if attrs.len() >= MAX_XLIFF_ATTRS {
+            fail Error.InvalidXliff { at: p, detail: "too many attributes on XML element" }
+        }
+        let ans = p
+        while p < limit && is_xml_name_byte(raw[p], p == ans) { p = p + 1u64 }
+        if p == ans {
+            fail Error.InvalidXliff { at: p, detail: "invalid XML attribute name" }
+        }
+        let aname = src[ans..p].clone()
+        p = skip_ws(raw, p, limit)
+        if p >= limit || raw[p] != 61u8 { // '='
+            fail Error.InvalidXliff { at: p, detail: "expected '=' after XML attribute name" }
+        }
+        p = skip_ws(raw, p + 1u64, limit)
+        if p >= limit || (raw[p] != 34u8 && raw[p] != 39u8) {
+            fail Error.InvalidXliff { at: p, detail: "expected quoted XML attribute value" }
+        }
+        let quote = raw[p]
+        let vs = p + 1u64
+        p = vs
+        while p < limit && raw[p] != quote {
+            if raw[p] == 60u8 { fail Error.InvalidXliff { at: p, detail: "unescaped '<' inside XML attribute value" } }
+            p = p + 1u64
+        }
+        if p >= limit { fail Error.InvalidXliff { at: vs, detail: "unterminated XML attribute value" } }
+        let buf = std.bytes.Bytes.with_capacity(p - vs)
+        decode_xml_text_into(src, raw, vs, p, mut buf)?
+        let aval = (try buf.into_str()).ok() ?? ""
+        attrs.push(XmlAttr { name: move aname, value: move aval })
+        p = p + 1u64
+    }
+}
+
+priv fn parse_xml_close_tag(src: str, raw: [u8], open_pos: u64, limit: u64) -> (str, u64) fails { Error } {
+    let p = open_pos + 2u64
+    let ns = p
+    while p < limit && is_xml_name_byte(raw[p], p == ns) { p = p + 1u64 }
+    if p == ns {
+        fail Error.InvalidXliff { at: open_pos, detail: "expected XML element name after '</'" }
+    }
+    let name = src[ns..p].clone()
+    p = skip_ws(raw, p, limit)
+    if p >= limit || raw[p] != 62u8 {
+        fail Error.InvalidXliff { at: p, detail: "expected '>' in closing XML tag" }
+    }
+    (move name, p + 1u64)
+}
+
+priv fn decode_xml_text_into(
+    src: str,
+    raw: [u8],
+    start: u64,
+    end: u64,
+    mut out: std.bytes.Bytes,
+) -> () fails { Error } {
+    let i = start
+    let seg = start
+    while i < end {
+        if raw[i] != 38u8 { // '&'
+            i = i + 1u64
+            continue
+        }
+        if i > seg { out.push_bytes(raw[seg..i]) }
+        let semi = i + 1u64
+        let max_semi = if end - i > 16u64 { i + 16u64 } else { end }
+        while semi < max_semi && raw[semi] != 59u8 { semi = semi + 1u64 }
+        if semi >= end || raw[semi] != 59u8 {
+            fail Error.InvalidXliff { at: i, detail: "unterminated XML character reference" }
+        }
+        let ent = src[(i + 1u64)..semi]
+        if ent == "amp" {
+            out.push_byte(38u8)
+        } else if ent == "lt" {
+            out.push_byte(60u8)
+        } else if ent == "gt" {
+            out.push_byte(62u8)
+        } else if ent == "quot" {
+            out.push_byte(34u8)
+        } else if ent == "apos" {
+            out.push_byte(39u8)
+        } else if ent.starts_with("#") {
+            let cp = parse_xml_char_ref(ent, i)?
+            let _ = out.push_scalar(cp)
+        } else {
+            fail Error.InvalidXliff { at: i, detail: "unknown XML entity '&$ent;'" }
+        }
+        i = semi + 1u64
+        seg = i
+    }
+    if end > seg { out.push_bytes(raw[seg..end]) }
+    ()
+}
+
+priv fn parse_xml_char_ref(ent: str, at: u64) -> u32 fails { Error } {
+    let eb: [u8] = ent
+    if eb.len() < 2u64 { fail Error.InvalidXliff { at, detail: "empty XML numeric character reference" } }
+    let is_hex = eb[1u64] == 120u8 || eb[1u64] == 88u8
+    let p = if is_hex { 2u64 } else { 1u64 }
+    if p >= eb.len() { fail Error.InvalidXliff { at, detail: "empty XML numeric character reference" } }
+    let val = 0u32
+    while p < eb.len() {
+        let b = eb[p]
+        let d: u32 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u32()
+        } else if is_hex && b >= 97u8 && b <= 102u8 {
+            (b - 87u8).to_u32()
+        } else if is_hex && b >= 65u8 && b <= 70u8 {
+            (b - 55u8).to_u32()
+        } else {
+            fail Error.InvalidXliff { at, detail: "invalid digit in XML character reference" }
+        }
+        let base: u32 = if is_hex { 16u32 } else { 10u32 }
+        if val > 0x10FFFFu32 / base {
+            fail Error.InvalidXliff { at, detail: "XML character reference out of Unicode range" }
+        }
+        val = val * base + d
+        if val > 0x10FFFFu32 {
+            fail Error.InvalidXliff { at, detail: "XML character reference out of Unicode range" }
+        }
+        p = p + 1u64
+    }
+    if val == 0u32 || (val >= 0xD800u32 && val <= 0xDFFFu32) {
+        fail Error.InvalidXliff { at, detail: "forbidden NUL or surrogate XML character reference" }
+    }
+    val
+}
+
+priv fn push_xml_escaped(s: str, is_attr: bool, mut out: std.bytes.Bytes) {
+    let raw: [u8] = s
+    let n = raw.len()
+    let i = 0u64
+    let seg = 0u64
+    while i < n {
+        let b = raw[i]
+        let rep: Option<str> = match b {
+            38u8 => .Some("&amp;")
+            60u8 => .Some("&lt;")
+            62u8 => .Some("&gt;")
+            34u8 if is_attr => .Some("&quot;")
+            39u8 if is_attr => .Some("&apos;")
+            13u8 => .Some("&#13;")
+            _ => .None
+        }
+        if rep is .Some(r) {
+            if i > seg { out.push_bytes(raw[seg..i]) }
+            out.push_str(r)
+            i = i + 1u64
+            seg = i
+        } else {
+            i = i + 1u64
+        }
+    }
+    if n > seg { out.push_bytes(raw[seg..n]) }
+}
+
+priv fn find_xml_attr(attrs: [XmlAttr], name: str) -> Option<str> {
+    let i = 0u64
+    while i < attrs.len() {
+        if attrs[i].name == name { return .Some(attrs[i].value.clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn xml_local_name(raw_name: str) -> str {
+    let b: [u8] = raw_name
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == 58u8 && i + 1u64 < b.len() {
+            return raw_name[(i + 1u64)..b.len()].clone()
+        }
+        i = i + 1u64
+    }
+    raw_name.clone()
+}
+
+priv fn is_xml_name_byte(b: u8, first: bool) -> bool {
+    if first {
+        is_ascii_alpha(b) || b == 95u8 || b == 58u8
+    } else {
+        is_ascii_alnum(b) || b == 95u8 || b == 45u8 || b == 46u8 || b == 58u8
+    }
+}
+
+priv fn matches_ascii_at(raw: [u8], pos: u64, limit: u64, needle: str) -> bool {
+    let nb: [u8] = needle
+    if pos > limit || nb.len() > limit - pos { return false }
+    let i = 0u64
+    while i < nb.len() {
+        if raw[pos + i] != nb[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn find_bytes_seq2(raw: [u8], from: u64, limit: u64, a: u8, b: u8) -> u64 {
+    let i = from
+    while i + 1u64 < limit {
+        if raw[i] == a && raw[i + 1u64] == b { return i }
+        i = i + 1u64
+    }
+    limit
+}
+
+priv fn find_xml_comment_end(raw: [u8], from: u64, limit: u64) -> u64 fails { Error } {
+    let i = from
+    while i + 2u64 < limit {
+        if raw[i] == 45u8 && raw[i + 1u64] == 45u8 {
+            if raw[i + 2u64] == 62u8 { return i }
+            fail Error.InvalidXliff { at: i, detail: "'--' is forbidden inside XML comments" }
+        }
+        i = i + 1u64
+    }
+    fail Error.InvalidXliff { at: from, detail: "unclosed XML comment" }
+}
+
+priv fn find_cdata_end(raw: [u8], from: u64, limit: u64) -> u64 fails { Error } {
+    let i = from
+    while i + 2u64 < limit {
+        if raw[i] == 93u8 && raw[i + 1u64] == 93u8 && raw[i + 2u64] == 62u8 { return i }
+        i = i + 1u64
+    }
+    fail Error.InvalidXliff { at: from, detail: "unclosed XML CDATA section" }
+}

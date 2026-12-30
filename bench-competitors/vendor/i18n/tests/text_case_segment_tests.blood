@@ -1,0 +1,238 @@
+/// Unit tests for locale-aware Unicode 18.0.0 case mapping (`to_upper`, `to_lower`, `to_title`),
+/// UAX #29 `WordSegmenter` (`is_word_like`), and `SentenceSegmenter` (with CLDR suppressions).
+namespace i18n
+
+test "case_map: Turkish and Azerbaijani dotted/dotless I rules" {
+    let tr = Locale.parse("tr-TR")?
+    let az = Locale.parse("az-AZ")?
+    let en = Locale.parse("en-US")?
+
+    // Turkish / Azerbaijani upper & lower
+    assert to_upper(tr, "istanbul") == "İSTANBUL"
+    assert to_upper(tr, "ılık") == "ILIK"
+    assert to_upper(az, "bakı iğdir") == "BAKI İĞDİR"
+    assert to_lower(tr, "İSTANBUL") == "istanbul"
+    assert to_lower(tr, "IĞDIR") == "ığdır"
+    assert to_lower(tr, "I\u{0307}") == "i"
+    assert to_lower(az, "İZMİR IŞIK") == "izmir ışık"
+    assert to_title(tr, "istanbul ılık") == "İstanbul Ilık"
+
+    // Standard English / root casing contrasts with Turkish
+    assert to_upper(en, "istanbul") == "ISTANBUL"
+    assert to_lower(en, "ISTANBUL") == "istanbul"
+    assert to_lower(en, "İ") == "i\u{0307}"
+}
+
+test "case_map: German sharp-s, Greek final sigma, Dutch IJ, and Lithuanian accents" {
+    let de = Locale.parse("de-DE")?
+    let el = Locale.parse("el-GR")?
+    let nl = Locale.parse("nl-NL")?
+    let lt = Locale.parse("lt-LT")?
+
+    // German ß -> SS (upper), Ss (title), ẞ -> ß (lower)
+    assert to_upper(de, "straße") == "STRASSE"
+    assert to_title(de, "ß") == "Ss"
+    assert to_lower(de, "STRAẞE") == "straße"
+
+    // Greek final sigma (word-final vs medial vs standalone vs case-ignorable apostrophe)
+    assert to_lower(el, "ΟΔΥΣΣΕΥΣ") == "οδυσσευς"
+    assert to_lower(el, "Σ") == "σ"
+    assert to_lower(el, "ΟΣ") == "ος"
+    assert to_lower(el, "ΟΣ'") == "ος'"
+    assert to_lower(el, "ΟΣ'Α") == "οσ'α"
+    assert to_title(el, "ΟΔΥΣΣΕΥΣ ΣΩΚΡΑΤΗΣ") == "Οδυσσευς Σωκρατης"
+
+    // Dutch IJ titlecase digraph
+    assert to_title(nl, "ijsland") == "IJsland"
+    assert to_title(nl, "het ijsselmeer") == "Het IJsselmeer"
+    assert to_title(nl, "IJSLAND") == "IJsland"
+    assert to_title(de, "ijsland") == "Ijsland"
+
+    // Lithuanian soft-dotted and More_Above rules
+    assert to_lower(lt, "I\u{0301}") == "i\u{0307}\u{0301}"
+    assert to_lower(lt, "J\u{0301}") == "j\u{0307}\u{0301}"
+    assert to_lower(lt, "Į\u{0301}") == "į\u{0307}\u{0301}"
+    assert to_lower(lt, "ÌÍĨ") == "i\u{0307}\u{0300}i\u{0307}\u{0301}i\u{0307}\u{0303}"
+    assert to_upper(lt, "i\u{0307}\u{0301}") == "I\u{0301}"
+    assert to_upper(lt, "j\u{0307}\u{0301}") == "J\u{0301}"
+    assert to_title(lt, "i\u{0307}\u{0301}abc") == "I\u{0301}abc"
+    assert to_title(lt, "Xi\u{0307}\u{0301}") == "Xi\u{0307}\u{0301}"
+
+    // Ligatures and Unicode title!=upper digraphs
+    assert to_upper(de, "ﬁle ﬃ") == "FILE FFI"
+    assert to_title(de, "ǆungla ǉubav") == "ǅungla ǈubav"
+}
+
+test "WordSegmenter: zero-copy byte spans, is_word_like, contractions, numbers, and emoji" {
+    let text = "Hello, don't 3.14 мир! 🇯🇵🇺🇸"
+    let seg = WordSegmenter.new(text)
+    let words: Vec<str> = []
+    let all: Vec<str> = []
+    while seg.next() is .Some((s, e)) {
+        let slice = text[s..e].clone()
+        all.push(slice.clone())
+        if WordSegmenter.is_word_like(text, (s, e)) {
+            assert is_word_like(slice)
+            words.push(move slice)
+        }
+    }
+    assert words.len() == 4u64
+    assert words[0u64] == "Hello"
+    assert words[1u64] == "don't"
+    assert words[2u64] == "3.14"
+    assert words[3u64] == "мир"
+
+    // next_word_like convenience iterator
+    let seg2 = WordSegmenter.new("foo_bar, 42; café!")
+    let wl: Vec<str> = []
+    while seg2.next_word_like() is .Some((s, e)) {
+        wl.push("foo_bar, 42; café!"[s..e].clone())
+    }
+    assert wl.len() == 3u64
+    assert wl[0u64] == "foo_bar"
+    assert wl[1u64] == "42"
+    assert wl[2u64] == "café"
+}
+
+test "SentenceSegmenter: strict UAX #29 vs CLDR locale suppressions" {
+    let text = "Dr. Ada met Mr. Smith, e.g. Prof. Knuth in Berlin. Next sentence! Done."
+    let en = Locale.parse("en-US")?
+
+    let s_loc = SentenceSegmenter.for_locale(en, text)
+    let sents: Vec<str> = []
+    while s_loc.next() is .Some((s, e)) {
+        sents.push(text[s..e].clone())
+    }
+    assert sents.len() == 3u64
+    assert sents[0u64] == "Dr. Ada met Mr. Smith, e.g. Prof. Knuth in Berlin. "
+    assert sents[1u64] == "Next sentence! "
+    assert sents[2u64] == "Done."
+
+    // CLDR en.xml also suppresses breaks after "U.S.A."
+    let usa_txt = "He visited U.S.A. Today."
+    let s_usa = SentenceSegmenter.for_locale(en, usa_txt)
+    let usa_n = 0u64
+    while s_usa.next().is_some() { usa_n = usa_n + 1u64 }
+    assert usa_n == 1u64
+
+    // Strict mode (no suppressions) splits after "Dr. " and "Mr. "
+    let s_strict = SentenceSegmenter.new(text)
+    let strict_n = 0u64
+    while s_strict.next().is_some() { strict_n = strict_n + 1u64 }
+    assert strict_n > sents.len()
+
+    // Explicit SentenceOptions.default() vs suppress_abbreviations: false
+    let s_opt_on = SentenceSegmenter.with_options(en, text, SentenceOptions.default())
+    let opt_on_n = 0u64
+    while s_opt_on.next().is_some() { opt_on_n = opt_on_n + 1u64 }
+    assert opt_on_n == sents.len()
+    let s_opt_off = SentenceSegmenter.with_options(en, text, SentenceOptions { suppress_abbreviations: false })
+    let opt_off_n = 0u64
+    while s_opt_off.next().is_some() { opt_off_n = opt_off_n + 1u64 }
+    assert opt_off_n == strict_n
+
+    // German CLDR suppression ("Nr.", "Abs.", "Mio.")
+    let de = Locale.parse("de-DE")?
+    let de_txt = "Siehe Nr. 5 und Abs. 2. Danach folgt der zweite Satz."
+    let s_de = SentenceSegmenter.for_locale(de, de_txt)
+    let de_sents: Vec<str> = []
+    while s_de.next() is .Some((s, e)) { de_sents.push(de_txt[s..e].clone()) }
+    assert de_sents.len() == 2u64
+    assert de_sents[0u64] == "Siehe Nr. 5 und Abs. 2. "
+    assert de_sents[1u64] == "Danach folgt der zweite Satz."
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_nfc_zero_alloc_hot(mut out: std.bytes.Bytes) -> u64 {
+    let acc = 0u64
+    if is_nfc("Hello, pure-Blood Unicode 18.0.0!") { acc = acc + 1u64 }
+    if is_nfc("caf\u{00E9} na\u{00EF}ve r\u{00E9}sum\u{00E9}") { acc = acc + 1u64 }
+    if !is_nfc("cafe\u{0301}") { acc = acc + 1u64 }
+    out.clear()
+    normalize_nfc_into("Hello, pure-Blood Unicode 18.0.0!", mut out)
+    acc = acc + out.len()
+    out.clear()
+    normalize_nfc_into("cafe\u{0301} A\u{030A}\u{0301} \u{1100}\u{1161}\u{11A8}", mut out)
+    acc = acc + out.len()
+    acc
+}
+
+test "NFC: ASCII, Latin, Hangul, CJK singletons, astral, blocked marks, flood spill, and @budget(0)" {
+    // Fast-path ASCII and < U+0300 Latin-1
+    assert is_nfc("")
+    assert normalize_nfc("") == ""
+    assert is_nfc("Hello world 123")
+    assert is_nfc("caf\u{00E9}")
+    assert !is_nfc("cafe\u{0301}")
+    assert normalize_nfc("cafe\u{0301}") == "caf\u{00E9}"
+
+    // Recursive multi-step composition (U+0041 + U+030A + U+0301 -> U+01FA)
+    assert !is_nfc("A\u{030A}\u{0301}")
+    assert normalize_nfc("A\u{030A}\u{0301}") == "\u{01FA}"
+    assert normalize_nfc("\u{212B}\u{0301}") == "\u{01FA}" // Angstrom singleton -> A-ring -> A-ring-acute
+
+    // Canonical combining ordering + blocking
+    assert !is_nfc("a\u{0301}\u{0327}") // ccc 230 then 202 -> out of order
+    assert normalize_nfc("a\u{0301}\u{0327}") == "\u{00E1}\u{0327}"
+    assert is_nfc("a\u{0327}\u{0301}") == false
+    assert normalize_nfc("a\u{0327}\u{0301}") == "\u{00E1}\u{0327}"
+    // Blocked composition: intervening ccc=230 blocks second ccc=230
+    assert normalize_nfc("a\u{0300}\u{0301}") == "\u{00E0}\u{0301}"
+    assert normalize_nfc("e\u{0302}\u{0301}") == "\u{1EBF}"
+
+    // Algorithmic Hangul Jamo L+V, LV+T, L+V+T composition
+    assert !is_nfc("\u{1100}\u{1161}")
+    assert normalize_nfc("\u{1100}\u{1161}") == "\u{AC00}"
+    assert normalize_nfc("\u{1100}\u{1161}\u{11A8}") == "\u{AC01}"
+    assert normalize_nfc("\u{AC00}\u{11A8}") == "\u{AC01}"
+    assert is_nfc("\u{AC01}")
+    // Blocked Hangul: combining mark between LV and T blocks composition
+    assert is_nfc("\u{AC00}\u{0301}\u{11A8}")
+    assert normalize_nfc("\u{AC00}\u{0301}\u{11A8}") == "\u{AC00}\u{0301}\u{11A8}"
+
+    // CJK Compatibility Ideographs (BMP + Plane 2 targets + Plane 2 Supplement) & excluded pairs
+    assert !is_nfc("\u{F900}")
+    assert normalize_nfc("\u{F900}") == "\u{8C48}"
+    assert normalize_nfc("\u{FA6C}") == "\u{242EE}"
+    assert normalize_nfc("\u{2F800}") == "\u{4E3D}"
+    assert normalize_nfc("\u{2F812}") == "\u{2051C}"
+    // Full_Composition_Exclusion pair (U+0958 -> U+0915 U+093C, must NOT recompose)
+    assert !is_nfc("\u{0958}")
+    assert normalize_nfc("\u{0958}") == "\u{0915}\u{093C}"
+    assert is_nfc("\u{0915}\u{093C}")
+
+    // Astral primary composite (Kaithi) and multi-starter / non-starter decomposition edge cases
+    assert normalize_nfc("\u{11099}\u{110BA}") == "\u{1109A}"
+    assert is_nfc("\u{1109A}")
+    assert !is_nfc("a\u{0301}\u{0300}\u{0F73}")
+    assert normalize_nfc("a\u{0301}\u{0300}\u{0F73}") == "\u{00E1}\u{0F71}\u{0F72}\u{0300}"
+    assert !is_nfc("\u{00E9}\u{0327}")
+    assert normalize_nfc("\u{00E9}\u{0327}") == "\u{0229}\u{0301}"
+    assert !is_nfc("\u{1138B}\u{113C5}")
+    assert normalize_nfc("\u{1138B}\u{113C5}") == "\u{1138E}\u{113C2}"
+    assert !is_nfc("\u{1611E}\u{16126}")
+    assert normalize_nfc("\u{1611E}\u{16126}") == "\u{16121}\u{16123}"
+    assert !is_nfc("\u{16D63}\u{16D68}")
+    assert normalize_nfc("\u{16D63}\u{16D68}") == "\u{16D6A}"
+    assert !is_nfc("\u{16D67}\u{16D68}")
+    assert normalize_nfc("\u{16D67}\u{16D68}") == "\u{16D68}\u{16D67}"
+
+    // Combining-mark flood (>64 scalars -> spill path + >32 combining marks -> counting sort)
+    let flood = std.bytes.Bytes.with_capacity(256u64)
+    flood.push_byte(97u8) // 'a'
+    let i = 0u64
+    while i < 40u64 { flood.push_str("\u{0301}"); i = i + 1u64 } // ccc=230
+    let j = 0u64
+    while j < 40u64 { flood.push_str("\u{0323}"); j = j + 1u64 } // ccc=220 (must sort before 230 & compose 'a' + U+0323 -> U+1EA1)
+    let flood_s = (try flood.into_str()).ok() ?? ""
+    assert !is_nfc(flood_s)
+    let flood_norm = normalize_nfc(flood_s)
+    assert is_nfc(flood_norm)
+    assert normalize_nfc(flood_norm) == flood_norm
+    assert flood_norm.starts_with("\u{1EA1}")
+
+    // Zero-allocation @budget proof on stack path
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    assert budget_nfc_zero_alloc_hot(mut out) > 40u64
+    assert (try out.to_str()).ok() == .Some("caf\u{00E9} \u{01FA} \u{AC01}")
+}

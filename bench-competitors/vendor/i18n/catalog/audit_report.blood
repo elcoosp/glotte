@@ -1,0 +1,295 @@
+/// Audit report types and human-readable, JSON, and SARIF 2.1.0 serializers for `CatalogAudit`.
+namespace i18n
+
+/// Classification of a catalog localization audit defect.
+@derive(Copy, Eq, Show)
+pub enum AuditIssueKind {
+    /// Translation key present in the base locale is missing in a target locale.
+    MissingKey
+    /// Translation key exists in a target locale but not in the base locale.
+    ExtraKey
+    /// Translation value is empty or contains only ASCII/Unicode whitespace.
+    EmptyValue
+    /// Message template failed ICU1 or MessageFormat 2.0 syntax validation.
+    InvalidTemplate
+    /// Target template placeholder variable set differs from the base locale.
+    PlaceholderMismatch
+    /// Target translation value is identical to the base locale (when `check_untranslated` is enabled).
+    UntranslatedValue
+    /// Plural selector is missing one or more required CLDR plural categories for the locale.
+    MissingPluralBranch
+    /// Target template inline MF2 markup tag set differs from the base locale.
+    MarkupMismatch
+    /// Template uses an inline MF2 markup tag outside the 17-tag HTML allowlist.
+    DisallowedHtmlTag
+    /// Template contains a terminal escape/control hazard or BiDi Trojan-Source spoofing character.
+    TerminalHazard
+    /// Target translation length exceeds `AuditOptions.max_expansion_permille`.
+    ExcessiveExpansion
+    /// Placeholder value type conflicts with declared ARB metadata or template formatter.
+    PlaceholderTypeMismatch
+}
+
+/// A single defect reported by `CatalogAudit.verify`.
+@derive(Eq, Show)
+pub struct AuditIssue {
+    /// Canonical BCP 47 tag of the locale where the defect occurred.
+    pub locale: str
+    /// Translation catalog key exhibiting the defect.
+    pub key: str
+    /// Machine-readable category of the defect.
+    pub kind: AuditIssueKind
+    /// Human-readable diagnostic explanation of the defect.
+    pub detail: str
+}
+
+/// Controls optional strictness checks in `CatalogAudit.verify`.
+pub struct AuditOptions {
+    /// Flag target keys absent from the base locale (`ExtraKey`).
+    pub check_extra_keys: bool = true
+    /// Flag target translations identical to the base locale (`UntranslatedValue`).
+    pub check_untranslated: bool = false
+    /// Verify every plural expression covers all CLDR categories required by the target locale (`MissingPluralBranch`).
+    pub check_plural_branches: bool = false
+    /// Verify target templates preserve the base locale's inline MF2 markup tags (`MarkupMismatch`).
+    pub check_markup: bool = true
+    /// Reject inline MF2 tags outside the XSS-safe HTML allowlist (`DisallowedHtmlTag`).
+    pub check_disallowed_html_tags: bool = true
+    /// Reject terminal control hazards and raw BiDi spoofing characters (`TerminalHazard`).
+    pub check_term_hazards: bool = true
+    /// Verify inferred placeholder types match ARB metadata and base-locale types (`PlaceholderTypeMismatch`).
+    pub check_placeholder_types: bool = true
+    /// Optional maximum allowed target-to-base length ratio in permille (e.g. `Some(1600)` = 160%).
+    pub max_expansion_permille: Option<u64> = .None
+    /// Keys exempted from `UntranslatedValue` checks (e.g. brand names or universal terms).
+    pub allow_identical_keys: Vec<str> = []
+}
+
+/// Default audit options (checks missing keys, extra keys, empty strings, template syntax,
+/// placeholder parity, markup, HTML allowlist, terminal hazards, and placeholder types).
+pub fn AuditOptions.default() -> AuditOptions {
+    AuditOptions {}
+}
+
+/// Aggregated result of auditing a `Catalog`.
+@derive(Eq, Show)
+pub struct AuditReport {
+    /// Total number of locales audited (including the base locale).
+    pub checked_locales: u64
+    /// Number of authoritative keys present in the base locale.
+    pub base_keys: u64
+    /// Ordered list of defects discovered across all audited locales.
+    pub issues: Vec<AuditIssue>
+}
+
+/// Returns `true` when zero issues were found.
+pub fn AuditReport.is_clean(r: AuditReport) -> bool {
+    r.issues.is_empty()
+}
+
+/// Formats a concise multi-line human-readable summary of all audit issues.
+pub fn AuditReport.summary(r: AuditReport) -> str {
+    let b = std.text.Builder.with_capacity(128u64)
+    b.push_str("CatalogAudit: ")
+    b.push_u64(r.checked_locales)
+    b.push_str(" locale(s), ")
+    b.push_u64(r.base_keys)
+    b.push_str(" base key(s), ")
+    b.push_u64(r.issues.len())
+    b.push_str(" issue(s)")
+    for iss in r.issues {
+        b.push_str("\n  [")
+        b.push_str(iss.locale)
+        b.push_str("] ")
+        b.push_str(iss.key)
+        b.push_str(": ")
+        b.push_show(iss.kind)
+        b.push_str(" (")
+        b.push_str(iss.detail)
+        b.push_str(")")
+    }
+    b.finish()
+}
+
+/// Serializes `r` into RFC 8259 JSON via `std.json.Writer` with canonical `rule_id` and `level`.
+pub fn AuditReport.to_json(r: AuditReport) -> str {
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_u64("checked_locales", r.checked_locales)
+    w.field_u64("base_keys", r.base_keys)
+    w.field_bool("clean", r.is_clean())
+    w.field_u64("issue_count", r.issues.len())
+    w.key("issues")
+    w.begin_array()
+    let i = 0u64
+    while i < r.issues.len() {
+        let iss = r.issues[i]
+        w.begin_object()
+        w.field_str("locale", iss.locale)
+        w.field_str("key", iss.key)
+        w.field_str("kind", audit_issue_kind_name(iss.kind))
+        w.field_str("rule_id", audit_issue_rule_id(iss.kind))
+        w.field_str("level", audit_issue_level(iss.kind))
+        w.field_str("detail", iss.detail)
+        w.end_object()
+        i = i + 1u64
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Serializes `r` into SARIF `2.1.0` JSON via `std.json.Writer` for CI code-scanning upload.
+pub fn AuditReport.to_sarif(r: AuditReport) -> str {
+    let w = std.json.Writer.with_capacity(1024u64)
+    w.begin_object()
+    w.field_str("$$schema", "https://json.schemastore.org/sarif-2.1.0.json")
+    w.field_str("version", "2.1.0")
+    w.key("runs")
+    w.begin_array()
+    w.begin_object()
+    w.key("tool")
+    w.begin_object()
+    w.key("driver")
+    w.begin_object()
+    w.field_str("name", "blood-i18n CatalogAudit")
+    w.field_str("version", VERSION)
+    w.field_str("informationUri", "https://github.com/FernandoX7/blood-i18n")
+    w.key("rules")
+    w.begin_array()
+    write_all_sarif_rules(mut w)
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.key("results")
+    w.begin_array()
+    let i = 0u64
+    while i < r.issues.len() {
+        let iss = r.issues[i]
+        w.begin_object()
+        w.field_str("ruleId", audit_issue_rule_id(iss.kind))
+        w.field_str("level", audit_issue_level(iss.kind))
+        w.key("message")
+        w.begin_object()
+        w.field_str("text", "[${iss.locale}] ${iss.key}: ${iss.detail}")
+        w.end_object()
+        w.key("locations")
+        w.begin_array()
+        w.begin_object()
+        w.key("logicalLocations")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("name", iss.key)
+        w.field_str("fullyQualifiedName", "${iss.locale}:${iss.key}")
+        w.field_str("kind", "resource")
+        w.end_object()
+        w.end_array()
+        w.end_object()
+        w.end_array()
+        w.key("properties")
+        w.begin_object()
+        w.field_str("locale", iss.locale)
+        w.field_str("key", iss.key)
+        w.field_str("kind", audit_issue_kind_name(iss.kind))
+        w.end_object()
+        w.end_object()
+        i = i + 1u64
+    }
+    w.end_array()
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn audit_issue_kind_name(kind: AuditIssueKind) -> str {
+    match kind {
+        .MissingKey => "MissingKey"
+        .ExtraKey => "ExtraKey"
+        .EmptyValue => "EmptyValue"
+        .InvalidTemplate => "InvalidTemplate"
+        .PlaceholderMismatch => "PlaceholderMismatch"
+        .UntranslatedValue => "UntranslatedValue"
+        .MissingPluralBranch => "MissingPluralBranch"
+        .MarkupMismatch => "MarkupMismatch"
+        .DisallowedHtmlTag => "DisallowedHtmlTag"
+        .TerminalHazard => "TerminalHazard"
+        .ExcessiveExpansion => "ExcessiveExpansion"
+        .PlaceholderTypeMismatch => "PlaceholderTypeMismatch"
+    }
+}
+
+priv fn audit_issue_rule_id(kind: AuditIssueKind) -> str {
+    match kind {
+        .MissingKey => "i18n/missing-key"
+        .ExtraKey => "i18n/extra-key"
+        .EmptyValue => "i18n/empty-value"
+        .InvalidTemplate => "i18n/invalid-template"
+        .PlaceholderMismatch => "i18n/placeholder-mismatch"
+        .UntranslatedValue => "i18n/untranslated-value"
+        .MissingPluralBranch => "i18n/missing-plural-branch"
+        .MarkupMismatch => "i18n/markup-mismatch"
+        .DisallowedHtmlTag => "i18n/disallowed-html-tag"
+        .TerminalHazard => "i18n/terminal-hazard"
+        .ExcessiveExpansion => "i18n/excessive-expansion"
+        .PlaceholderTypeMismatch => "i18n/placeholder-type-mismatch"
+    }
+}
+
+priv fn audit_issue_level(kind: AuditIssueKind) -> str {
+    match kind {
+        .ExtraKey | .UntranslatedValue | .ExcessiveExpansion => "warning"
+        _ => "error"
+    }
+}
+
+priv fn audit_issue_short_desc(kind: AuditIssueKind) -> str {
+    match kind {
+        .MissingKey => "Translation key present in base locale is missing in target locale."
+        .ExtraKey => "Translation key in target locale does not exist in base locale."
+        .EmptyValue => "Translation value is empty or contains only whitespace."
+        .InvalidTemplate => "Message template failed ICU1 or MessageFormat 2.0 validation."
+        .PlaceholderMismatch => "Target template placeholder set differs from base locale."
+        .UntranslatedValue => "Target translation value is identical to base locale."
+        .MissingPluralBranch => "Plural selector is missing required CLDR plural categories."
+        .MarkupMismatch => "Target template inline MF2 markup tag set differs from base locale."
+        .DisallowedHtmlTag => "Template uses an inline MF2 markup tag outside the HTML allowlist."
+        .TerminalHazard => "Template contains a terminal control or BiDi spoofing character."
+        .ExcessiveExpansion => "Target template length exceeds configured permille expansion threshold."
+        .PlaceholderTypeMismatch => "Placeholder value type conflicts with declared ARB metadata or template formatter."
+    }
+}
+
+priv fn write_all_sarif_rules(mut w: std.json.Writer) {
+    let kinds: [AuditIssueKind; 12] = [
+        .MissingKey,
+        .ExtraKey,
+        .EmptyValue,
+        .InvalidTemplate,
+        .PlaceholderMismatch,
+        .UntranslatedValue,
+        .MissingPluralBranch,
+        .MarkupMismatch,
+        .DisallowedHtmlTag,
+        .TerminalHazard,
+        .ExcessiveExpansion,
+        .PlaceholderTypeMismatch,
+    ]
+    let i = 0u64
+    while i < 12u64 {
+        let k = kinds[i]
+        w.begin_object()
+        w.field_str("id", audit_issue_rule_id(k))
+        w.field_str("name", audit_issue_kind_name(k))
+        w.key("shortDescription")
+        w.begin_object()
+        w.field_str("text", audit_issue_short_desc(k))
+        w.end_object()
+        w.key("defaultConfiguration")
+        w.begin_object()
+        w.field_str("level", audit_issue_level(k))
+        w.end_object()
+        w.end_object()
+        i = i + 1u64
+    }
+}

@@ -1,0 +1,418 @@
+/// ICU4X-style pure algebraic effect `service i18n.DataProvider` (`caps: []`, zero FFI)
+/// with built-in layers `DataProvider.Baked` (compact zero-import WASM default profile)
+/// and `DataProvider.Blob` (bounds-checked, zero-copy `.bdat` binary packs).
+namespace i18n
+
+/// Pure algebraic effect supplying Unicode CLDR v48 localization data (`caps: []`).
+/// Use `DataProvider.Baked` for the compact built-in `--profile core` dataset, or
+/// `DataProvider.Blob(pack)` to serve full-world 200+ locale `.bdat` packs at runtime.
+///
+/// ```blood
+/// provide { i18n.DataProvider.Baked } {
+///     assert i18n.DataProvider.cldr_version() == i18n.CLDR_VERSION
+/// }
+/// ```
+pub service DataProvider {
+    /// Returns the CLDR release tag served by this provider (e.g. `"48.2.3"`).
+    fn cldr_version() -> str;
+    /// Resolves CLDR likely `(script, region)` subtags for `(language, script, region_subtag)`.
+    fn likely_subtags(
+        language: Language,
+        script: Option<Script> = .None,
+        region_subtag: Option<Region> = .None,
+    ) -> (Option<Script>, Option<Region>);
+    /// Evaluates the CLDR cardinal plural category for `locale` and `operands`.
+    fn plural_cardinal(locale: Locale, operands: PluralOperands) -> PluralCategory;
+    /// Evaluates the CLDR ordinal plural category for `locale` and `operands`.
+    fn plural_ordinal(locale: Locale, operands: PluralOperands) -> PluralCategory;
+    /// Evaluates the CLDR plural range category for `(start, end)` in `locale`.
+    fn plural_range(locale: Locale, start: PluralCategory, end: PluralCategory) -> PluralCategory;
+    /// Returns CLDR number symbols for `locale` (honoring `-u-nu-*` and locale defaults).
+    fn number_symbols(locale: Locale) -> NumberSymbols;
+    /// Formats a signed 64-bit integer in pluralized CLDR compact notation for `locale`.
+    fn format_compact(locale: Locale, value: i64) -> str;
+    /// Returns ISO 4217 metadata for `code`.
+    fn currency_meta(code: CurrencyCode) -> CurrencyMeta;
+    /// Returns the default ISO 4217 currency for `locale`.
+    fn default_currency(locale: Locale) -> CurrencyCode;
+    /// Returns the localized month name (`1..=12`, short or long, format or standalone).
+    fn month_name(locale: Locale, month: std.time.Month, short: bool = false, form: MonthForm = .Standalone) -> str;
+    /// Returns the localized weekday name (short or long, format or standalone).
+    fn weekday_name(locale: Locale, weekday: std.time.Weekday, short: bool = false, form: CalendarForm = .Standalone) -> str;
+    /// Returns the localized quarter name (short or long, format or standalone).
+    fn quarter_name(locale: Locale, quarter: Quarter, short: bool = false, form: CalendarForm = .Standalone) -> str;
+    /// Returns the localized Gregorian era name (`Bce` or `Ce`, short or long).
+    fn era_name(locale: Locale, era: Era, short: bool = false) -> str;
+    /// Returns the localized AM/PM day period label for `locale`.
+    fn day_period_name(locale: Locale, period: DayPeriod) -> str;
+    /// Returns the localized display name of `target` language in `display_locale`.
+    fn language_name(display_locale: Locale, target: Locale) -> str;
+    /// Returns the localized display name of ISO 15924 `script_code` in `display_locale`.
+    fn script_name(display_locale: Locale, script_code: str) -> Option<str>;
+    /// Returns the localized display name of ISO 3166 / UN M.49 `region_code` in `display_locale`.
+    fn region_name(display_locale: Locale, region_code: str) -> Option<str>;
+    /// Returns the localized display name of ISO 4217 currency `code` in `display_locale`.
+    fn currency_name(display_locale: Locale, code: CurrencyCode) -> str;
+    /// Returns the localized CLDR unit pattern (`"{0} km"`, `"{0} kilometrów"`) for `unit`, `width`, and `category`.
+    fn unit_pattern(locale: Locale, unit: SimpleUnit, width: UnitWidth = .Short, category: PluralCategory = .Other) -> str;
+    /// Returns the localized CLDR compound `per` unit pattern (`"{0}/{1}"`, `"{0} per {1}"`, `"每{1}{0}"`).
+    fn unit_per_pattern(locale: Locale, width: UnitWidth = .Short) -> str;
+    /// Returns the localized CLDR numeric range pattern (`"{0}–{1}"`, `"{0}～{1}"`).
+    fn range_pattern(locale: Locale) -> str;
+    /// Returns the localized CLDR clock time separator (`":"`, `"."` in `fi`).
+    fn time_separator(locale: Locale) -> str;
+    /// Returns the localized CLDR LDML date/time pattern for `skeleton` (honoring `-u-hc-*`).
+    fn date_skeleton_pattern(locale: Locale, skeleton: DateSkeleton) -> str;
+    /// Returns the localized CLDR LDML interval pattern for `(skeleton, diff)` (honoring `-u-hc-*`).
+    fn date_interval_pattern(locale: Locale, skeleton: DateRangeSkeleton, diff: DateDiffField) -> str;
+    /// Returns the CLDR v48 collation tailoring profile for `locale` (honoring `-u-co-*`).
+    fn collation_tailoring(locale: Locale) -> CollationTailoring;
+}
+
+/// Zero-state baked CLDR v48 `--profile core` data provider handle (`Copy`, zero heap allocs).
+@derive(Copy, Eq, Show)
+pub struct BakedProvider {
+    priv tag: u8 = 0u8
+}
+
+/// Constructs a `BakedProvider` handle serving the compiled-in CLDR v48 core dataset.
+pub fn BakedProvider.new() -> BakedProvider {
+    BakedProvider {}
+}
+
+/// Returns the CLDR release version baked into `BakedProvider` (`"48.2.3"`).
+pub fn BakedProvider.cldr_version(provider: BakedProvider) -> str {
+    let _ = provider
+    CLDR_VERSION
+}
+
+/// Built-in pure `DataProvider` layer serving the compact baked CLDR v48 `--profile core` tables.
+pub layer DataProvider.Baked: DataProvider {
+    fn cldr_version() -> str { CLDR_VERSION }
+    fn likely_subtags(
+        language: Language,
+        script: Option<Script>,
+        region_subtag: Option<Region>,
+    ) -> (Option<Script>, Option<Region>) {
+        likely_subtags_lookup(language, script, region_subtag)
+    }
+    fn plural_cardinal(locale: Locale, operands: PluralOperands) -> PluralCategory {
+        plural_cardinal(locale, operands)
+    }
+    fn plural_ordinal(locale: Locale, operands: PluralOperands) -> PluralCategory {
+        plural_ordinal(locale, operands)
+    }
+    fn plural_range(locale: Locale, start: PluralCategory, end: PluralCategory) -> PluralCategory {
+        plural_range(locale, start, end)
+    }
+    fn number_symbols(locale: Locale) -> NumberSymbols {
+        number_symbols(locale)
+    }
+    fn format_compact(locale: Locale, value: i64) -> str {
+        format_compact(locale, value)
+    }
+    fn currency_meta(code: CurrencyCode) -> CurrencyMeta {
+        currency_meta(code)
+    }
+    fn default_currency(locale: Locale) -> CurrencyCode {
+        default_currency(locale)
+    }
+    fn month_name(locale: Locale, month: std.time.Month, short: bool, form: MonthForm) -> str {
+        month_name_with(locale, month, short, form)
+    }
+    fn weekday_name(locale: Locale, weekday: std.time.Weekday, short: bool, form: CalendarForm) -> str {
+        weekday_name_with(locale, weekday, short, form)
+    }
+    fn quarter_name(locale: Locale, quarter: Quarter, short: bool, form: CalendarForm) -> str {
+        quarter_name_with(locale, quarter, short, form)
+    }
+    fn era_name(locale: Locale, era: Era, short: bool) -> str {
+        era_name(locale, era, short)
+    }
+    fn day_period_name(locale: Locale, period: DayPeriod) -> str {
+        day_period_name(locale, period)
+    }
+    fn language_name(display_locale: Locale, target: Locale) -> str {
+        language_name(display_locale, target)
+    }
+    fn script_name(display_locale: Locale, script_code: str) -> Option<str> {
+        script_name(display_locale, script_code)
+    }
+    fn region_name(display_locale: Locale, region_code: str) -> Option<str> {
+        region_name(display_locale, region_code)
+    }
+    fn currency_name(display_locale: Locale, code: CurrencyCode) -> str {
+        currency_name(display_locale, code)
+    }
+    fn unit_pattern(locale: Locale, unit: SimpleUnit, width: UnitWidth, category: PluralCategory) -> str {
+        cldr_baked_unit_pattern_str(locale, unit, width, category)
+    }
+    fn unit_per_pattern(locale: Locale, width: UnitWidth) -> str {
+        cldr_unit_per_str(locale, unit_width_id(width))
+    }
+    fn range_pattern(locale: Locale) -> str {
+        cldr_range_pattern(locale)
+    }
+    fn time_separator(locale: Locale) -> str {
+        cldr_time_separator(locale)
+    }
+    fn date_skeleton_pattern(locale: Locale, skeleton: DateSkeleton) -> str {
+        cldr_baked_skeleton_pattern(locale, skeleton)
+    }
+    fn date_interval_pattern(locale: Locale, skeleton: DateRangeSkeleton, diff: DateDiffField) -> str {
+        let (kind, sub) = interval_kind_and_sub(locale, skeleton, diff)
+        cldr_interval_str(locale, kind, sub)
+    }
+    fn collation_tailoring(locale: Locale) -> CollationTailoring {
+        baked_collation_tailoring(locale)
+    }
+}
+
+priv fn blob_resolve_plural_ids(provider: BlobProvider, locale: Locale) -> Option<(u8, u8, u8)> {
+    if locale.r#region is .Some(r) {
+        if blob_plural_entry(provider, locale.language.raw, r.raw) is .Some(v) { return .Some(v) }
+    }
+    if locale.script is .Some(s) {
+        if blob_plural_entry(provider, locale.language.raw, s.raw) is .Some(v) { return .Some(v) }
+    }
+    blob_plural_entry(provider, locale.language.raw, 0u32)
+}
+
+priv fn blob_resolve_num_symbols(provider: BlobProvider, locale: Locale) -> Option<NumberSymbols> {
+    let ns = effective_numbering_system(locale)
+    let ns_id = numbering_system_to_id(ns)
+    if locale.r#region is .Some(r) {
+        if blob_num_sym_exact(provider, locale.language.raw, r.raw, ns_id) is .Some(s) { return .Some(s) }
+    }
+    if locale.script is .Some(sc) {
+        if blob_num_sym_exact(provider, locale.language.raw, sc.raw, ns_id) is .Some(s) { return .Some(s) }
+    }
+    blob_num_sym_exact(provider, locale.language.raw, 0u32, ns_id)
+}
+
+priv fn blob_resolve_date(
+    provider: BlobProvider,
+    locale: Locale,
+    kind: u8,
+    fallback_kind: u8,
+    idx: u8,
+) -> Option<str> {
+    if locale.r#region is .Some(r) {
+        if blob_date_symbol_exact(provider, locale.language.raw, r.raw, kind, idx) is .Some(v) { return .Some(v) }
+        if fallback_kind != kind {
+            if blob_date_symbol_exact(provider, locale.language.raw, r.raw, fallback_kind, idx) is .Some(v) { return .Some(v) }
+        }
+    }
+    if locale.script is .Some(s) {
+        if blob_date_symbol_exact(provider, locale.language.raw, s.raw, kind, idx) is .Some(v) { return .Some(v) }
+        if fallback_kind != kind {
+            if blob_date_symbol_exact(provider, locale.language.raw, s.raw, fallback_kind, idx) is .Some(v) { return .Some(v) }
+        }
+    }
+    if blob_date_symbol_exact(provider, locale.language.raw, 0u32, kind, idx) is .Some(v) { return .Some(v) }
+    if fallback_kind != kind {
+        if blob_date_symbol_exact(provider, locale.language.raw, 0u32, fallback_kind, idx) is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+priv fn blob_resolve_disp_u32(
+    provider: BlobProvider,
+    sec_idx: u64,
+    display_locale: Locale,
+    key: u32,
+) -> Option<str> {
+    if display_locale.script is .Some(s) {
+        if blob_display_u32_exact(provider, sec_idx, display_locale.language.raw, s.raw, key) is .Some(v) { return .Some(v) }
+    } else if display_locale.language == LANG_ZH && effective_script_subtag(display_locale) == .Some(SCR_HANT) {
+        if blob_display_u32_exact(provider, sec_idx, LANG_ZH.raw, SCR_HANT.raw, key) is .Some(v) { return .Some(v) }
+    }
+    if blob_display_u32_exact(provider, sec_idx, display_locale.language.raw, 0u32, key) is .Some(v) {
+        return .Some(v)
+    }
+    blob_display_u32_exact(provider, sec_idx, LANG_EN.raw, 0u32, key)
+}
+
+priv fn blob_find_lang_base(provider: BlobProvider, display_locale: Locale, tgt_lang: u64, ts: u32) -> Option<str> {
+    let dl = display_locale.language.raw
+    if display_locale.script is .Some(s) {
+        if ts != 0u32 {
+            if blob_display_lang_exact(provider, dl, s.raw, tgt_lang, ts) is .Some(v) { return .Some(v) }
+        }
+        if blob_display_lang_exact(provider, dl, s.raw, tgt_lang, 0u32) is .Some(v) { return .Some(v) }
+    }
+    if ts != 0u32 {
+        if blob_display_lang_exact(provider, dl, 0u32, tgt_lang, ts) is .Some(v) { return .Some(v) }
+    }
+    if blob_display_lang_exact(provider, dl, 0u32, tgt_lang, 0u32) is .Some(v) { return .Some(v) }
+    if ts != 0u32 {
+        if blob_display_lang_exact(provider, LANG_EN.raw, 0u32, tgt_lang, ts) is .Some(v) { return .Some(v) }
+    }
+    blob_display_lang_exact(provider, LANG_EN.raw, 0u32, tgt_lang, 0u32)
+}
+
+priv fn blob_resolve_language_name(provider: BlobProvider, display_locale: Locale, target: Locale) -> Option<str> {
+    let ts: u32 = match target.script { .Some(s) => s.raw, .None => 0u32 }
+    let .Some(final_base) = blob_find_lang_base(provider, display_locale, target.language.raw, ts) else {
+        return .None
+    }
+    if target.r#region is .Some(reg) {
+        if blob_resolve_disp_u32(provider, 10u64, display_locale, reg.raw) is .Some(rlabel) {
+            return .Some(format_qualified_name(move final_base, rlabel))
+        }
+    }
+    .Some(final_base)
+}
+
+/// Pure zero-copy `DataProvider` layer borrowing a validated `BlobProvider` (`.bdat` pack)
+/// and falling back to baked `--profile core` tables for locales absent from subset packs.
+pub layer DataProvider.Blob(provider: BlobProvider): DataProvider {
+    fn cldr_version() -> str { provider.cldr_version() }
+    fn likely_subtags(
+        language: Language,
+        script: Option<Script>,
+        region_subtag: Option<Region>,
+    ) -> (Option<Script>, Option<Region>) {
+        match blob_likely_subtags(provider, language, script, region_subtag) {
+            .Some(res) => res
+            .None => likely_subtags_lookup(language, script, region_subtag)
+        }
+    }
+    fn plural_cardinal(locale: Locale, operands: PluralOperands) -> PluralCategory {
+        if blob_resolve_plural_ids(provider, locale) is .Some(ids) {
+            if ids.0 != 0xFFu8 { return cldr_eval_cardinal_rule(ids.0, operands) }
+        }
+        plural_cardinal(locale, operands)
+    }
+    fn plural_ordinal(locale: Locale, operands: PluralOperands) -> PluralCategory {
+        if operands.f_nonzero { return .Other }
+        if blob_resolve_plural_ids(provider, locale) is .Some(ids) {
+            if ids.1 != 0xFFu8 { return cldr_eval_ordinal_rule(ids.1, operands) }
+        }
+        plural_ordinal(locale, operands)
+    }
+    fn plural_range(locale: Locale, start: PluralCategory, end: PluralCategory) -> PluralCategory {
+        if blob_resolve_plural_ids(provider, locale) is .Some(ids) {
+            if ids.2 != 0xFFu8 { return cldr_eval_plural_range_by_id(ids.2, start, end) }
+        }
+        plural_range(locale, start, end)
+    }
+    fn number_symbols(locale: Locale) -> NumberSymbols {
+        blob_resolve_num_symbols(provider, locale) ?? number_symbols(locale)
+    }
+    fn format_compact(locale: Locale, value: i64) -> str {
+        blob_compact_exps_and_suffix(provider, locale, decimal.Decimal.from_i64(value))
+            ?? format_compact(locale, value)
+    }
+    fn currency_meta(code: CurrencyCode) -> CurrencyMeta {
+        blob_currency_meta(provider, code) ?? currency_meta(code)
+    }
+    fn default_currency(locale: Locale) -> CurrencyCode {
+        let reg_opt: Option<Region> = match locale.r#region {
+            .Some(r) => .Some(r)
+            .None => match blob_likely_subtags(provider, locale.language, locale.script, .None) {
+                .Some(pair) => pair.1
+                .None => effective_region_subtag(locale)
+            }
+        }
+        let .Some(reg) = reg_opt else { return .USD }
+        blob_default_currency(provider, reg) ?? default_currency(locale)
+    }
+    fn month_name(locale: Locale, month: std.time.Month, short: bool, form: MonthForm) -> str {
+        let idx = month - 1u8
+        let (k, fb): (u8, u8) = match form {
+            .Format => if short { (1u8, 1u8) } else { (0u8, 0u8) }
+            .Standalone => if short { (3u8, 1u8) } else { (2u8, 0u8) }
+        }
+        blob_resolve_date(provider, locale, k, fb, idx) ?? month_name_with(locale, month, short, form)
+    }
+    fn weekday_name(locale: Locale, weekday: std.time.Weekday, short: bool, form: CalendarForm) -> str {
+        let idx = weekday_index(weekday).to_u8()
+        let (k, fb): (u8, u8) = match form {
+            .Format => if short { (5u8, 5u8) } else { (4u8, 4u8) }
+            .Standalone => if short { (7u8, 5u8) } else { (6u8, 4u8) }
+        }
+        blob_resolve_date(provider, locale, k, fb, idx) ?? weekday_name_with(locale, weekday, short, form)
+    }
+    fn quarter_name(locale: Locale, quarter: Quarter, short: bool, form: CalendarForm) -> str {
+        let idx: u8 = match quarter { .Q1 => 0u8, .Q2 => 1u8, .Q3 => 2u8, .Q4 => 3u8 }
+        let (k, fb): (u8, u8) = match form {
+            .Format => if short { (9u8, 9u8) } else { (8u8, 8u8) }
+            .Standalone => if short { (11u8, 9u8) } else { (10u8, 8u8) }
+        }
+        blob_resolve_date(provider, locale, k, fb, idx) ?? quarter_name_with(locale, quarter, short, form)
+    }
+    fn era_name(locale: Locale, era: Era, short: bool) -> str {
+        let idx: u8 = match era { .Bce => 0u8, .Ce => 1u8 }
+        let k: u8 = if short { 13u8 } else { 12u8 }
+        blob_resolve_date(provider, locale, k, k, idx) ?? era_name(locale, era, short)
+    }
+    fn day_period_name(locale: Locale, period: DayPeriod) -> str {
+        let idx: u8 = match period { .Am => 0u8, .Pm => 1u8 }
+        blob_resolve_date(provider, locale, 14u8, 14u8, idx) ?? day_period_name(locale, period)
+    }
+    fn language_name(display_locale: Locale, target: Locale) -> str {
+        blob_resolve_language_name(provider, display_locale, target) ?? language_name(display_locale, target)
+    }
+    fn script_name(display_locale: Locale, script_code: str) -> Option<str> {
+        let .Some(parsed) = (try Script.parse(script_code.trim())).ok() else { return .None }
+        let canon = canonical_script_alias(parsed)
+        match blob_resolve_disp_u32(provider, 9u64, display_locale, canon.raw) {
+            .Some(v) => .Some(v)
+            .None => script_name(display_locale, script_code)
+        }
+    }
+    fn region_name(display_locale: Locale, region_code: str) -> Option<str> {
+        let .Some(parsed) = (try Region.parse(region_code.trim())).ok() else { return .None }
+        let canon = canonical_region_alias(parsed)
+        match blob_resolve_disp_u32(provider, 10u64, display_locale, canon.raw) {
+            .Some(v) => .Some(v)
+            .None => region_name(display_locale, region_code)
+        }
+    }
+    fn currency_name(display_locale: Locale, code: CurrencyCode) -> str {
+        let iso = code.as_str()
+        let ib: [u8] = iso
+        if ib.len() == 3u64 {
+            let key: u32 = (ib[0u64].to_u32() << 24u32) | (ib[1u64].to_u32() << 16u32) | (ib[2u64].to_u32() << 8u32)
+            if blob_resolve_disp_u32(provider, 11u64, display_locale, key) is .Some(v) {
+                return v
+            }
+        }
+        currency_name(display_locale, code)
+    }
+    fn unit_pattern(locale: Locale, unit: SimpleUnit, width: UnitWidth, category: PluralCategory) -> str {
+        let uid = simple_unit_id(unit)
+        let wid = unit_width_id(width)
+        blob_resolve_unit_pattern(provider, locale, uid, wid, category)
+            ?? cldr_baked_unit_pattern_str(locale, unit, width, category)
+    }
+    fn unit_per_pattern(locale: Locale, width: UnitWidth) -> str {
+        let wid = unit_width_id(width)
+        blob_resolve_unit_per(provider, locale, wid) ?? cldr_unit_per_str(locale, wid)
+    }
+    fn range_pattern(locale: Locale) -> str {
+        blob_resolve_range_or_tsep(provider, locale, false) ?? cldr_range_pattern(locale)
+    }
+    fn time_separator(locale: Locale) -> str {
+        blob_resolve_range_or_tsep(provider, locale, true) ?? cldr_time_separator(locale)
+    }
+    fn date_skeleton_pattern(locale: Locale, skeleton: DateSkeleton) -> str {
+        if skeleton == .YMMMdJm {
+            let dt_j = blob_resolve_skel_iv(provider, locale, 0u8, 11u8) ?? cldr_skeleton_str(locale, 11u8)
+            let d_p = blob_resolve_skel_iv(provider, locale, 0u8, 1u8) ?? cldr_skeleton_str(locale, 1u8)
+            let t_id = skeleton_table_id(locale, .Jm)
+            let t_p = blob_resolve_skel_iv(provider, locale, 0u8, t_id) ?? cldr_skeleton_str(locale, t_id)
+            return combine_dt_pattern_str(dt_j, d_p, t_p)
+        }
+        let sid = skeleton_table_id(locale, skeleton)
+        blob_resolve_skel_iv(provider, locale, 0u8, sid) ?? cldr_skeleton_str(locale, sid)
+    }
+    fn date_interval_pattern(locale: Locale, skeleton: DateRangeSkeleton, diff: DateDiffField) -> str {
+        let (kind, sub) = interval_kind_and_sub(locale, skeleton, diff)
+        blob_resolve_skel_iv(provider, locale, kind, sub) ?? cldr_interval_str(locale, kind, sub)
+    }
+    fn collation_tailoring(locale: Locale) -> CollationTailoring {
+        blob_resolve_collation_tailoring(provider, locale) ?? baked_collation_tailoring(locale)
+    }
+}

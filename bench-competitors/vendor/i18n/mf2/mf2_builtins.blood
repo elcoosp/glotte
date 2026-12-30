@@ -1,0 +1,443 @@
+/// Built-in typed formatters shared by Unicode MessageFormat 2.0 (`:number`, `:integer`,
+/// `:decimal`, `:percent`, `:currency`, `:bytes`, `:compact`, `:ordinal`, `:string`,
+/// `:date`, `:time`, `:datetime`, `:unit`, `:list`, `:offset`), BiDi isolation helpers,
+/// and upgraded ICU1 inline typed formatters.
+namespace i18n
+
+priv fn is_known_mf2_func(name: str) -> bool {
+    match name {
+        "number" | "integer" | "decimal" | "percent" | "currency" | "bytes"
+        | "compact" | "ordinal" | "string" | "date" | "time" | "datetime"
+        | "unit" | "list" | "offset" => true
+        _ => false
+    }
+}
+
+priv fn validate_mf2_expr_options(expr: Mf2Expr, at: u64) -> () fails { Error } {
+    let f = match expr.func {
+        .Some(name) => name
+        .None => return ()
+    }
+    for opt in expr.options {
+        if opt.is_var { continue }
+        let n = opt.name
+        if n == "minFractionDigits" || n == "minimumFractionDigits"
+            || n == "maxFractionDigits" || n == "maximumFractionDigits"
+            || n == "decimals" || n == "minimumSignificantDigits"
+            || n == "maximumSignificantDigits"
+        {
+            let parsed_u: Option<u64> = try std.text.parse_u64(opt.value)
+            let .Some(v) = parsed_u else { fail Error.InvalidTemplate { at, detail: "expected integer option value" } }
+            if v > 28u64 { fail Error.InvalidTemplate { at, detail: "fraction digit option exceeds maximum scale" } }
+        } else if f == "currency" && (n == "code" || n == "currency") {
+            let _ = CurrencyCode.parse(opt.value)?
+        } else if f == "currency" && n == "fractionDigits" {
+            if opt.value != "auto" {
+                let parsed_u: Option<u64> = try std.text.parse_u64(opt.value)
+                let .Some(v) = parsed_u else { fail Error.InvalidTemplate { at, detail: "invalid currency fractionDigits option" } }
+                if v > 28u64 { fail Error.InvalidTemplate { at, detail: "currency fractionDigits exceeds maximum scale" } }
+            }
+        } else if (f == "date" || f == "datetime") && (n == "dateStyle" || n == "dateLength" || n == "length" || n == "style") {
+            if parse_date_style_opt(opt.value).is_none() { fail Error.InvalidTemplate { at, detail: "invalid dateStyle option" } }
+        } else if (f == "time" || f == "datetime") && (n == "timeStyle" || n == "timePrecision" || n == "precision" || (f == "time" && n == "style")) {
+            if parse_time_style_opt(opt.value).is_none() { fail Error.InvalidTemplate { at, detail: "invalid timeStyle option" } }
+        } else if (f == "time" || f == "datetime") && n == "hourCycle" {
+            if parse_hour_cycle_opt(opt.value).is_none() { fail Error.InvalidTemplate { at, detail: "invalid hourCycle option" } }
+        } else if f == "list" && (n == "type" || n == "style") {
+            if opt.value != "conjunction" && opt.value != "disjunction" && opt.value != "unit" {
+                fail Error.InvalidTemplate { at, detail: "invalid list type option" }
+            }
+        } else if f == "unit" && (n == "width" || n == "unitDisplay" || n == "style") {
+            if opt.value != "short" && opt.value != "narrow" && opt.value != "long" {
+                fail Error.InvalidTemplate { at, detail: "invalid unit width option" }
+            }
+        } else if f == "offset" && (n == "add" || n == "subtract") {
+            let parsed_u: Option<u64> = try std.text.parse_u64(opt.value)
+            if parsed_u.is_none() { fail Error.InvalidTemplate { at, detail: "invalid offset delta option" } }
+        }
+    }
+    ()
+}
+
+/// Evaluates an MF2 builtin formatter with optional LDML Part 9 diagnostic error reporting.
+priv fn format_mf2_builtin_checked(
+    locale: Locale,
+    fn_name: str,
+    options: [Mf2Option],
+    raw_arg: Option<MessageArg>,
+    resolved_dec: Option<decimal.Decimal>,
+    strict_ldml: bool,
+    env: [Mf2Binding],
+    args: [ArgEntry],
+) -> Result<(str, Option<decimal.Decimal>), FormatErrorKind> needs { DataProvider } {
+    if fn_name == "string" || fn_name == "date" || fn_name == "time" || fn_name == "datetime" || fn_name == "list" || fn_name == "unit" {
+        return format_mf2_non_numeric_builtin(locale, fn_name, options, raw_arg, env, args)
+    }
+    let dec_opt = match resolved_dec {
+        .Some(d) => Option.Some(d)
+        .None => arg_to_decimal_strict(raw_arg, strict_ldml)
+    }
+    let .Some(dec) = dec_opt else { return .Err(.BadOperand) }
+    format_mf2_numeric_builtin(locale, fn_name, options, raw_arg, dec, strict_ldml, env, args)
+}
+
+priv fn format_mf2_non_numeric_builtin(
+    locale: Locale,
+    fn_name: str,
+    options: [Mf2Option],
+    raw_arg: Option<MessageArg>,
+    env: [Mf2Binding],
+    args: [ArgEntry],
+) -> Result<(str, Option<decimal.Decimal>), FormatErrorKind> needs { DataProvider } {
+    if fn_name == "string" {
+        let .Some(_) = raw_arg else { return .Err(.BadOperand) }
+        return .Ok((arg_to_raw_str(raw_arg), .None))
+    }
+    if fn_name == "date" {
+        let out = std.bytes.Bytes.with_capacity(48u64)
+        let ds = first_option_val(options, "dateStyle", "length", "style", env, args)
+        let fields = find_option_val(options, "fields", env, args)
+        return match format_mf2_date_into(locale, raw_arg, ds, fields, mut out) {
+            .Ok(_) => .Ok(((try out.into_str()).ok() ?? "", .None))
+            .Err(ek) => .Err(ek)
+        }
+    }
+    if fn_name == "time" {
+        let out = std.bytes.Bytes.with_capacity(24u64)
+        let ts = first_option_val(options, "timeStyle", "precision", "style", env, args)
+        let hc = find_option_val(options, "hourCycle", env, args)
+        return match format_mf2_time_into(locale, raw_arg, ts, hc, mut out) {
+            .Ok(_) => .Ok(((try out.into_str()).ok() ?? "", .None))
+            .Err(ek) => .Err(ek)
+        }
+    }
+    if fn_name == "datetime" {
+        let out = std.bytes.Bytes.with_capacity(64u64)
+        let ds = first_option_val(options, "dateStyle", "dateLength", "length", env, args)
+        let ts = first_option_val(options, "timeStyle", "timePrecision", "precision", env, args)
+        let fields = find_option_val(options, "fields", env, args)
+        let hc = find_option_val(options, "hourCycle", env, args)
+        return match format_mf2_datetime_into(locale, raw_arg, ds, ts, fields, hc, mut out) {
+            .Ok(_) => .Ok(((try out.into_str()).ok() ?? "", .None))
+            .Err(ek) => .Err(ek)
+        }
+    }
+    if fn_name == "list" {
+        let out = std.bytes.Bytes.with_capacity(64u64)
+        let lt = first_option_val(options, "type", "style", "", env, args)
+        return match format_mf2_list_into(locale, raw_arg, lt, mut out) {
+            .Ok(_) => .Ok(((try out.into_str()).ok() ?? "", .None))
+            .Err(ek) => .Err(ek)
+        }
+    }
+    let min_dp = match option_u8_checked(options, "minFractionDigits", "minimumFractionDigits", env, args) {
+        .Ok(v) => v, .Err(ek) => return .Err(ek)
+    }
+    let max_dp = match option_u8_checked(options, "maxFractionDigits", "maximumFractionDigits", env, args) {
+        .Ok(v) => v, .Err(ek) => return .Err(ek)
+    }
+    let dec_dp = match option_u8_checked(options, "decimals", "", env, args) {
+        .Ok(v) => v, .Err(ek) => return .Err(ek)
+    }
+    let eff_min: Option<u8> = if dec_dp.is_some() { dec_dp } else { min_dp }
+    let eff_max: Option<u8> = if dec_dp.is_some() { dec_dp } else { max_dp }
+    let unit_opt = find_option_val(options, "unit", env, args)
+    let width_opt = first_option_val(options, "width", "unitDisplay", "style", env, args)
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    match format_mf2_unit_into(locale, raw_arg, unit_opt, width_opt, eff_min, eff_max, option_use_grouping(options, true, env, args), mut out) {
+        .Ok(_) => .Ok(((try out.into_str()).ok() ?? "", arg_to_decimal_strict(raw_arg, false)))
+        .Err(ek) => .Err(ek)
+    }
+}
+
+priv fn format_mf2_numeric_builtin(
+    locale: Locale,
+    fn_name: str,
+    options: [Mf2Option],
+    raw_arg: Option<MessageArg>,
+    dec: decimal.Decimal,
+    strict_ldml: bool,
+    env: [Mf2Binding],
+    args: [ArgEntry],
+) -> Result<(str, Option<decimal.Decimal>), FormatErrorKind> needs { DataProvider } {
+    if fn_name == "offset" {
+        let add_opt = find_option_val(options, "add", env, args)
+        let sub_opt = find_option_val(options, "subtract", env, args)
+        let shifted = match resolve_mf2_offset(dec, add_opt, sub_opt) {
+            .Ok(v) => v, .Err(ek) => return .Err(ek)
+        }
+        let sign_disp = find_option_val(options, "signDisplay", env, args) ?? "auto"
+        let min_dp = match option_u8_checked(options, "minFractionDigits", "minimumFractionDigits", env, args) {
+            .Ok(v) => v ?? 0u8, .Err(ek) => return .Err(ek)
+        }
+        let max_dp = match option_u8_checked(options, "maxFractionDigits", "maximumFractionDigits", env, args) {
+            .Ok(v) => v ?? std.num.max<u8>(min_dp, 3u8), .Err(ek) => return .Err(ek)
+        }
+        let out = std.bytes.Bytes.with_capacity(32u64)
+        format_decimal_with_sign_into(locale, shifted, NumberOptions {
+            min_fraction_digits: min_dp, max_fraction_digits: max_dp,
+            use_grouping: option_use_grouping(options, true, env, args), rounding: .HalfEven,
+        }, sign_disp, mut out)
+        return .Ok(((try out.into_str()).ok() ?? "", .Some(shifted)))
+    }
+    if fn_name == "compact" || has_option_eq(options, "style", "compact", env, args) {
+        let out = std.bytes.Bytes.with_capacity(48u64)
+        format_compact_decimal_with_provider_into(locale, dec, mut out)
+        return .Ok(((try out.into_str()).ok() ?? "", .Some(dec)))
+    }
+    if fn_name == "integer" || fn_name == "ordinal" {
+        let rounded = (try dec.round_dp_with(0u8, .HalfEven)).ok() ?? dec
+        let sign_disp = find_option_val(options, "signDisplay", env, args) ?? "auto"
+        let out = std.bytes.Bytes.with_capacity(32u64)
+        format_decimal_with_sign_into(locale, rounded, NumberOptions {
+            min_fraction_digits: 0u8, max_fraction_digits: 0u8,
+            use_grouping: option_use_grouping(options, true, env, args), rounding: .HalfEven,
+        }, sign_disp, mut out)
+        return .Ok(((try out.into_str()).ok() ?? "", .Some(rounded)))
+    }
+    if fn_name == "number" || fn_name == "decimal" {
+        let min_dp = if strict_ldml {
+            match option_u8_checked(options, "minFractionDigits", "minimumFractionDigits", env, args) {
+                .Ok(v) => v ?? 0u8, .Err(ek) => return .Err(ek)
+            }
+        } else {
+            option_u8(options, "minFractionDigits", "minimumFractionDigits", env, args) ?? 0u8
+        }
+        let max_dp = if strict_ldml {
+            match option_u8_checked(options, "maxFractionDigits", "maximumFractionDigits", env, args) {
+                .Ok(v) => v ?? std.num.max<u8>(min_dp, 3u8), .Err(ek) => return .Err(ek)
+            }
+        } else {
+            option_u8(options, "maxFractionDigits", "maximumFractionDigits", env, args) ?? std.num.max<u8>(min_dp, 3u8)
+        }
+        let sign_disp = find_option_val(options, "signDisplay", env, args) ?? "auto"
+        let out = std.bytes.Bytes.with_capacity(32u64)
+        format_decimal_with_sign_into(locale, dec, NumberOptions {
+            min_fraction_digits: min_dp, max_fraction_digits: max_dp,
+            use_grouping: option_use_grouping(options, true, env, args), rounding: .HalfEven,
+        }, sign_disp, mut out)
+        return .Ok(((try out.into_str()).ok() ?? "", .Some(dec)))
+    }
+    if fn_name == "percent" {
+        if strict_ldml {
+            if option_u8_checked(options, "minFractionDigits", "minimumFractionDigits", env, args).is_err()
+                || option_u8_checked(options, "maxFractionDigits", "maximumFractionDigits", env, args).is_err()
+            {
+                return .Err(.BadOption)
+            }
+        }
+        let (pct_val, min_dp, max_dp) = resolve_percent_selector_mode(dec, options, strict_ldml, env, args)
+        let out = std.bytes.Bytes.with_capacity(48u64)
+        format_percent_decimal_range_with_provider_into(locale, pct_val, min_dp, max_dp, mut out)
+        return .Ok(((try out.into_str()).ok() ?? "", .Some(dec)))
+    }
+    if fn_name == "currency" {
+        let code_opt = first_option_val(options, "code", "currency", "", env, args)
+        if strict_ldml {
+            if code_opt.is_none() { return .Err(.BadOperand) }
+            if code_opt is .Some(cs) { if (try CurrencyCode.parse(cs)).is_err() { return .Err(.BadOption) } }
+        }
+        let (cur_code, min_dp, max_dp) = resolve_currency_selector(locale, options, env, args)
+        let disp: CurrencyDisplay = match find_option_val(options, "display", env, args) {
+            .Some("symbol") => .Symbol, .Some("code") => .Code, _ => .NarrowSymbol
+        }
+        let sty: CurrencyStyle = match find_option_val(options, "style", env, args) {
+            .Some("accounting") => .Accounting, _ => .Standard
+        }
+        let out = std.bytes.Bytes.with_capacity(48u64)
+        format_currency_dp_range_with_provider_into(locale, dec, cur_code, CurrencyOptions {
+            style: sty, display: disp, rounding: .HalfEven, fraction_digits: .None,
+        }, min_dp, max_dp, mut out)
+        return .Ok(((try out.into_str()).ok() ?? "", .Some(dec)))
+    }
+    if fn_name == "bytes" {
+        let (mag, base, opt_dp) = resolve_bytes_selector(raw_arg, dec, options, env, args)
+        let out = std.bytes.Bytes.with_capacity(32u64)
+        if opt_dp is .Some(dp) { format_bytes_with_dp_provider_into(locale, mag, base, dp, mut out) }
+        else { format_bytes_auto_provider_into(locale, mag, base, mut out) }
+        return .Ok(((try out.into_str()).ok() ?? "", .Some(dec)))
+    }
+    .Err(.UnknownFunction)
+}
+
+/// Evaluates upgraded ICU1 inline typed formatters: `{price, currency, USD}`,
+/// `{pct, number, percent}`, `{n, number, integer|compact}`, `{size, bytes[, binary|decimal]}`.
+priv fn eval_icu_typed_formatter(
+    locale: Locale,
+    src: str,
+    raw: [u8],
+    var_name: str,
+    kind: str,
+    pos_in: u64,
+    limit: u64,
+    args: [ArgEntry],
+    escape_html: bool,
+    emit: bool,
+    mut out: std.bytes.Bytes,
+) -> u64 fails { Error } {
+    let pos = pos_in
+    let style = ""
+    if raw[pos] == 44u8 {
+        pos = skip_ws(raw, pos + 1u64, limit)
+        let ss = pos
+        while pos < limit && !is_ws(raw[pos]) && raw[pos] != 125u8 && raw[pos] != 123u8 { pos = pos + 1u64 }
+        if pos == ss || pos - ss > 32u64 {
+            fail Error.InvalidTemplate { at: ss, detail: "expected format style token" }
+        }
+        style = src[ss..pos].clone()
+        pos = skip_ws(raw, pos, limit)
+    }
+    if pos >= limit || raw[pos] != 125u8 {
+        fail Error.InvalidTemplate { at: pos, detail: "expected '}' closing typed formatter" }
+    }
+
+    let style_low = ascii_lower_compact(style)
+    if kind == "number" && !style_low.is_empty() && style_low != "integer" && style_low != "percent" && style_low != "compact" {
+        fail Error.InvalidTemplate { at: pos_in, detail: "unsupported number style '$style'" }
+    }
+    if kind == "currency" && !style.is_empty() { let _ = CurrencyCode.parse(style)? }
+    if kind == "bytes" && !style_low.is_empty() && style_low != "decimal" && style_low != "binary" {
+        fail Error.InvalidTemplate { at: pos_in, detail: "unsupported bytes style '$style'" }
+    }
+
+    if emit {
+        let raw_arg = lookup_arg(var_name, args)
+        let fallback = "{$var_name}"
+        let fn_name = if kind == "number" {
+            if style_low == "percent" { "percent" } else if style_low == "integer" { "integer" } else if style_low == "compact" { "compact" } else { "number" }
+        } else if kind == "currency" {
+            "currency"
+        } else {
+            "bytes"
+        }
+        let opts: Vec<Mf2Option> = if kind == "currency" && !style.is_empty() {
+            [Mf2Option { name: "code", is_var: false, value: style }]
+        } else if kind == "bytes" && style_low == "binary" {
+            [Mf2Option { name: "base", is_var: false, value: "binary" }]
+        } else {
+            []
+        }
+        let formatted = provide { DataProvider.Baked } {
+            match format_mf2_builtin_checked(locale, fn_name, opts.view_of(), raw_arg, .None, false, [], args) {
+                .Ok((s, _)) => s
+                .Err(_) => match raw_arg { .Some(.Text(s)) => s.clone(), _ => fallback }
+            }
+        }
+        emit_text(formatted, escape_html, mut out)
+    }
+    pos + 1u64
+}
+
+/// Applies BiDi isolate controls (`LRI`/`RLI`/`FSI`..`PDI`) around `text` per `isolation`,
+/// `msg_dir`, explicit `bidi_dir` (`0=auto, 1=ltr, 2=rtl, 3=inherit`), and `is_auto_expr`.
+priv fn apply_bidi_isolation(
+    text: str,
+    msg_dir: TextDirection,
+    isolation: BidiIsolation,
+    bidi_dir: u8,
+    has_explicit_dir: bool,
+    is_auto_expr: bool,
+) -> str {
+    if isolation == .None { return text.clone() }
+    if bidi_dir == 3u8 { return text.clone() } // inherit
+    if has_explicit_dir {
+        if bidi_dir == 1u8 { return "${BIDI_LRI}${text}${BIDI_PDI}" }
+        if bidi_dir == 2u8 { return "${BIDI_RLI}${text}${BIDI_PDI}" }
+        return "${BIDI_FSI}${text}${BIDI_PDI}"
+    }
+    match isolation {
+        .None => text.clone()
+        .Default => {
+            if is_auto_expr { return "${BIDI_FSI}${text}${BIDI_PDI}" }
+            if TextDirection.detect(text) is .Some(det) {
+                if det != msg_dir { return "${BIDI_FSI}${text}${BIDI_PDI}" }
+            }
+            text.clone()
+        }
+        .Auto => {
+            if TextDirection.detect(text) is .Some(det) {
+                if det != msg_dir { return "${BIDI_FSI}${text}${BIDI_PDI}" }
+            }
+            text.clone()
+        }
+    }
+}
+
+priv fn parse_bidi_dir_str(val: str) -> Option<u8> {
+    match val {
+        "auto" => .Some(0u8)
+        "ltr" => .Some(1u8)
+        "rtl" => .Some(2u8)
+        "inherit" => .Some(3u8)
+        _ => .None
+    }
+}
+
+priv fn resolve_expr_raw_arg(operand: Mf2Operand, env: [Mf2Binding], args: [ArgEntry]) -> Option<MessageArg> {
+    match operand {
+        .Empty => .None
+        .Literal(s) => .Some(.Text(s.clone()))
+        .Var(vn) => {
+            if lookup_binding(vn, env) is .Some(b) { return b.raw_arg.clone() }
+            lookup_arg(vn, args)
+        }
+    }
+}
+
+priv fn resolve_option_str(opt: Mf2Option, env: [Mf2Binding], args: [ArgEntry]) -> str {
+    if !opt.is_var { return opt.value.clone() }
+    if lookup_binding(opt.value, env) is .Some(b) { return b.formatted.clone() }
+    arg_to_raw_str(lookup_arg(opt.value, args))
+}
+
+priv fn find_option(options: [Mf2Option], name: str) -> Option<Mf2Option> {
+    let i = 0u64
+    while i < options.len() {
+        if options[i].name == name { return .Some(options[i].clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn find_option_val(options: [Mf2Option], name: str, env: [Mf2Binding], args: [ArgEntry]) -> Option<str> {
+    if name.is_empty() { return .None }
+    if find_option(options, name) is .Some(o) { .Some(resolve_option_str(o, env, args)) } else { .None }
+}
+
+priv fn first_option_val(options: [Mf2Option], k1: str, k2: str, k3: str, env: [Mf2Binding], args: [ArgEntry]) -> Option<str> {
+    if find_option_val(options, k1, env, args) is .Some(v) { return .Some(v) }
+    if find_option_val(options, k2, env, args) is .Some(v) { return .Some(v) }
+    find_option_val(options, k3, env, args)
+}
+
+priv fn has_option_eq(options: [Mf2Option], name: str, want: str, env: [Mf2Binding], args: [ArgEntry]) -> bool {
+    if find_option(options, name) is .Some(o) { resolve_option_str(o, env, args) == want } else { false }
+}
+
+priv fn has_static_option_eq(options: [Mf2Option], name: str, want: str) -> bool {
+    if find_option(options, name) is .Some(o) { !o.is_var && o.value == want } else { false }
+}
+
+priv fn option_u8_checked(options: [Mf2Option], k1: str, k2: str, env: [Mf2Binding], args: [ArgEntry]) -> Result<Option<u8>, FormatErrorKind> {
+    let raw = match find_option_val(options, k1, env, args) {
+        .Some(v) => Option.Some(v)
+        .None => find_option_val(options, k2, env, args)
+    }
+    let .Some(s) = raw else { return .Ok(.None) }
+    let parsed: Option<u64> = try std.text.parse_u64(s)
+    match parsed {
+        .Some(v) if v <= 28u64 => .Ok(.Some(v.to_u8()))
+        _ => .Err(.BadOption)
+    }
+}
+
+priv fn option_u8(options: [Mf2Option], k1: str, k2: str, env: [Mf2Binding], args: [ArgEntry]) -> Option<u8> {
+    match option_u8_checked(options, k1, k2, env, args) {
+        .Ok(v) => v
+        .Err(_) => .None
+    }
+}
+
+priv fn option_use_grouping(options: [Mf2Option], def: bool, env: [Mf2Binding], args: [ArgEntry]) -> bool {
+    if find_option_val(options, "useGrouping", env, args) is .Some(val) { val != "false" && val != "never" } else { def }
+}

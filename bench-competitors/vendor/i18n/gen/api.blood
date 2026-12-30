@@ -1,0 +1,264 @@
+/// Public pipeline entrypoints for pure-Blood `i18n.gen` (`caps: []`, zero file I/O),
+/// mirroring `proto.gen/api.blood`. Audits catalogs fail-fast before emitting deterministic,
+/// `blood-lint`-clean (`lexicon: true`), infallible Blood message modules.
+namespace i18n.gen
+
+/// Audits `catalog` using `options.audit_options` and emits a deterministic, compile-time
+/// type-safe Blood message module. Fails fast with structured diagnostics when any key,
+/// plural branch, placeholder contract, markup tag, or identifier collision fails validation.
+pub fn generate_from_catalog(
+    catalog: i18n.Catalog,
+    options: CodegenOptions,
+) -> GenerateResult
+    ensures { r => r.file.is_none() || r.diagnostics.is_empty() }
+{
+    let sha = hash_catalog_canonical(catalog)
+    run_audit_and_emit(catalog, options, sha)
+}
+
+/// Loads sorted `sources` (JSON, ARB, XLIFF 2.0, and/or Gettext `.po`) into a `Catalog`,
+/// seals their SHA-256 digest, runs `CatalogAudit` fail-fast, and emits a deterministic,
+/// `blood-lint`-clean Blood module.
+///
+/// ```blood
+/// let src = i18n.gen.SourceFile { path: "en.json", source: r#"{"hi":"Hello {$name}"}"#, locale: .Some("en") }
+/// let gen = i18n.gen.generate_from_sources([src], i18n.gen.CodegenOptions.default())
+/// assert gen.file.is_some()
+/// ```
+pub fn generate_from_sources(
+    sources: [SourceFile],
+    options: CodegenOptions,
+) -> GenerateResult
+    ensures { r => r.file.is_none() || r.diagnostics.is_empty() }
+{
+    let diags: Vec<Diagnostic> = []
+    if sources.is_empty() {
+        diags.push(Diagnostic {
+            code: .Syntax
+            file: "<sources>"
+            message: "at least one catalog source file is required"
+        })
+        return GenerateResult { file: .None, audit_report: .None, diagnostics: move diags }
+    }
+    let base_loc = match (try i18n.Locale.parse(options.base_locale)) {
+        .Ok(loc) => loc
+        .Err(e) => {
+            diags.push(Diagnostic {
+                code: .InvalidLocale
+                file: "<options>"
+                locale: options.base_locale.clone()
+                message: "$e"
+            })
+            return GenerateResult { file: .None, audit_report: .None, diagnostics: move diags }
+        }
+    }
+
+    let sorted: Vec<SourceFile> = Vec.with_capacity<SourceFile>(sources.len())
+    let si = 0u64
+    while si < sources.len() {
+        sorted.push(sources[si].clone())
+        si = si + 1u64
+    }
+    sorted.sort_by({ (a: SourceFile, b: SourceFile) -> std.Ordering => a.path.cmp(b.path) })
+
+    let hasher = std.crypto.Sha256.new()
+    let cat = i18n.Catalog.new(base_loc)
+
+    let i = 0u64
+    while i < sorted.len() {
+        let sf = sorted[i]
+        let pb: [u8] = sf.path
+        let sb: [u8] = sf.source
+        hasher.update(pb)
+        hasher.update([0u8])
+        hasher.update(sb)
+        hasher.update([0u8])
+
+        let fmt_opt: Option<CatalogFormat> = match sf.format {
+            .Some(f) => .Some(f)
+            .None => CatalogFormat.from_path(sf.path)
+        }
+        let .Some(fmt) = fmt_opt else {
+            diags.push(Diagnostic {
+                code: .UnsupportedFormat
+                file: sf.path.clone()
+                message: "cannot infer catalog format from path '${sf.path}' (expected .json, .arb, .xlf, .xliff, or .po)"
+            })
+            i = i + 1u64
+            continue
+        }
+
+        match fmt {
+            .Xliff => {
+                if (try cat.merge_xliff(sf.source)) is .Err(e) {
+                    diags.push(Diagnostic { code: .Syntax, file: sf.path.clone(), message: "$e" })
+                }
+            }
+            .Arb => {
+                let loc_opt = resolve_source_locale(sf, true, mut diags)
+                if loc_opt is .Some(loc) {
+                    if (try cat.merge_arb(loc, sf.source)) is .Err(e) {
+                        diags.push(Diagnostic { code: .Syntax, file: sf.path.clone(), locale: loc.to_bcp47(), message: "$e" })
+                    }
+                }
+            }
+            .Json => {
+                let loc_opt = resolve_source_locale(sf, false, mut diags)
+                if loc_opt is .Some(loc) {
+                    if (try cat.merge_json(loc, sf.source)) is .Err(e) {
+                        diags.push(Diagnostic { code: .Syntax, file: sf.path.clone(), locale: loc.to_bcp47(), message: "$e" })
+                    }
+                }
+            }
+            .Po => {
+                let loc_opt = resolve_source_locale(sf, false, mut diags)
+                if loc_opt is .Some(loc) {
+                    if (try cat.merge_po_with(loc, sf.source, options.po_options)) is .Err(e) {
+                        diags.push(Diagnostic { code: .Syntax, file: sf.path.clone(), locale: loc.to_bcp47(), message: "$e" })
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+
+    if !diags.is_empty() {
+        return GenerateResult { file: .None, audit_report: .None, diagnostics: move diags }
+    }
+    let sha = digest_to_hex(hasher.finish())
+    run_audit_and_emit(cat, options, sha)
+}
+
+priv fn resolve_source_locale(
+    sf: SourceFile,
+    allow_arb_header: bool,
+    mut diags: Vec<Diagnostic>,
+) -> Option<i18n.Locale> {
+    if sf.locale is .Some(tag) {
+        return match (try i18n.Locale.parse(tag)) {
+            .Ok(loc) => .Some(loc)
+            .Err(e) => {
+                diags.push(Diagnostic { code: .InvalidLocale, file: sf.path.clone(), locale: tag.clone(), message: "$e" })
+                .None
+            }
+        }
+    }
+    if allow_arb_header {
+        match (try i18n.Catalog.parse_arb_locale(sf.source)) {
+            .Ok(.Some(loc)) => return .Some(loc)
+            .Ok(.None) => ()
+            .Err(e) => {
+                diags.push(Diagnostic { code: .Syntax, file: sf.path.clone(), message: "$e" })
+                return .None
+            }
+        }
+    }
+    // Fallback: infer locale from filename stem (e.g. `locales/pt-BR.json` -> `pt-BR`).
+    let stem = filename_stem(sf.path)
+    if !stem.is_empty() {
+        if (try i18n.Locale.parse(stem)).ok() is .Some(loc) {
+            return .Some(loc)
+        }
+    }
+    diags.push(Diagnostic {
+        code: .InvalidLocale
+        file: sf.path.clone()
+        message: "missing locale for '${sf.path}' (set SourceFile.locale, ARB @@locale, or use a BCP 47 filename stem)"
+    })
+    .None
+}
+
+priv fn filename_stem(path: str) -> str {
+    let raw: [u8] = path
+    let n = raw.len()
+    let slash = 0u64
+    let i = 0u64
+    while i < n {
+        if raw[i] == 47u8 || raw[i] == 92u8 { slash = i + 1u64 }
+        i = i + 1u64
+    }
+    let dot = n
+    let j = slash
+    while j < n {
+        if raw[j] == 46u8 { dot = j }
+        j = j + 1u64
+    }
+    if dot > slash { path[slash..dot].clone() } else { "" }
+}
+
+priv fn run_audit_and_emit(
+    catalog: i18n.Catalog,
+    options: CodegenOptions,
+    source_sha256: str,
+) -> GenerateResult {
+    let diags: Vec<Diagnostic> = []
+    let audit = i18n.CatalogAudit.new(options.audit_options)
+    let report = audit.verify(catalog)
+    if !report.is_clean() {
+        let ii = 0u64
+        while ii < report.issues.len() {
+            let iss = report.issues[ii]
+            diags.push(Diagnostic {
+                code: .AuditFailure
+                file: "<audit>"
+                locale: iss.locale.clone()
+                key: iss.key.clone()
+                message: "${iss.kind}: ${iss.detail}"
+            })
+            ii = ii + 1u64
+        }
+        return GenerateResult { file: .None, audit_report: .Some(move report), diagnostics: move diags }
+    }
+
+    let schema_opt = analyze_catalog(catalog, options, mut diags)
+    let .Some(schema) = schema_opt else {
+        return GenerateResult { file: .None, audit_report: .Some(move report), diagnostics: move diags }
+    }
+
+    let content = emit_module(schema, options, source_sha256)
+    let gen_file = GeneratedFile {
+        output_path: options.output_path.clone()
+        content: move content
+        source_sha256: source_sha256.clone()
+        key_count: schema.keys.len()
+        locale_count: schema.locales.len()
+    }
+    GenerateResult {
+        file: .Some(move gen_file)
+        audit_report: .Some(move report)
+        diagnostics: move diags
+    }
+}
+
+priv fn hash_catalog_canonical(catalog: i18n.Catalog) -> str {
+    let hasher = std.crypto.Sha256.new()
+    let locs = catalog.locales()
+    let tags: Vec<(str, i18n.Locale)> = Vec.with_capacity<(str, i18n.Locale)>(locs.len())
+    let li = 0u64
+    while li < locs.len() {
+        tags.push((locs[li].to_bcp47(), locs[li].clone()))
+        li = li + 1u64
+    }
+    tags.sort_by({ (a: (str, i18n.Locale), b: (str, i18n.Locale)) -> std.Ordering => a.0.cmp(b.0) })
+    let keys = catalog.keys()
+    let ti = 0u64
+    while ti < tags.len() {
+        let tb: [u8] = tags[ti].0
+        hasher.update(tb)
+        hasher.update([0u8])
+        let ki = 0u64
+        while ki < keys.len() {
+            let kb: [u8] = keys[ki]
+            hasher.update(kb)
+            hasher.update([61u8])
+            if catalog.locale_template(tags[ti].1, keys[ki]) is .Some(v) {
+                let vb: [u8] = v
+                hasher.update(vb)
+            }
+            hasher.update([0u8])
+            ki = ki + 1u64
+        }
+        ti = ti + 1u64
+    }
+    digest_to_hex(hasher.finish())
+}

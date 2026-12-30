@@ -1,0 +1,159 @@
+/// Calendar style types (`DateStyle`, `TimeStyle`, `ClockCycle`, `MonthForm`,
+/// `CalendarForm`, `Quarter`, `Era`, `DayPeriod`) and localized CLDR v48 calendar
+/// symbol accessors (`month_name*`, `weekday_name*`, `quarter_name*`, `era_name`, `day_period_name`).
+namespace i18n
+
+/// Verbosity style for localized civil dates.
+@derive(Copy, Eq, Show)
+pub enum DateStyle {
+    /// Numeric short date (e.g. `"12/26/2026"`, `"26.12.2026"`).
+    Short
+    /// Abbreviated month date (e.g. `"Dec 26, 2026"`).
+    Medium
+    /// Full month date (e.g. `"December 26, 2026"`).
+    Long
+    /// Full date including weekday (e.g. `"Saturday, December 26, 2026"`).
+    Full
+}
+
+/// Verbosity style for localized clock times.
+@derive(Copy, Eq, Show)
+pub enum TimeStyle {
+    /// Hour and minute (`"3:30\u{00A0}PM"`, `"15:30"`).
+    Short
+    /// Hour, minute, and second (`"3:30:45\u{00A0}PM"`, `"15:30:45"`).
+    Medium
+}
+
+/// Clock cycle preference (`Auto` honors BCP 47 `-u-hc-*` if set, else the locale's CLDR default).
+@derive(Copy, Eq, Show)
+pub enum ClockCycle {
+    /// Honor BCP 47 `-u-hc-*` extension if present, else the locale's CLDR default.
+    Auto
+    /// Force 12-hour clock (`1..12` with AM/PM).
+    Hour12
+    /// Force 24-hour clock (`00..23`).
+    Hour24
+}
+
+/// Grammatical form for localized month names: `Format` for dates (`"26 stycznia 2026"`),
+/// `Standalone` for nominative calendar headers (`"styczeń"`).
+@derive(Copy, Eq, Show)
+pub enum MonthForm {
+    /// Grammatical form used inside full date phrases.
+    Format
+    /// Nominative standalone form used for headers and pickers.
+    Standalone
+}
+
+/// Grammatical context for localized calendar symbols (`Format` inside dates vs
+/// `Standalone` for headers/labels, e.g. German `"Sa."` vs `"Sa"`, Finnish `"maanantaina"` vs `"maanantai"`).
+@derive(Copy, Eq, Show)
+pub enum CalendarForm {
+    /// Grammatical form used inside full date phrases.
+    Format
+    /// Standalone form used in calendar headers and labels.
+    Standalone
+}
+
+/// Calendar quarter (`Q1`..`Q4`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Quarter {
+    /// First calendar quarter (Jan-Mar).
+    Q1
+    /// Second calendar quarter (Apr-Jun).
+    Q2
+    /// Third calendar quarter (Jul-Sep).
+    Q3
+    /// Fourth calendar quarter (Oct-Dec).
+    Q4
+}
+
+/// Gregorian calendar era (`Bce` / `Ce`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Era {
+    /// Before Common Era (BC / BCE, CLDR era `0`).
+    Bce
+    /// Common Era (AD / CE, CLDR era `1`).
+    Ce
+}
+
+/// Standard 12-hour day period (`Am` / `Pm`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DayPeriod {
+    /// Ante meridiem (morning, `00:00..11:59`).
+    Am
+    /// Post meridiem (afternoon/evening, `12:00..23:59`).
+    Pm
+}
+
+/// Returns the localized standalone month name (`1..=12`, short or long), suitable for
+/// calendar headers and month pickers (e.g. Polish `"styczeń"`, Russian `"январь"`).
+pub fn month_name(locale: Locale, month: std.time.Month, short: bool) -> str {
+    month_name_with(locale, month, short, .Standalone)
+}
+
+/// Returns the localized month name (`1..=12`, short or long) for the given grammatical
+/// `form` (`MonthForm.Format` inside full dates, `MonthForm.Standalone` for headers).
+pub fn month_name_with(
+    locale: Locale,
+    month: std.time.Month,
+    short: bool,
+    form: MonthForm,
+) -> str {
+    let idx = month - 1u8
+    match form {
+        .Format => if short { cldr_mw_symbol(locale, 1u8, 1u8, idx) } else { cldr_mw_symbol(locale, 0u8, 0u8, idx) }
+        .Standalone => if short { cldr_mw_symbol(locale, 3u8, 1u8, idx) } else { cldr_mw_symbol(locale, 2u8, 0u8, idx) }
+    }
+}
+
+/// Returns the localized weekday name (format context, short or long).
+pub fn weekday_name(locale: Locale, wd: std.time.Weekday, short: bool) -> str {
+    weekday_name_with(locale, wd, short, .Format)
+}
+
+/// Returns the localized weekday name (short or long) for `form` (`Format` vs `Standalone`).
+pub fn weekday_name_with(
+    locale: Locale,
+    weekday: std.time.Weekday,
+    short: bool,
+    form: CalendarForm,
+) -> str {
+    let idx = weekday_index(weekday).to_u8()
+    match form {
+        .Format => if short { cldr_mw_symbol(locale, 5u8, 5u8, idx) } else { cldr_mw_symbol(locale, 4u8, 4u8, idx) }
+        .Standalone => if short { cldr_mw_symbol(locale, 7u8, 5u8, idx) } else { cldr_mw_symbol(locale, 6u8, 4u8, idx) }
+    }
+}
+
+/// Returns the localized standalone quarter name (short or long, e.g. `"Q1"` / `"1st quarter"`).
+pub fn quarter_name(locale: Locale, quarter: Quarter, short: bool) -> str {
+    quarter_name_with(locale, quarter, short, .Standalone)
+}
+
+/// Returns the localized quarter name (short or long) for `form` (`Format` vs `Standalone`).
+pub fn quarter_name_with(
+    locale: Locale,
+    quarter: Quarter,
+    short: bool,
+    form: CalendarForm,
+) -> str {
+    let idx: u8 = match quarter { .Q1 => 0u8, .Q2 => 1u8, .Q3 => 2u8, .Q4 => 3u8 }
+    match form {
+        .Format => if short { cldr_qed_symbol(locale, 9u8, 9u8, idx) } else { cldr_qed_symbol(locale, 8u8, 8u8, idx) }
+        .Standalone => if short { cldr_qed_symbol(locale, 11u8, 9u8, idx) } else { cldr_qed_symbol(locale, 10u8, 8u8, idx) }
+    }
+}
+
+/// Returns the localized Gregorian era name (`Bce` or `Ce`, abbreviated when `short == true`).
+pub fn era_name(locale: Locale, era: Era, short: bool) -> str {
+    let idx: u8 = match era { .Bce => 0u8, .Ce => 1u8 }
+    if short { cldr_qed_symbol(locale, 13u8, 13u8, idx) } else { cldr_qed_symbol(locale, 12u8, 12u8, idx) }
+}
+
+/// Returns the localized AM/PM day period label for `locale` (CLDR abbreviated format).
+pub fn day_period_name(locale: Locale, period: DayPeriod) -> str {
+    let idx: u8 = match period { .Am => 0u8, .Pm => 1u8 }
+    cldr_dp_symbol(locale, idx)
+}

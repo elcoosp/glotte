@@ -1,0 +1,456 @@
+/// Flat pre-compiled message IR (`CompiledMessage`) and fail-fast compiler supporting
+/// both Unicode MessageFormat 2.0 (LDML Part 9) and ICU1 templates.
+/// Compiles templates once at load time with pre-parsed numeric/plural selector keys,
+/// pre-classified formatters and allowlisted HTML tags, and dense variable slot indices.
+namespace i18n
+
+@derive(Copy, Eq)
+priv enum CompiledOperand {
+    Empty
+    Arg(u16)
+    Decl(u16)
+    Literal { start: u32, len: u32 }
+}
+
+@derive(Copy, Eq)
+priv enum BuiltinKind {
+    None
+    String
+    Number
+    Integer
+    Ordinal
+    Compact
+    Percent
+    Currency
+    Bytes
+    Date
+    Time
+    DateTime
+    Unit
+    List
+    Offset
+    Custom
+}
+
+@derive(Copy, Eq)
+priv enum DynOptKey {
+    MinFractionDigits
+    MaxFractionDigits
+    Decimals
+    UseGrouping
+    Style
+    Select
+    Input
+    CurrencyCode
+    CurrencyDisplay
+    CurrencyFractionDigits
+    ByteBase
+    DateStyle
+    TimeStyle
+    HourCycle
+    ListType
+    UnitWidth
+    OffsetAdd
+    OffsetSubtract
+    SignDisplay
+    BidiDir
+}
+
+@derive(Copy, Eq)
+priv struct CompiledDynOpt {
+    key: DynOptKey
+    target: CompiledOperand
+}
+
+@derive(Copy, Eq)
+priv struct CompiledFormatSpec {
+    kind: BuiltinKind = .None
+    min_dp: u8 = 255u8
+    max_dp: u8 = 255u8
+    decimals: u8 = 255u8
+    use_grouping: bool = true
+    percent_ratio: bool = false
+    has_currency: bool = false
+    currency_code: CurrencyCode = .USD
+    currency_display: CurrencyDisplay = .NarrowSymbol
+    currency_style: CurrencyStyle = .Standard
+    byte_base: ByteBase = .Decimal
+    select_mode: u8 = 0u8 // 0 = auto, 1 = ordinal, 2 = exact
+    date_style: DateStyle = .Medium
+    time_style: TimeStyle = .Short
+    hour_cycle_code: u8 = 255u8 // 0=H11, 1=H12, 2=H23, 3=H24, 255=unset
+    list_type: ListType = .Conjunction
+    unit_width_code: u8 = 0u8 // 0=short, 1=narrow, 2=long, 255=invalid
+    sign_display: u8 = 0u8 // 0=auto, 1=always, 2=exceptZero, 3=never
+    bidi_dir: u8 = 255u8 // 0=explicit auto, 1=ltr, 2=rtl, 3=inherit, 255=unset
+    offset_mode: u8 = 0u8 // 0=none, 1=add, 2=subtract
+    offset_bad: bool = false
+    offset_delta: u32 = 0u32
+    str_opt_start: u32 = 0u32
+    str_opt_len: u16 = 0u16
+    custom_opt_start: u16 = 0u16
+    custom_opt_len: u16 = 0u16
+    custom_attr_start: u16 = 0u16
+    custom_attr_len: u16 = 0u16
+    dyn_opt_start: u16 = 0u16
+    dyn_opt_len: u16 = 0u16
+}
+
+@derive(Copy, Eq)
+priv struct CompiledExpr {
+    operand: CompiledOperand
+    spec: CompiledFormatSpec
+    fallback_start: u32
+    fallback_len: u32
+}
+
+@derive(Copy, Eq)
+priv struct CompiledDecl {
+    is_local: bool
+    expr_idx: u32
+    eff_spec: CompiledFormatSpec
+    eff_raw_source: CompiledOperand
+}
+
+@derive(Copy, Eq)
+priv struct CompiledMatchKey {
+    is_wildcard: bool
+    has_exact: bool
+    has_plural: bool
+    plural_cat: PluralCategory
+    text_start: u32
+    text_len: u32
+    exact_dec: decimal.Decimal
+}
+
+@derive(Copy, Eq)
+priv struct CompiledVariant {
+    key_start: u32
+    key_len: u16
+    op_start: u32
+    op_len: u32
+}
+
+@derive(Copy, Eq)
+priv enum IcuBranchKind {
+    Plural
+    SelectOrdinal
+    Select
+}
+
+@derive(Copy, Eq)
+priv struct CompiledIcuBranch {
+    has_exact: bool
+    has_plural: bool
+    is_other: bool
+    plural_cat: PluralCategory
+    text_start: u32
+    text_len: u32
+    exact_dec: decimal.Decimal
+    op_start: u32
+    op_len: u32
+}
+
+@derive(Copy, Eq)
+priv struct CompiledIcuNode {
+    arg_idx: u16
+    kind: IcuBranchKind
+    branch_start: u32
+    branch_len: u16
+    other_branch_idx: u32
+}
+
+@derive(Copy, Eq)
+priv enum HtmlTagKind {
+    None
+    B
+    Strong
+    I
+    Em
+    U
+    Del
+    Code
+    Kbd
+    Mark
+    Small
+    Sub
+    Sup
+    Span
+    Bdi
+    A
+    Br
+    Wbr
+}
+
+@derive(Copy, Eq)
+priv enum HtmlAttrKind {
+    Other
+    Href
+    Target
+    Rel
+    Class
+    Title
+    Lang
+    Dir
+}
+
+@derive(Copy, Eq)
+priv struct CompiledTagAttr {
+    name_start: u32
+    name_len: u32
+    kind: HtmlAttrKind
+    val_operand: CompiledOperand
+}
+
+@derive(Copy, Eq)
+priv struct CompiledTag {
+    name_start: u32
+    name_len: u32
+    html_tag: HtmlTagKind
+    attr_start: u32
+    attr_len: u16
+}
+
+@derive(Copy, Eq)
+priv enum CompiledOp {
+    Literal { start: u32, len: u32, needs_html_escape: bool }
+    Pound
+    Expr { expr_idx: u32 }
+    OpenTag { tag_idx: u32 }
+    CloseTag { tag_idx: u32 }
+    StandaloneTag { tag_idx: u32 }
+    IcuBranch { node_idx: u32 }
+}
+
+/// Pre-compiled flat IR for an ICU1 or Unicode MessageFormat 2.0 message template.
+/// Validated fail-fast at compile time via `CompiledMessage.compile` and evaluated
+/// directly into caller buffers (`format_into`, `format_html_into`) without re-parsing.
+pub struct CompiledMessage {
+    priv is_mf2: bool
+    priv text_pool: str
+    priv arg_names: Vec<str>
+    priv decls: Vec<CompiledDecl>
+    priv selectors: Vec<CompiledOperand>
+    priv variants: Vec<CompiledVariant>
+    priv match_keys: Vec<CompiledMatchKey>
+    priv exprs: Vec<CompiledExpr>
+    priv dyn_opts: Vec<CompiledDynOpt>
+    priv tags: Vec<CompiledTag>
+    priv tag_attrs: Vec<CompiledTagAttr>
+    priv icu_nodes: Vec<CompiledIcuNode>
+    priv icu_branches: Vec<CompiledIcuBranch>
+    priv ops: Vec<CompiledOp>
+    priv root_op_start: u32
+    priv root_op_len: u32
+}
+
+priv struct IrBuilder {
+    pool: std.bytes.Bytes
+    arg_names: Vec<str>
+    decl_names: Vec<str>
+    decls: Vec<CompiledDecl>
+    selectors: Vec<CompiledOperand>
+    variants: Vec<CompiledVariant>
+    match_keys: Vec<CompiledMatchKey>
+    exprs: Vec<CompiledExpr>
+    dyn_opts: Vec<CompiledDynOpt>
+    tags: Vec<CompiledTag>
+    tag_attrs: Vec<CompiledTagAttr>
+    icu_nodes: Vec<CompiledIcuNode>
+    icu_branches: Vec<CompiledIcuBranch>
+    ops: Vec<CompiledOp>
+}
+
+priv fn ir_builder_new(cap: u64) -> IrBuilder {
+    IrBuilder {
+        pool: std.bytes.Bytes.with_capacity(cap)
+        arg_names: []
+        decl_names: []
+        decls: []
+        selectors: []
+        variants: []
+        match_keys: []
+        exprs: []
+        dyn_opts: []
+        tags: []
+        tag_attrs: []
+        icu_nodes: []
+        icu_branches: []
+        ops: []
+    }
+}
+
+priv fn ir_intern_str(mut b: IrBuilder, s: str) -> (u32, u32) {
+    let start = b.pool.len().to_u32()
+    b.pool.push_str(s)
+    (start, s.len().to_u32())
+}
+
+priv fn ir_intern_wrapped(mut b: IrBuilder, pfx: str, mid: str, sfx: str) -> (u32, u32) {
+    let start = b.pool.len().to_u32()
+    b.pool.push_str(pfx)
+    b.pool.push_str(mid)
+    b.pool.push_str(sfx)
+    (start, (b.pool.len().to_u32() - start))
+}
+
+priv fn ir_intern_byte(mut b: IrBuilder, byte: u8) -> (u32, u32) {
+    let start = b.pool.len().to_u32()
+    b.pool.push_byte(byte)
+    (start, 1u32)
+}
+
+priv fn ir_intern_arg(mut b: IrBuilder, name: str) -> u16 {
+    let i = 0u64
+    while i < b.arg_names.len() {
+        if b.arg_names[i] == name { return i.to_u16() }
+        i = i + 1u64
+    }
+    let idx = b.arg_names.len().to_u16()
+    b.arg_names.push(name.clone())
+    idx
+}
+
+priv fn ir_resolve_var(mut b: IrBuilder, name: str) -> CompiledOperand {
+    let i = 0u64
+    while i < b.decl_names.len() {
+        if b.decl_names[i] == name { return .Decl(i.to_u16()) }
+        i = i + 1u64
+    }
+    .Arg(ir_intern_arg(mut b, name))
+}
+
+priv fn ir_push_literal_op(mut b: IrBuilder, s: str) {
+    if s.is_empty() { return }
+    let (start, len) = ir_intern_str(mut b, s)
+    b.ops.push(.Literal { start, len, needs_html_escape: str_needs_html_escape(s) })
+}
+
+priv fn str_needs_html_escape(s: str) -> bool {
+    let raw: [u8] = s
+    let n = raw.len()
+    let i = 0u64
+    while i < n {
+        let ch = raw[i]
+        if ch == 38u8 || ch == 60u8 || ch == 62u8 || ch == 34u8 || ch == 39u8 { return true }
+        if ch == 0xE2u8 && i + 2u64 < n && raw[i + 1u64] == 0x81u8 && raw[i + 2u64] >= 0xA6u8 && raw[i + 2u64] <= 0xA9u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Strictly validates and compiles `template` (Unicode MessageFormat 2.0 or ICU1)
+/// into a flat, reusable `CompiledMessage` IR. Fails fast on any syntax, option,
+/// markup-balance, or depth error.
+pub fn CompiledMessage.compile(template: str) -> CompiledMessage fails { Error } {
+    check_template_len(template)?
+    if is_mf2_template(template) {
+        return compile_mf2_ir(template)?
+    }
+    compile_icu1_ir(template)?
+}
+
+/// Returns the sorted, deduplicated list of external placeholder names referenced by `msg`.
+pub fn CompiledMessage.placeholders(msg: CompiledMessage) -> Vec<str> {
+    let names = msg.arg_names.clone()
+    names.sort()
+    dedup_sorted_strings(names)
+}
+
+priv fn mf2_parse_err_to_error(e: Mf2ParseError) -> Error {
+    if e.code == 42u8 { return Error.TemplateDepthExceeded { max_depth: MAX_TEMPLATE_DEPTH } }
+    let fe = mf2_err_to_format_error(e)
+    Error.InvalidTemplate { at: fe.at, detail: move fe.detail }
+}
+
+priv fn compile_mf2_variants_ir(
+    mut b: IrBuilder,
+    decl_options: [Vec<Mf2Option>],
+    template: str,
+    raw: [u8],
+    selectors: [str],
+    variants: [Mf2Variant],
+) -> () fails { Error } {
+    for sel in selectors {
+        b.selectors.push(ir_resolve_var(mut b, sel))
+    }
+    for v in variants {
+        let key_start = b.match_keys.len().to_u32()
+        let ki = 0u64
+        while ki < v.keys.len() {
+            let key_str = v.keys[ki]
+            let is_wc = is_catchall_key(key_str, v.key_quoted[ki])
+            let (ts, tl) = ir_intern_str(mut b, key_str)
+            let parsed_dec: Option<decimal.Decimal> = if is_wc { .None } else { let p: Option<decimal.Decimal> = try decimal.Decimal.parse(key_str); p }
+            let (has_exact, exact_dec) = match parsed_dec { .Some(d) => (true, d), .None => (false, decimal.Decimal.ZERO) }
+            let parsed_pl: Option<PluralCategory> = if is_wc { .None } else { parse_plural_category_exact(key_str) }
+            let (has_plural, plural_cat) = match parsed_pl { .Some(c) => (true, c), .None => (false, PluralCategory.Other) }
+            b.match_keys.push(CompiledMatchKey {
+                is_wildcard: is_wc, has_exact, has_plural, plural_cat,
+                text_start: ts, text_len: tl, exact_dec,
+            })
+            ki = ki + 1u64
+        }
+        let op_start = b.ops.len().to_u32()
+        if compile_mf2_pattern_ir(mut b, decl_options, template, raw, v.body_start, v.body_end) is .Err(e) {
+            fail mf2_parse_err_to_error(e)
+        }
+        let op_len = b.ops.len().to_u32() - op_start
+        b.variants.push(CompiledVariant { key_start, key_len: v.keys.len().to_u16(), op_start, op_len })
+    }
+    ()
+}
+
+priv fn compile_mf2_ir(template: str) -> CompiledMessage fails { Error } {
+    let parsed = parse_mf2_message(template)?
+    let b = ir_builder_new(template.len() + 32u64)
+    let decl_options: Vec<Vec<Mf2Option>> = []
+
+    for d in parsed.decls {
+        let (expr_idx, eff_opts) = compile_mf2_expr_with_opts_ir(mut b, decl_options.view_of(), d.expr)
+        let expr = b.exprs[expr_idx.to_u64()]
+        let eff_spec = expr.spec
+        let eff_raw_source = expr.operand
+        if eff_spec.kind == .None {
+            if expr.operand is .Decl(prev_id) {
+                let prev = b.decls[prev_id.to_u64()]
+                eff_spec = prev.eff_spec
+                if expr.spec.bidi_dir != 255u8 { eff_spec.bidi_dir = expr.spec.bidi_dir }
+                eff_raw_source = prev.eff_raw_source
+            }
+        } else if expr.operand is .Decl(prev_id) {
+            let prev = b.decls[prev_id.to_u64()]
+            eff_raw_source = prev.eff_raw_source
+            if eff_spec.bidi_dir == 255u8 && prev.eff_spec.bidi_dir != 255u8 {
+                eff_spec.bidi_dir = prev.eff_spec.bidi_dir
+            }
+        }
+        b.decl_names.push(d.name.clone())
+        decl_options.push(move eff_opts)
+        b.decls.push(CompiledDecl { is_local: d.is_local, expr_idx, eff_spec, eff_raw_source })
+    }
+
+    let raw: [u8] = template
+    let root_op_start = 0u32
+    let root_op_len = 0u32
+    if !parsed.selectors.is_empty() {
+        compile_mf2_variants_ir(mut b, decl_options.view_of(), template, raw, parsed.selectors.view_of(), parsed.variants.view_of())?
+    } else {
+        root_op_start = b.ops.len().to_u32()
+        if compile_mf2_pattern_ir(mut b, decl_options.view_of(), template, raw, parsed.pattern_start, parsed.pattern_end) is .Err(e) {
+            fail mf2_parse_err_to_error(e)
+        }
+        root_op_len = b.ops.len().to_u32() - root_op_start
+    }
+
+    let pool_str = (try b.pool.into_str()).ok() ?? ""
+    CompiledMessage {
+        is_mf2: true, text_pool: move pool_str, arg_names: move b.arg_names,
+        decls: move b.decls, selectors: move b.selectors, variants: move b.variants,
+        match_keys: move b.match_keys, exprs: move b.exprs, dyn_opts: move b.dyn_opts,
+        tags: move b.tags, tag_attrs: move b.tag_attrs, icu_nodes: move b.icu_nodes,
+        icu_branches: move b.icu_branches, ops: move b.ops, root_op_start, root_op_len,
+    }
+}

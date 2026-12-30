@@ -1,0 +1,225 @@
+/// Phase 6 `@budget(max_heap_allocs: 0)` zero-allocation guards and `@tag("fuzz")` VM tape
+/// fuzzers for `MeasureUnit`, `DurationFormat`, localized ranges, `DateSkeleton`, `format_to_parts`
+/// concatenation invariants, and 15-section BDAT v1 `BlobProvider.from_bytes`.
+namespace i18n
+
+// ---------------------------------------------------------------------------
+// Phase 6 Zero-Allocation `@budget` Guards
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_phase6_measure_duration_ranges_skeletons(
+    en: Locale,
+    pl: Locale,
+    fi: Locale,
+    zh: Locale,
+    d1: std.time.Date,
+    d2: std.time.Date,
+    t1: std.time.TimeOfDay,
+    t2: std.time.TimeOfDay,
+    fields: DurationFields,
+    mut buf: std.bytes.Bytes,
+) -> u64 {
+    let acc = 0u64
+    let v5 = decimal.Decimal.from_i64(5i64)
+    let v1 = decimal.Decimal.from_i64(1i64)
+    let opts_long = MeasureOptions { width: .Long, number: NumberOptions.fixed(0u8) }
+    let opts_short = MeasureOptions { width: .Short, number: NumberOptions.fixed(0u8) }
+
+    buf.clear()
+    format_measure_into(pl, v5, .Length(.Kilometer), opts_long, mut buf)
+    acc = acc + buf.len()
+
+    buf.clear()
+    format_measure_into(zh, v5, .Per(.Volume(.Liter), .Length(.Kilometer)), opts_long, mut buf)
+    acc = acc + buf.len()
+
+    buf.clear()
+    format_duration_into(en, fields, .Short, mut buf)
+    acc = acc + buf.len()
+
+    buf.clear()
+    format_duration_into(fi, fields, .Digital, mut buf)
+    acc = acc + buf.len()
+
+    buf.clear()
+    format_number_range_into(en, v1, v5, NumberOptions.fixed(0u8), mut buf)
+    acc = acc + buf.len()
+
+    buf.clear()
+    format_currency_range_into(en, v1, v5, .USD, CurrencyOptions.default(), mut buf)
+    acc = acc + buf.len()
+
+    buf.clear()
+    format_percent_range_into(en, v1, v5, 0u8, mut buf)
+    acc = acc + buf.len()
+
+    buf.clear()
+    format_measure_range_into(pl, v1, v5, .Length(.Kilometer), opts_short, mut buf)
+    acc = acc + buf.len()
+
+    let dt = std.time.DateTime { date: d1, time: t1 }
+    buf.clear()
+    format_datetime_skeleton_into(en, dt, .YMMMdJm, mut buf)
+    acc = acc + buf.len()
+
+    buf.clear()
+    format_date_range_into(en, d1, d2, .YMMMd, mut buf)
+    acc = acc + buf.len()
+
+    buf.clear()
+    format_time_range_into(en, t1, t2, mut buf)
+    acc = acc + buf.len()
+
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_phase6_blob15_zero_copy(move raw: std.bytes.Bytes) -> u64 {
+    match (try BlobProvider.from_bytes(move raw)) {
+        .Ok(b) => b.len_bytes()
+        .Err(_) => 0u64
+    }
+}
+
+test "Phase 6 MeasureUnit, DurationFormat, ranges, skeletons, and 15-section BlobProvider run with zero heap allocs" {
+    let en = Locale.parse("en-US")?
+    let pl = Locale.parse("pl-PL")?
+    let fi = Locale.parse("fi-FI")?
+    let zh = Locale.parse("zh-Hans")?
+    let d1 = std.time.date(2026i32, 12u8, 26u8)?
+    let d2 = std.time.date(2026i32, 12u8, 28u8)?
+    let t1 = std.time.TimeOfDay { hour: 9u8, minute: 0u8, second: 0u8, nano: 0u32 }
+    let t2 = std.time.TimeOfDay { hour: 11u8, minute: 30u8, second: 0u8, nano: 0u32 }
+    let fields = DurationFields { hours: 2i64, minutes: 15i64, seconds: 30i64 }
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+
+    assert budget_phase6_measure_duration_ranges_skeletons(en, pl, fi, zh, d1, d2, t1, t2, fields, mut buf) > 64u64
+
+    let raw15 = make_test_bdat_pack_v15()
+    let expected_len = raw15.len()
+    assert budget_phase6_blob15_zero_copy(move raw15) == expected_len
+}
+
+// ---------------------------------------------------------------------------
+// Phase 6 Coverage-Guided VM Fuzz Targets (`@tag("fuzz")`)
+// ---------------------------------------------------------------------------
+
+@tag("fuzz")
+test "fuzz MeasureUnit.parse, format_measure_into, and format_measure_to_parts parity never trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let loc_tags = ["en-US", "de-DE", "fr-FR", "pl-PL", "ru-RU", "ar", "ar-SA", "zh-Hans", "ko-KR", "ja-JP", "sl-SI"]
+    let loc = fuzz_loc(loc_tags[t.pick(loc_tags.len())])
+
+    // 1. Arbitrary parse inputs never trap.
+    let toks = ["length-", "mass-", "speed-", "-per-", "kilometer", "liter", "hour", "celsius", "kibibyte", "bad", ""]
+    let ntok = t.uint_span(0u64, 5u64)
+    let b = std.text.Builder.with_capacity(48u64)
+    let k = 0u64
+    while k < ntok { b.push_str(toks[t.pick(toks.len())]); k = k + 1u64 }
+    let _ = MeasureUnit.parse(b.finish())
+
+    // 2. Random simple & compound units match format_measure_to_parts byte-for-byte.
+    let su1 = simple_unit_from_id(t.uint_span(0u64, 47u64).to_u8())
+    let su2 = simple_unit_from_id(t.uint_span(0u64, 47u64).to_u8())
+    let unit: MeasureUnit = if t.pick(3u64) == 0u64 { .Per(su1, su2) } else { simple_to_measure(su1) }
+    let width: UnitWidth = match t.pick(3u64) { 0u64 => .Long, 1u64 => .Short, _ => .Narrow }
+    let mag = t.uint_span(0u64, 999_999u64)
+    let neg = t.pick(2u64) == 0u64 && mag > 0u64
+    let scale = t.uint_span(0u64, 3u64).to_u8()
+    let dec = decimal.Decimal.from_parts(mag, 0u32, neg, scale)?
+    let opts = MeasureOptions { width, number: NumberOptions.fixed(scale) }
+
+    let s = format_measure(loc, dec, unit, opts)
+    let parts = format_measure_to_parts(loc, dec, unit, opts)
+    assert number_parts_to_str(parts.view_of()) == s
+}
+
+@tag("fuzz")
+test "fuzz DurationFormat, ranges, DateSkeleton, and *_to_parts invariants never trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let loc_tags = ["en-US", "en-US-u-hc-h23", "de-DE", "fr-FR", "pl-PL", "ru-RU", "fi-FI", "ja-JP", "zh-Hans", "ar-SA"]
+    let loc = fuzz_loc(loc_tags[t.pick(loc_tags.len())])
+
+    // 1. DurationFormat with extreme signed values (including std.i64.MIN/MAX).
+    let extreme = [0i64, 1i64, -1i64, 5i64, -42i64, 999i64, std.i64.MIN, std.i64.MAX]
+    let fields = DurationFields {
+        years: extreme[t.pick(extreme.len())]
+        days: extreme[t.pick(extreme.len())]
+        hours: extreme[t.pick(extreme.len())]
+        minutes: extreme[t.pick(extreme.len())]
+        seconds: extreme[t.pick(extreme.len())]
+        milliseconds: extreme[t.pick(extreme.len())]
+    }
+    let style: DurationStyle = match t.pick(4u64) { 0u64 => .Long, 1u64 => .Short, 2u64 => .Narrow, _ => .Digital }
+    let d_out = format_duration(loc, fields, style)
+    assert !d_out.is_empty()
+
+    // 2. Ranges & identical-endpoint collapse.
+    let v1 = decimal.Decimal.from_i64(t.int_span(-1000i64, 1000i64))
+    let v2 = if t.pick(3u64) == 0u64 { v1 } else { decimal.Decimal.from_i64(t.int_span(-1000i64, 1000i64)) }
+    let nr = format_number_range(loc, v1, v2, NumberOptions.fixed(0u8))
+    if v1 == v2 { assert nr == format_decimal(loc, v1, NumberOptions.fixed(0u8)) }
+    let _ = format_currency_range(loc, v1, v2, .USD, CurrencyOptions.default())
+    let _ = format_measure_range(loc, v1, v2, .Length(.Kilometer), MeasureOptions.default())
+
+    // 3. DateSkeleton + DateRange + DatePart concatenation parity.
+    let y1 = t.int_span(1970i64, 2100i64).to_i32()
+    let m1 = std.time.Month(t.uint_span(1u64, 12u64).to_u8())
+    let da1 = std.time.Day(t.uint_span(1u64, 28u64).to_u8())
+    let y2 = t.int_span(1970i64, 2100i64).to_i32()
+    let m2 = std.time.Month(t.uint_span(1u64, 12u64).to_u8())
+    let da2 = std.time.Day(t.uint_span(1u64, 28u64).to_u8())
+    let date1 = std.time.date(y1, m1, da1)?
+    let date2 = std.time.date(y2, m2, da2)?
+    let tod1 = std.time.TimeOfDay { hour: std.time.Hour(t.uint_span(0u64, 23u64).to_u8()), minute: std.time.Minute(t.uint_span(0u64, 59u64).to_u8()), second: 0u8, nano: 0u32 }
+    let tod2 = std.time.TimeOfDay { hour: std.time.Hour(t.uint_span(0u64, 23u64).to_u8()), minute: std.time.Minute(t.uint_span(0u64, 59u64).to_u8()), second: 0u8, nano: 0u32 }
+    let dt1 = std.time.DateTime { date: date1, time: tod1 }
+
+    let sk: DateSkeleton = match t.pick(6u64) {
+        0u64 => .YMMMd, 1u64 => .MMMEd, 2u64 => .YMMMM, 3u64 => .YQQQ, 4u64 => .Jm, _ => .YMMMdJm
+    }
+    let sk_s = format_datetime_skeleton(loc, dt1, sk)
+    let sk_parts = format_date_skeleton_to_parts(loc, dt1, sk)
+    assert date_parts_to_str(sk_parts.view_of()) == sk_s
+
+    let _ = format_date_range(loc, date1, date2, .YMMMd)
+    let _ = format_time_range(loc, tod1, tod2)
+}
+
+@tag("fuzz")
+test "fuzz 15-section BDAT BlobProvider never traps on mutated or forged-checksum packs" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let b = make_test_bdat_pack_v15()
+    let edits = t.uint_span(1u64, 6u64)
+    let ei = 0u64
+    while ei < edits {
+        let pos = t.uint_span(0u64, b.len() - 1u64)
+        b.set(pos, t.uint_span(0u64, 255u64).to_u8())
+        ei = ei + 1u64
+    }
+    if t.pick(2u64) == 0u64 && b.len() >= 304u64 {
+        let sl = b.view_of()
+        let h = blob_fnv1a_64(sl[24u64..sl.len()])
+        b.put_u64_le(16u64, h)
+    }
+    match (try BlobProvider.from_bytes(move b)) {
+        .Ok(blob) => {
+            let haw = fuzz_loc("haw")
+            let d1 = std.time.date(2026i32, 12u8, 26u8)?
+            let d2 = std.time.date(2026i32, 12u8, 28u8)?
+            provide { DataProvider.Blob(blob) } {
+                let _ = DataProvider.unit_pattern(haw, .Length(.Kilometer), .Long, .One)
+                let _ = DataProvider.unit_per_pattern(haw, .Long)
+                let _ = DataProvider.range_pattern(haw)
+                let _ = DataProvider.time_separator(haw)
+                let _ = DataProvider.date_skeleton_pattern(haw, .YMMMd)
+                let _ = DataProvider.date_interval_pattern(haw, .YMMMd, .Day)
+                let _ = format_date_range_with_provider(haw, d1, d2, .YMMMd)
+            }
+        }
+        .Err(e) => {
+            assert (e is .InvalidDataBlob { .. }) || (e is .InputTooLong { .. })
+        }
+    }
+}

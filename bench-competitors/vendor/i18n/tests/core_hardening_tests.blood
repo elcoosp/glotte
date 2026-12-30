@@ -1,0 +1,171 @@
+/// Phase 11 core hardening regression tests: 37-locale Baked vs Provider parity,
+/// >384-CE backwards-French collation equivalence, BCP 47 variant sorting, cross-year
+/// `DateRangeSkeleton.MMMd`, mixed-script decimal rejection, RTL currency layouts,
+/// BlobProvider compact parity, mixed-sign `.Digital` durations, and `v1.1.0` `*_into` helpers.
+namespace i18n
+
+test "37-locale Baked vs DataProvider.Baked parity across time, date, datetime, parts, compact, currency, and measure" {
+    let tags = [
+        "en", "es", "fr", "de", "it", "pt", "nl", "ru", "uk", "pl",
+        "cs", "sk", "sl", "sr", "lt", "sv", "da", "nb", "fi", "ro",
+        "hu", "el", "tr", "ar", "he", "fa", "ur", "hi", "bn", "th",
+        "vi", "id", "ms", "zh", "zh-Hant", "ja", "ko",
+    ]
+    let d = std.time.date(2026i32, 12u8, 28u8)?
+    let tm = std.time.TimeOfDay { hour: 15u8, minute: 5u8, second: 9u8, nano: 0u32 }
+    let dt = std.time.DateTime { date: d, time: tm }
+    let amt = decimal.Decimal.parse("1234.50")?
+    let qty = decimal.Decimal.parse("42.5")?
+
+    provide { DataProvider.Baked } {
+        for tag in tags {
+            let loc = Locale.parse(tag)?
+            assert format_time(loc, tm, .Short, .Auto) == format_time_with_provider(loc, tm, .Short, .Auto)
+            assert format_time(loc, tm, .Medium, .Hour12) == format_time_with_provider(loc, tm, .Medium, .Hour12)
+            assert format_date(loc, d, .Medium) == format_date_with_provider(loc, d, .Medium)
+            assert format_datetime(loc, dt, .Medium, .Short) == format_datetime_with_provider(loc, dt, .Medium, .Short)
+
+            let baked_parts = format_datetime_to_parts(loc, dt, .Medium, .Short)
+            let prov_parts = format_datetime_to_parts_with_provider(loc, dt, .Medium, .Short)
+            assert baked_parts == prov_parts
+
+            let cb = std.bytes.Bytes.with_capacity(32u64)
+            let cp = std.bytes.Bytes.with_capacity(32u64)
+            format_compact_decimal_into(loc, amt, mut cb)
+            format_compact_decimal_with_provider_into(loc, amt, mut cp)
+            assert (try cb.into_str()).ok() == (try cp.into_str()).ok()
+
+            let cur_b = format_currency(loc, amt, .USD, CurrencyOptions.default())
+            let cur_p = format_currency_with_provider(loc, amt, .USD, CurrencyOptions.default())
+            assert cur_b == cur_p
+
+            let mb = format_measure(loc, qty, .Length(.Kilometer), MeasureOptions.default())
+            let mp = format_measure_with_provider(loc, qty, .Length(.Kilometer), MeasureOptions.default())
+            assert mb == mp
+        }
+    }
+
+    // Finnish uses `.` time separator (`15.05`) in both baked and provider paths.
+    let fi = Locale.parse("fi-FI")?
+    assert format_time(fi, tm, .Short, .Auto) == "15.05"
+}
+
+test "fr-CA / -u-kb backwards secondary collation handles >500-char (>384-CE) strings without truncation" {
+    let fr_ca = Locale.parse("fr-CA")?
+    let coll = Collator.new(fr_ca, CollatorOptions.default())
+
+    // Build two 460-char strings identical for the first 440 bytes, differing ONLY in accents past CE 440.
+    let base = std.text.Builder.with_capacity(480u64)
+    let i = 0u64
+    while i < 220u64 {
+        base.push_str("ab")
+        i = i + 1u64
+    }
+    let prefix = base.finish()
+    let s_early_acute = "${prefix}ée" // accent on char 441, plain on char 442
+    let s_late_acute = "${prefix}eé"  // plain on char 441, accent on char 442
+
+    // Backwards French level-2 compares accents right-to-left: `eé` > `ée` because last char has accent!
+    let cmp_res = coll.compare(s_early_acute, s_late_acute)
+    assert cmp_res == .Less
+
+    let ka = coll.sort_key(s_early_acute)
+    let kb = coll.sort_key(s_late_acute)
+    assert std.bytes.cmp(ka.view_of(), kb.view_of()) == .Less
+}
+
+test "core P0 fixes: Locale.variants sort, with_hour_cycle, negotiate_lookup_opt, MMMd cross-year, mixed-script parse, RTL currency, digital duration" {
+    // 1. UTS #35 alphabetical sorting of Locale.variants
+    let vloc = Locale.parse("sl-rozaj-biske-1994")?
+    assert vloc.variants.len() == 3u64
+    assert vloc.variants[0u64] == "1994"
+    assert vloc.variants[1u64] == "biske"
+    assert vloc.variants[2u64] == "rozaj"
+    assert vloc.to_bcp47() == "sl-1994-biske-rozaj"
+
+    // 2. Locale.with_hour_cycle preserves other -u- extensions
+    let ar_u = Locale.parse("ar-EG-u-ca-gregory-nu-arab")?
+    let ar_h23 = ar_u.with_hour_cycle(.H23)
+    assert ar_h23.hour_cycle() == .Some(.H23)
+    assert ar_h23.calendar() == .Some("gregory")
+    assert ar_h23.numbering_system() == .Some("arab")
+
+    // 3. negotiate_lookup_opt returns .None on wildcard '*' and unmatched tags
+    let en = Locale.parse("en")?
+    let de = Locale.parse("de")?
+    assert negotiate_lookup_opt("de-AT;q=0.9, en;q=0.5", [en.clone(), de.clone()]) == .Some(de.clone())
+    assert negotiate_lookup_opt("*", [en.clone(), de.clone()]) == .None
+    assert negotiate_lookup_opt("fr-FR", [en.clone(), de.clone()]) == .None
+    assert negotiate_lookup_opt("de-DE;q=0.9, de;q=0", [en.clone(), de.clone()]) == .None
+
+    // 4. DateRangeSkeleton.MMMd across different years with same month/day must NOT collapse
+    let d1 = std.time.date(2026i32, 12u8, 26u8)?
+    let d2 = std.time.date(2027i32, 12u8, 26u8)?
+    let mmmd_cross = format_date_range(en, d1, d2, .MMMd)
+    assert mmmd_cross.contains("2026") && mmmd_cross.contains("2027")
+
+    // 5. parse_decimal rejects mixed-script digits
+    assert (try parse_decimal(en, "1٢3")).is_err()
+    assert (try parse_decimal(Locale.parse("ar")?, "١2")).is_err()
+    assert (try parse_decimal(Locale.parse("hi")?, "1२3")).is_err()
+
+    // 6. RTL currency layouts for ar, he, fa, ur
+    let hundred = decimal.Decimal.parse("100.50")?
+    for rtl_tag in ["ar-SA", "he-IL", "fa-IR", "ur-PK"] {
+        let rloc = Locale.parse(rtl_tag)?
+        let formatted = format_currency(rloc, hundred, .USD, CurrencyOptions.default())
+        assert !formatted.is_empty()
+        let neg_fmt = format_currency(rloc, decimal.Decimal.parse("-25.00")?, .EUR, CurrencyOptions.default())
+        assert !neg_fmt.is_empty()
+    }
+
+    // 7. Mixed-sign .Digital duration preserves negative sign on tail fields
+    let neg_dur = DurationFields { minutes: -5i64, seconds: -30i64 }
+    let dig = format_duration(en, neg_dur, .Digital)
+    assert dig.starts_with("-")
+    assert dig.contains("05:30")
+}
+
+test "BlobProvider compact parity and v1.1.0 *_into writers match allocating counterparts" {
+    let en = Locale.parse("en-US")?
+    let de = Locale.parse("de-DE")?
+    let ar = Locale.parse("ar-EG")?
+
+    // Boundary rounding promotion on compact Decimal with DataProvider (999.96 -> 1K)
+    let raw_pack = make_test_bdat_pack()
+    let blob = BlobProvider.from_bytes(move raw_pack)?
+    provide { DataProvider.Blob(blob) } {
+        let b1 = std.bytes.Bytes.with_capacity(32u64)
+        format_compact_decimal_with_provider_into(en, decimal.Decimal.parse("999.96")?, mut b1)
+        assert (try b1.into_str()).ok() == .Some("1K")
+
+        let b2 = std.bytes.Bytes.with_capacity(32u64)
+        format_compact_decimal_with_provider_into(en, decimal.Decimal.parse("1250.75")?, mut b2)
+        assert (try b2.into_str()).ok() == .Some("1.3K")
+    }
+
+    // v1.1.0 additive *_into writers
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    format_fixed_into(de, 123456i64, 2u8, mut out)
+    assert (try out.to_str()).ok() == .Some("1.234,56")
+
+    out.clear()
+    format_percent_i64_into(en, 78i64, mut out)
+    assert (try out.to_str()).ok() == .Some("78%")
+
+    out.clear()
+    format_compact_into(en, 1500000i64, mut out)
+    assert (try out.to_str()).ok() == .Some("1.5M")
+
+    out.clear()
+    format_currency_minor_into(en, 1999i64, .USD, CurrencyOptions.default(), mut out)
+    assert (try out.to_str()).ok() == .Some("$19.99")
+
+    out.clear()
+    endonym_into(de, mut out)
+    assert (try out.to_str()).ok() == .Some(endonym(de))
+
+    out.clear()
+    endonym_into(ar, mut out)
+    assert (try out.to_str()).ok() == .Some(endonym(ar))
+}

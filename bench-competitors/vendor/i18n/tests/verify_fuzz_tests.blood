@@ -1,0 +1,339 @@
+/// Property proofs (`pkg/verify`), differential tests (`verify.compare`), mutation proofs
+/// (`verify.breaks`), `@tag("fuzz")` VM fuzz targets, and `@budget` allocation guards.
+namespace i18n
+
+// ---------------------------------------------------------------------------
+// Reference Oracles for Differential Testing (`verify.compare`)
+// ---------------------------------------------------------------------------
+
+priv fn fuzz_loc(tag: str) -> Locale {
+    (try Locale.parse(tag)).ok() ?? Locale { language: LANG_EN }
+}
+
+priv fn ref_polish_cardinal(n: u64) -> PluralCategory {
+    if n == 1u64 { return .One }
+    let d10 = n % 10u64
+    let d100 = n % 100u64
+    if d10 >= 2u64 && d10 <= 4u64 && !(d100 >= 12u64 && d100 <= 14u64) {
+        .Few
+    } else {
+        .Many
+    }
+}
+
+priv fn ref_indian_group_u64(n: u64) -> str {
+    let s = "$n"
+    let raw: [u8] = s
+    let len = raw.len()
+    if len <= 3u64 { return s }
+    // Build reversed with comma after first 3 digits, then every 2 digits.
+    let rev: Vec<u8> = []
+    let pos_from_right = 0u64
+    let idx = len
+    while idx > 0u64 {
+        idx = idx - 1u64
+        if pos_from_right == 3u64 || (pos_from_right > 3u64 && (pos_from_right - 3u64) % 2u64 == 0u64) {
+            rev.push(44u8)
+        }
+        rev.push(raw[idx])
+        pos_from_right = pos_from_right + 1u64
+    }
+    rev.reverse()
+    (try std.text.from_utf8_slice(rev.view_of())).ok() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Property Tests (`verify.property`) & Differential Tests (`verify.compare`)
+// ---------------------------------------------------------------------------
+
+test "verify.property proves Locale parse/to_bcp47 idempotency and minimize/add_likely_subtags" {
+    let langs = ["en", "es", "zh", "hi", "fr", "de", "ja", "pt", "nl", "ko", "pl", "it", "ru", "tr", "id", "iw", "in"]
+    let scripts = ["", "Latn", "Hans", "Hant", "Cyrl", "Deva"]
+    let regs = ["", "US", "GB", "CN", "TW", "BR", "DE", "IN", "419"]
+
+    verify.property(verify.TrialOptions { seed: 101u64, trials: 150u64, name: "locale_roundtrip" }) { mut t =>
+        let l = langs[t.pick(langs.len())]
+        let s = scripts[t.pick(scripts.len())]
+        let r = regs[t.pick(regs.len())]
+        let raw = if s.is_empty() && r.is_empty() {
+            l.clone()
+        } else if s.is_empty() {
+            "$l-$r"
+        } else if r.is_empty() {
+            "$l-$s"
+        } else {
+            "$l-$s-$r"
+        }
+        match (try Locale.parse(raw)) {
+            .Err(_) => false
+            .Ok(loc) => {
+                let tag = loc.to_bcp47()
+                let reparsed = (try Locale.parse(tag)).ok()
+                let idempotent = reparsed == .Some(loc.clone())
+                let min_loc = loc.minimize()
+                let max_loc = loc.add_likely_subtags()
+                let min_invariant = min_loc.add_likely_subtags() == max_loc && min_loc.minimize() == min_loc && max_loc.minimize() == min_loc
+                let chain = loc.fallback_chain()
+                let chain_ok = chain.len() >= 1u64 && chain.first() == loc
+                idempotent && min_invariant && chain_ok
+            }
+        }
+    }
+}
+
+test "verify.property proves negotiate_lookup always returns a supported or default locale" {
+    let sup = [
+        fuzz_loc("en"),
+        fuzz_loc("es"),
+        fuzz_loc("zh-Hans"),
+        fuzz_loc("pt-BR"),
+        fuzz_loc("de"),
+    ]
+    let def_loc = fuzz_loc("en")
+    let tokens = ["en-US", "es-MX", "zh-CN", "zh-TW", "pt", "de-AT", "fr", "*", "en;q=0", "bad;;tag", "ja;q=0.5"]
+
+    verify.property(verify.TrialOptions { seed: 202u64, trials: 150u64, name: "negotiate_closed" }) { mut t =>
+        let count = t.uint_span(0u64, 5u64)
+        let b = std.text.Builder.new()
+        let i = 0u64
+        while i < count {
+            if i > 0u64 { b.push_str(", ") }
+            b.push_str(tokens[t.pick(tokens.len())])
+            i = i + 1u64
+        }
+        let res = negotiate_lookup(b.finish(), sup, def_loc)
+        let in_sup = res == sup[0u64] || res == sup[1u64] || res == sup[2u64] || res == sup[3u64] || res == sup[4u64]
+        in_sup || res == def_loc
+    }
+}
+
+test "verify.compare proves Polish cardinal plural and Indian 3,2 grouping match reference oracles" {
+    let pl = fuzz_loc("pl")
+    verify.compare<u64, PluralCategory>(
+        verify.TrialOptions { seed: 303u64, trials: 200u64, name: "polish_plural_diff" },
+        |mut t: std.Tape| -> u64 { t.uint_span(0u64, 250_000u64) },
+        |n: u64| -> PluralCategory { plural_cardinal(pl, PluralOperands.from_u64(n)) },
+        |n: u64| -> PluralCategory { ref_polish_cardinal(n) },
+    )
+
+    let hi = fuzz_loc("hi-IN")
+    verify.compare<u64, str>(
+        verify.TrialOptions { seed: 404u64, trials: 200u64, name: "indian_grouping_diff" },
+        |mut t: std.Tape| -> u64 { t.draw<u64>() },
+        |n: u64| -> str { format_u64(hi, n) },
+        |n: u64| -> str { ref_indian_group_u64(n) },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Mutation Proofs (`verify.breaks` + `verify.assert_all_break`)
+// ---------------------------------------------------------------------------
+
+test "verify.breaks proves differential and security invariants catch injected mutants" {
+    // Mutant 1: buggy Polish plural treats 101 as One (Russian rule) instead of Many.
+    let m1 = verify.check_compare<u64, PluralCategory>(
+        verify.TrialOptions { seed: 501u64, trials: 256u64, name: "mutant_polish_101" },
+        |mut t: std.Tape| -> u64 { t.uint_span(0u64, 200u64) },
+        |n: u64| -> PluralCategory {
+            let ru = fuzz_loc("ru")
+            plural_cardinal(ru, PluralOperands.from_u64(n))
+        },
+        |n: u64| -> PluralCategory { ref_polish_cardinal(n) },
+    )
+
+    // Mutant 2: Western 3,3 grouping used for Indian locale instead of 3,2 grouping.
+    let m2 = verify.check_compare<u64, str>(
+        verify.TrialOptions { seed: 502u64, trials: 64u64, name: "mutant_indian_western_group" },
+        |mut t: std.Tape| -> u64 { t.uint_span(100_000u64, 99_999_999u64) },
+        |n: u64| -> str {
+            let en = fuzz_loc("en-US")
+            format_u64(en, n)
+        },
+        |n: u64| -> str { ref_indian_group_u64(n) },
+    )
+
+    // Mutant 3: unescaped plain message passed off as XSS-safe HTML.
+    let m3 = verify.check(verify.TrialOptions { seed: 503u64, trials: 32u64, name: "mutant_unescaped_html" }) { mut t =>
+        let en = fuzz_loc("en")
+        let payloads = ["<script>", "<img src=x>", "a&b"]
+        let p = payloads[t.pick(payloads.len())]
+        let buggy = (try format_message(en, "Hi {x}", [arg_str("x", p)])).ok() ?? ""
+        !buggy.contains("<") && !buggy.contains(">")
+    }
+
+    let verdicts: Vec<verify.BreakVerdict> = [
+        verify.breaks("polish_uses_russian_rule", m1, verify.BreakOptions { kind: .Some(.DiffDiverge) }),
+        verify.breaks("indian_uses_western_grouping", m2, verify.BreakOptions { kind: .Some(.DiffDiverge) }),
+        verify.breaks("html_renderer_forgets_escape", m3, verify.BreakOptions { kind: .None }),
+    ]
+    verify.assert_all_break(verdicts)
+}
+
+// ---------------------------------------------------------------------------
+// Allocation Budgets (`@budget(max_heap_allocs: 0, max_buffer_copies: 0)`)
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_plural_eval(loc: Locale, n: i64, d: decimal.Decimal) -> (PluralCategory, PluralCategory) {
+    (plural_cardinal_i64(loc, n), plural_cardinal_decimal(loc, d))
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_format_u64_into(loc: Locale, n: u64, mut out: std.bytes.Bytes) {
+    format_u64_into(loc, n, mut out)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_format_decimal_into(loc: Locale, d: decimal.Decimal, opts: NumberOptions, mut out: std.bytes.Bytes) {
+    format_decimal_into(loc, d, opts, mut out)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_format_currency_into(loc: Locale, d: decimal.Decimal, cur: CurrencyCode, opts: CurrencyOptions, mut out: std.bytes.Bytes) {
+    format_currency_into(loc, d, cur, opts, mut out)
+}
+
+test "hot plural and buffer-backed number/currency formatters execute with zero heap allocations" {
+    let pl = Locale.parse("pl")?
+    let hi = Locale.parse("hi-IN")?
+    let de = Locale.parse("de-DE")?
+    let d = decimal.Decimal.parse("1234567.89")?
+    let opts = NumberOptions.fixed(2u8)
+    let cur_opts = CurrencyOptions.default()
+    let out = std.bytes.Bytes.with_capacity(128u64)
+
+    let (c1, c2) = budget_plural_eval(pl, 23i64, d)
+    assert c1 == .Few && c2 == .Other
+
+    out.clear()
+    budget_format_u64_into(hi, 1234567u64, mut out)
+    assert out.len() == 9u64
+
+    out.clear()
+    budget_format_decimal_into(hi, d, opts, mut out)
+    assert out.len() == 12u64
+
+    out.clear()
+    budget_format_currency_into(de, d, .EUR, cur_opts, mut out)
+    assert out.len() > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Coverage-Guided VM Fuzz Targets (`@tag("fuzz")`)
+// ---------------------------------------------------------------------------
+
+priv fn draw_fuzz_utf8_str(mut t: std.Tape, max_tokens: u64, ascii_alpha: [u8]) -> str {
+    let utf8_pool = ["é", "€", "中", "🚀", "\u{00A0}", "\u{202F}", "д", "ह", "日"]
+    let count = t.uint_span(0u64, max_tokens)
+    let b = std.bytes.Bytes.with_capacity(count * 2u64)
+    let i = 0u64
+    while i < count {
+        // Mix 12.5% multi-byte UTF-8 scalars (2-, 3-, 4-byte) with ASCII grammar tokens.
+        if t.pick(8u64) == 0u64 {
+            b.push_str(utf8_pool[t.pick(utf8_pool.len())])
+        } else {
+            b.push_byte(ascii_alpha[t.pick(ascii_alpha.len())])
+        }
+        i = i + 1u64
+    }
+    (try b.into_str()).ok() ?? ""
+}
+
+@tag("fuzz")
+test "fuzz BCP 47 locale parser never traps on arbitrary inputs" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let alpha: [u8] = [
+        45u8, 95u8, 32u8, 48u8, 49u8, 57u8, 65u8, 90u8,
+        97u8, 99u8, 100u8, 101u8, 104u8, 105u8, 110u8, 115u8,
+        117u8, 119u8, 120u8, 122u8, 64u8, 46u8, 58u8,
+    ]
+    let s = draw_fuzz_utf8_str(mut t, 140u64, alpha)
+    let parsed = try Locale.parse(s)
+    match parsed {
+        .Ok(loc) => {
+            let tag = loc.to_bcp47()
+            assert (try Locale.parse(tag)).ok() == .Some(loc)
+        }
+        .Err(e) => {
+            assert (s.len() > MAX_LOCALE_TAG_LEN) == (e is .InputTooLong { .. })
+        }
+    }
+    let _ = parse_posix_locale(s)
+}
+
+@tag("fuzz")
+test "fuzz Accept-Language parser and negotiator never trap on hostile headers" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let alpha: [u8] = [
+        44u8, 59u8, 61u8, 46u8, 42u8, 45u8, 95u8, 32u8, 9u8,
+        48u8, 49u8, 53u8, 57u8, 113u8, 81u8, 101u8, 110u8,
+        122u8, 104u8, 67u8, 78u8, 102u8, 114u8, 100u8,
+    ]
+    let hdr = draw_fuzz_utf8_str(mut t, 200u64, alpha)
+    let ranges = parse_accept_language(hdr)
+    assert ranges.len() <= MAX_ACCEPT_LANGUAGE_ITEMS
+    let en = fuzz_loc("en")
+    let fr = fuzz_loc("fr")
+    let zh = fuzz_loc("zh-Hans")
+    let sup = [en.clone(), fr, zh]
+    let picked = negotiate_lookup(hdr, sup, en)
+    assert picked == sup[0u64] || picked == sup[1u64] || picked == sup[2u64]
+    let filt = negotiate_filter(hdr, sup)
+    assert filt.len() <= 3u64
+}
+
+@tag("fuzz")
+test "fuzz message template parser and HTML renderer never trap or leak raw HTML tags" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let alpha: [u8] = [
+        123u8, 125u8, 44u8, 32u8, 92u8, 35u8, 61u8, 60u8, 62u8, 38u8,
+        48u8, 49u8, 97u8, 98u8, 101u8, 104u8, 108u8, 110u8, 111u8,
+        112u8, 114u8, 115u8, 116u8, 117u8, 99u8,
+    ]
+    let tpl = draw_fuzz_utf8_str(mut t, 128u64, alpha)
+    let en = fuzz_loc("en")
+    let args = [arg_str("a", "<script>"), arg_i64("n", 2i64), arg_i64("c", 1i64)]
+    let _ = try format_message(en, tpl, args)
+    match (try format_message_html(en, tpl, args)) {
+        .Ok(h) => {
+            let s = h.as_str()
+            assert !s.contains("<") && !s.contains(">")
+        }
+        .Err(_) => {
+            assert (try validate_template(tpl)).is_err()
+        }
+    }
+    let _ = try extract_placeholders(tpl)
+}
+
+@tag("fuzz")
+test "fuzz number and currency formatters never trap on arbitrary signed/scaled values" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let locs = [
+        fuzz_loc("en-US"),
+        fuzz_loc("hi-IN"),
+        fuzz_loc("fr-FR"),
+        fuzz_loc("de-CH"),
+        fuzz_loc("tr-TR"),
+        fuzz_loc("ar-SA"),
+        fuzz_loc("ar-MA"),
+        fuzz_loc("he-IL"),
+        fuzz_loc("fa-IR"),
+        fuzz_loc("ur-PK"),
+    ]
+    let curs = [CurrencyCode.USD, .EUR, .JPY, .INR, .BRL, .KWD, .IDR]
+    let loc = locs[t.pick(locs.len())]
+    let cur = curs[t.pick(curs.len())]
+    let n = t.draw<i64>()
+    let scale = t.uint_span(0u64, 18u64).to_u8()
+    let s1 = format_i64(loc, n)
+    let s2 = format_fixed(loc, n, scale)
+    let s3 = format_compact(loc, n)
+    let s4 = format_currency_minor(loc, n, cur, CurrencyOptions.default())
+    let s5 = format_bytes_auto(loc, n.unsigned_abs(), if t.pick(2u64) == 0u64 { .Decimal } else { .Binary })
+    let s6 = format_relative_seconds(loc, n)
+    let tiny = (try decimal.Decimal.from_parts(n.unsigned_abs() % 1000u64, 0u32, n < 0i64, 4u8)).ok() ?? decimal.Decimal.ZERO
+    let s7 = format_percent_decimal(loc, tiny, 1u8)
+    assert !s1.is_empty() && !s2.is_empty() && !s3.is_empty() && !s4.is_empty() && !s5.is_empty() && !s6.is_empty() && !s7.is_empty()
+    assert s7 != "-0%" && s7 != "-0.0%" && s7 != "-0,0%" && s7 != "-%0,0" && s7 != "-0.0٪"
+}

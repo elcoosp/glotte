@@ -1,0 +1,499 @@
+/// Comprehensive tests for Unicode MessageFormat 2.0 (LDML Part 9), rich inline
+/// markup (`MessagePart`), upgraded ICU1 typed formatters, JSON catalog loading,
+/// CLDR plural completeness auditing (`MissingPluralBranch`), and scoped `Translator`.
+namespace i18n
+
+test "MF2 inline built-in formatters cover number, integer, decimal, percent, currency, bytes, compact" {
+    let en = Locale.parse("en-US")?
+    let de = Locale.parse("de-DE")?
+    let fr = Locale.parse("fr-FR")?
+
+    let args = [
+        arg_str("name", "Ada"),
+        arg_i64("n", 1234i64),
+        arg_decimal("val", decimal.Decimal.parse("12.5")?),
+        arg_i64("p", 78i64),
+        arg_decimal("ratio", decimal.Decimal.parse("0.785")?),
+        arg_decimal("price", decimal.Decimal.parse("19.99")?),
+        arg_u64("size", 12_400_000u64),
+    ]
+
+    assert format_mf2(en, r#"Hello {$name}!"#, args)? == "Hello Ada!"
+    assert format_message(en, r#"Count: {$n :number}, int: {$val :integer}"#, args)? == "Count: 1,234, int: 12"
+    assert format_message(de, r#"Val: {$val :decimal minFractionDigits=2 maxFractionDigits=2}"#, args)? == "Val: 12,50"
+    assert format_message(fr, r#"Saved {$p :percent} ({$ratio :percent input=ratio minFractionDigits=1})"#, args)? == "Saved 78\u{00A0}% (78,5\u{00A0}%)"
+    assert format_message(en, r#"Total: {$price :currency code=USD}"#, args)? == "Total: $19.99"
+    assert format_message(de, r#"Total: {$price :currency code=EUR display=code}"#, args)? == "Total: 19,99\u{00A0}EUR"
+    assert format_message(en, r#"Loss: {$neg :currency code=USD style=accounting}"#, [arg_decimal("neg", decimal.Decimal.parse("-19.99")?)])? == "Loss: ($19.99)"
+    assert format_message(en, r#"Size: {$size :bytes} / {$size :bytes base=binary decimals=1}"#, args)? == "Size: 12.4\u{00A0}MB / 11.8\u{00A0}MiB"
+    assert format_message(fr, r#"Taille: {$size :bytes}"#, args)? == "Taille: 12,4\u{00A0}Mo"
+    assert format_message(en, r#"Compact: {$big :number style=compact} / {$big :compact}"#, [arg_i64("big", 1_200_000i64)])? == "Compact: 1.2M / 1.2M"
+    assert format_message(en, r#"Plain: {$n :number useGrouping=false}"#, args)? == "Plain: 1234"
+    // Escapes inside MF2 pattern and quoted literal expression.
+    assert format_mf2(en, r#"\{ok\} \| \\ {|lit\|val|}"#, args)? == "{ok} | \\ lit|val"
+}
+
+test "MF2 .input, .local, and multi-selector .match follow LDML Part 9 exact + plural precedence" {
+    let en = Locale.parse("en-US")?
+    let ar = Locale.parse("ar")?
+
+    // Single-selector .input + .match with exact 0, CLDR one, and * wildcard.
+    let files_tpl = r#".input {$count :number}
+.match $count
+0 {{No files}}
+one {{{$count} file}}
+* {{{$count} files}}"#
+    assert format_message(en, files_tpl, [arg_i64("count", 0i64)])? == "No files"
+    assert format_message(en, files_tpl, [arg_i64("count", 1i64)])? == "1 file"
+    assert format_message(en, files_tpl, [arg_i64("count", 1200i64)])? == "1,200 files"
+
+    // Multi-selector .match $gender $count (priority: selector 0 then selector 1).
+    let multi = r#".input {$count :number}
+.match $gender $count
+female 0 {{She has no files}}
+female one {{She has {$count} file}}
+female * {{She has {$count} files}}
+* 0 {{They have no files}}
+* one {{They have {$count} file}}
+* * {{They have {$count} files}}"#
+    assert format_message(en, multi, [arg_str("gender", "female"), arg_i64("count", 0i64)])? == "She has no files"
+    assert format_message(en, multi, [arg_str("gender", "female"), arg_i64("count", 1i64)])? == "She has 1 file"
+    assert format_message(en, multi, [arg_str("gender", "female"), arg_i64("count", 5i64)])? == "She has 5 files"
+    assert format_message(en, multi, [arg_str("gender", "other"), arg_i64("count", 0i64)])? == "They have no files"
+    assert format_message(en, multi, [arg_str("gender", "other"), arg_i64("count", 1i64)])? == "They have 1 file"
+    assert format_message(en, multi, [arg_str("gender", "other"), arg_i64("count", 9i64)])? == "They have 9 files"
+
+    // .local binding + external placeholder extraction (excludes .local alias).
+    let loc_tpl = r#".local $formatted = {$price :currency code=USD}
+{{Amount due: {$formatted} for {$user}}}"#
+    assert format_message(en, loc_tpl, [arg_decimal("price", decimal.Decimal.parse("42.5")?), arg_str("user", "Ada")])? == "Amount due: $42.50 for Ada"
+    assert extract_placeholders(loc_tpl)? == ["price", "user"]
+
+    // Arabic 6-category MF2 .match.
+    let ar_tpl = r#".input {$n :number}
+.match $n
+zero {{لا ملفات}}
+one {{ملف واحد}}
+two {{ملفان}}
+few {{{$n} ملفات}}
+many {{{$n} ملفًا}}
+* {{{$n} ملف}}"#
+    assert format_message(ar, ar_tpl, [arg_i64("n", 0i64)])? == "لا ملفات"
+    assert format_message(ar, ar_tpl, [arg_i64("n", 1i64)])? == "ملف واحد"
+    assert format_message(ar, ar_tpl, [arg_i64("n", 2i64)])? == "ملفان"
+    assert format_message(ar, ar_tpl, [arg_i64("n", 5i64)])? == "5 ملفات"
+    assert format_message(ar, ar_tpl, [arg_i64("n", 15i64)])? == "15 ملفًا"
+    assert format_message(ar, ar_tpl, [arg_i64("n", 100i64)])? == "100 ملف"
+
+    // Ordinal MF2 .match using `:ordinal`.
+    let ord_tpl = r#".input {$r :ordinal}
+.match $r
+one {{{$r}st}}
+two {{{$r}nd}}
+few {{{$r}rd}}
+* {{{$r}th}}"#
+    assert format_message(en, ord_tpl, [arg_i64("r", 1i64)])? == "1st"
+    assert format_message(en, ord_tpl, [arg_i64("r", 2i64)])? == "2nd"
+    assert format_message(en, ord_tpl, [arg_i64("r", 3i64)])? == "3rd"
+    assert format_message(en, ord_tpl, [arg_i64("r", 11i64)])? == "11th"
+}
+
+test "MF2 inline markup produces structured MessagePart and XSS-safe allowlisted HTML" {
+    let en = Locale.parse("en-US")?
+    let tpl = r#"Read {#bold}the {#link href=$url target=_blank}docs{/link}{/bold}{#br/}now!"#
+    let args = [arg_str("url", "https://blood-lang.org/guide?a=1&b=2")]
+
+    let parts = format_message_parts(en, tpl, args)?
+    assert parts.len() == 9u64
+    assert parts[0u64] == MessagePart.Text("Read ")
+    assert parts[1u64] == MessagePart.OpenTag { name: "bold", attrs: [] }
+    assert parts[2u64] == MessagePart.Text("the ")
+    assert parts[3u64] == MessagePart.OpenTag {
+        name: "link"
+        attrs: [
+            TagAttr { name: "href", value: "https://blood-lang.org/guide?a=1&b=2" },
+            TagAttr { name: "target", value: "_blank" },
+        ]
+    }
+    assert parts[4u64] == MessagePart.Text("docs")
+    assert parts[5u64] == MessagePart.CloseTag { name: "link" }
+    assert parts[6u64] == MessagePart.CloseTag { name: "bold" }
+    assert parts[7u64] == MessagePart.StandaloneTag { name: "br", attrs: [] }
+    assert parts[8u64] == MessagePart.Text("now!")
+
+    assert parts_to_plain_text(parts.view_of()) == "Read the docsnow!"
+    assert format_mf2(en, tpl, args)? == "Read the docsnow!"
+
+    let safe = format_message_html(en, tpl, args)?
+    assert safe.as_str() == "Read <strong>the <a href=\"https://blood-lang.org/guide?a=1&amp;b=2\" target=\"_blank\" rel=\"noopener noreferrer\">docs</a></strong><br>now!"
+
+    // XSS defenses: javascript: URLs, data: URLs, disallowed tags, event attrs, raw user HTML.
+    let xss1 = format_mf2_html(en, r#"{#link href=$u onclick=evil}Click {$name}{/link}"#, [
+        arg_str("u", "javascript:alert(1)"),
+        arg_str("name", "<img src=x onerror=alert(1)>"),
+    ])?
+    assert xss1.as_str() == "<a>Click &lt;img src=x onerror=alert(1)&gt;</a>"
+    assert !xss1.as_str().contains("javascript:")
+    assert !xss1.as_str().contains("onclick")
+
+    let xss2 = format_mf2_html(en, r#"{#script}alert(1){/script}"#, [])?
+    assert xss2.as_str() == "alert(1)"
+
+    // Validation rejects unbalanced markup, unknown functions, missing catch-all, bad currency.
+    for bad in [
+        r#"{#bold}unclosed"#,
+        r#"{#bold}wrong{/italic}"#,
+        r#"{/stray}"#,
+        r#"{$n :bogus}"#,
+        r#"{$p :currency code=ZZZ}"#,
+        r#".match $x one {{a}}"#,
+        r#".match $x * {{a}} * {{b}}"#,
+        r#".input {42} {{hi}}"#,
+    ] {
+        assert (try validate_template(bad)).is_err()
+    }
+}
+
+test "upgraded ICU1 inline typed formatters support currency, percent, integer, compact, and bytes" {
+    let en = Locale.parse("en-US")?
+    let de = Locale.parse("de-DE")?
+    let fr = Locale.parse("fr-FR")?
+
+    let args = [
+        arg_decimal("price", decimal.Decimal.parse("19.99")?),
+        arg_i64("pct", 78i64),
+        arg_u64("size", 2_500_000u64),
+        arg_i64("views", 1_500_000i64),
+    ]
+    assert format_message(en, "{price, currency, USD} ({pct, number, percent}, {size, bytes})", args)? == "$19.99 (78%, 2.5\u{00A0}MB)"
+    assert format_message(de, "{price, currency, EUR} ({pct, number, percent})", args)? == "19,99\u{00A0}€ (78\u{00A0}%)"
+    assert format_message(fr, "{size, bytes} / {size, bytes, binary}", args)? == "2,5\u{00A0}Mo / 2,4\u{00A0}Mio"
+    assert format_message(en, "{views, number, compact}", args)? == "1.5M"
+    assert format_message(en, "{price, currency}", args)? == "$19.99"
+    assert extract_placeholders("{price, currency, USD} {pct, number, percent} {size, bytes}")? == ["pct", "price", "size"]
+    assert (try validate_template("{price, currency, ZZZ}")).is_err()
+    assert (try validate_template("{pct, number, bogus}")).is_err()
+    assert (try validate_template("{size, bytes, octal}")).is_err()
+}
+
+test "Catalog.from_json / merge_json flatten nested JSON and CatalogAudit flags MissingPluralBranch" {
+    let en = Locale.parse("en")?
+    let pl = Locale.parse("pl")?
+    let ar = Locale.parse("ar")?
+
+    let en_json = r#"{"nav": {"home": "Home", "settings": {"title": "Settings"}}, "files": "{count, plural, one {# file} other {# files}}", "mf2_files": ".input {$count :number} .match $count one {{{$count} file}} * {{{$count} files}}"}"#
+    let cat = Catalog.from_json(en, en, en_json)?
+    assert cat.format(en, "nav.home", [])? == "Home"
+    assert cat.format(en, "nav.settings.title", [])? == "Settings"
+
+    // Atomic rejection of malformed, non-object, non-string, trailing-garbage, and over-deep JSON.
+    assert (try cat.merge_json(pl, "[1, 2, 3]")).is_err()
+    assert (try cat.merge_json(pl, r#"{"nav": {"home": 42}}"#)).is_err()
+    assert (try cat.merge_json(pl, r#"{"": "empty"}"#)).is_err()
+    assert (try cat.merge_json(pl, r#"{"a": "b"} trailing"#)).is_err()
+    let deep_json = std.text.repeat("{\"a\":", 20u64)
+    let deep_close = std.text.repeat("}", 20u64)
+    assert (try cat.merge_json(pl, "${deep_json}\"x\"${deep_close}")).is_err()
+    // Failed merges must not pollute catalog locales.
+    assert cat.locales().len() == 1u64
+
+    // Merge incomplete Polish & Arabic plurals and verify CatalogAudit flags MissingPluralBranch!
+    let pl_bad = r#"{"nav": {"home": "Start", "settings": {"title": "Ustawienia"}}, "files": "{count, plural, one {# plik} other {# plików}}", "mf2_files": ".input {$count :number} .match $count one {{{$count} plik}} * {{{$count} plików}}"}"#
+    let ar_bad = r#"{"nav": {"home": "الرئيسية", "settings": {"title": "الإعدادات"}}, "files": "{count, plural, one {# ملف} other {# ملفات}}", "mf2_files": ".input {$count :number} .match $count one {{{$count} ملف}} * {{{$count} ملفات}}"}"#
+    cat.merge_json(pl, pl_bad)?
+    cat.merge_json(ar, ar_bad)?
+
+    let audit = CatalogAudit.new(AuditOptions { check_plural_branches: true, ..AuditOptions.default() })
+    let report = audit.verify(cat)
+    assert !report.is_clean()
+    let summary = report.summary()
+    assert summary.contains("MissingPluralBranch")
+    assert summary.contains("[pl] files:")
+    assert summary.contains("few, many")
+    assert summary.contains("[pl] mf2_files:")
+    assert summary.contains("[ar] files:")
+    assert summary.contains("zero, two, few, many")
+    assert summary.contains("[ar] mf2_files:")
+
+    // Replace with complete CLDR plural templates and assert_clean passes!
+    let pl_good = r#"{"nav": {"home": "Start", "settings": {"title": "Ustawienia"}}, "files": "{count, plural, one {# plik} few {# pliki} many {# plików} other {# pliku}}", "mf2_files": ".input {$count :number} .match $count one {{{$count} plik}} few {{{$count} pliki}} many {{{$count} plików}} * {{{$count} pliku}}"}"#
+    let ar_good = r#"{"nav": {"home": "الرئيسية", "settings": {"title": "الإعدادات"}}, "files": "{count, plural, zero {لا ملفات} one {ملف واحد} two {ملفان} few {# ملفات} many {# ملفًا} other {# ملف}}", "mf2_files": ".input {$count :number} .match $count zero {{لا ملفات}} one {{ملف واحد}} two {{ملفان}} few {{{$count} ملفات}} many {{{$count} ملفًا}} * {{{$count} ملف}}"}"#
+    let clean_cat = Catalog.from_json(en, en, en_json)?
+    clean_cat.merge_json(pl, pl_good)?
+    clean_cat.merge_json(ar, ar_good)?
+    audit.assert_clean(clean_cat)
+}
+
+test "scoped Translator handle formats messages, parts, HTML, numbers, currency, dates, lists, names" {
+    let en = Locale.parse("en-US")?
+    let de = Locale.parse("de-DE")?
+    let ar = Locale.parse("ar-SA")?
+
+    let cat = Catalog.from_json(en, en, r#"{"hero": {"cta": "Save {#bold}{$pct :percent}{/bold} on {$name}"}}"#)?
+    cat.merge_json(de, r#"{"hero": {"cta": "Spare {#bold}{$pct :percent}{/bold} bei {$name}"}}"#)?
+
+    let tr = Translator.new(de, cat)
+    assert tr.locale() == de
+    assert tr.direction() == .Ltr
+    assert !tr.is_rtl()
+
+    let args = [arg_i64("pct", 40i64), arg_str("name", "Pro <Plan>")]
+    assert tr.t("hero.cta", args)? == "Spare 40\u{00A0}% bei Pro <Plan>"
+    assert tr.t_or_key("missing.id", []) == "missing.id"
+    assert tr.html("hero.cta", args)?.as_str() == "Spare <strong>40\u{00A0}%</strong> bei Pro &lt;Plan&gt;"
+    let parts = tr.parts("hero.cta", args)?
+    assert parts.len() == 5u64
+    assert parts[1u64] == MessagePart.OpenTag { name: "bold", attrs: [] }
+
+    // Standalone formatting methods without repeating locale.
+    let val = decimal.Decimal.parse("1234.56")?
+    assert tr.number(val, NumberOptions.fixed(2u8)) == "1.234,56"
+    assert tr.int(-1234i64) == "-1.234"
+    assert tr.uint(98765u64) == "98.765"
+    assert tr.percent(78i64) == "78\u{00A0}%"
+    assert tr.compact(1_200_000i64) == "1,2\u{00A0}Mio."
+    assert tr.currency(val, .EUR, CurrencyOptions.default()) == "1.234,56\u{00A0}€"
+    assert tr.currency_minor(1999i64, .EUR, CurrencyOptions.default()) == "19,99\u{00A0}€"
+    assert tr.bytes(2_500_000u64) == "2,5\u{00A0}MB"
+    let d = std.time.date(2026i32, 12u8, 26u8)?
+    let tod = std.time.TimeOfDay { hour: 14u8, minute: 5u8, second: 0u8, nano: 0u32 }
+    assert tr.date(d, .Long) == "26. Dezember 2026"
+    assert tr.time(tod, .Short, .Auto) == "14:05"
+    assert tr.datetime(std.time.DateTime { date: d, time: tod }, .Short, .Short) == "26.12.2026, 14:05"
+    assert tr.endonym() == "Deutsch (Deutschland)"
+    assert tr.relative(-1i64, .Day, .Auto) == "gestern"
+    assert tr.relative(-2i64, .Week, .Always) == "vor 2 Wochen"
+    assert tr.list(["PNG", "JPEG", "WebP"], .Conjunction) == "PNG, JPEG und WebP"
+    assert tr.language_name(Locale.parse("ja")?) == "Japanisch"
+    assert tr.currency_name(.USD) == "US-Dollar"
+    assert tr.region_name("US") == .Some("Vereinigte Staaten")
+    assert tr.parse_decimal("1.234,56")? == val
+
+    // Standalone Translator.for_locale on RTL locales (Arabic and Hebrew).
+    let tr_ar = Translator.for_locale(ar)
+    assert tr_ar.direction() == .Rtl
+    assert tr_ar.is_rtl()
+    assert tr_ar.date(std.time.date(2026i32, 12u8, 26u8)?, .Long) == "26 ديسمبر 2026"
+    assert tr_ar.date(std.time.date(2026i32, 12u8, 26u8)?, .Full) == "السبت، 26 ديسمبر 2026"
+    assert tr_ar.list(["أ", "ب", "ج"], .Conjunction) == "أ وب وج"
+    assert tr_ar.relative(-1i64, .Day, .Auto) == "أمس"
+    assert tr_ar.relative(-11i64, .Day, .Always) == "قبل ١١ يومًا"
+    assert tr_ar.relative(-100i64, .Day, .Always) == "قبل ١٠٠ يوم"
+    let tr_ar_latn = Translator.for_locale(Locale.parse("ar-SA-u-nu-latn")?)
+    assert tr_ar_latn.relative(-11i64, .Day, .Always) == "قبل 11 يومًا"
+    assert tr_ar_latn.relative(-100i64, .Day, .Always) == "قبل 100 يوم"
+    assert tr_ar.language_name(Locale.parse("en")?) == "الإنجليزية"
+    assert tr_ar.currency_name(.USD) == "دولار أمريكي"
+
+    let tr_he = Translator.for_locale(Locale.parse("he-IL")?)
+    assert tr_he.direction() == .Rtl
+    assert tr_he.is_rtl()
+    assert tr_he.date(std.time.date(2026i32, 12u8, 26u8)?, .Long) == "26 בדצמבר 2026"
+    assert tr_he.date(std.time.date(2026i32, 12u8, 26u8)?, .Full) == "יום שבת, 26 בדצמבר 2026"
+    assert tr_he.list(["א", "ב", "ג"], .Conjunction) == "א, ב וג"
+    assert tr_he.list(["PNG", "JPEG", "WebP"], .Conjunction) == "PNG, JPEG ו-WebP"
+    assert tr_he.relative(-1i64, .Day, .Auto) == "אתמול"
+}
+
+test "MF2 LDML Part 9 declaration ordering rejects forward references, duplicates, and self-references" {
+    let en = Locale.parse("en-US")?
+    for bad in [
+        r#".local $a = {$x} .input {$x :number} {{{$a}}}"#,
+        r#".local $a = {$x} .local $x = {1} {{{$a}}}"#,
+        r#".local $x = {$x} {{{$x}}}"#,
+        r#".local $x = {1 :number minFractionDigits=$x} {{{$x}}}"#,
+        r#".local $a = {1 :number minFractionDigits=$x} .input {$x :integer} {{{$a}}}"#,
+        r#".local $a = {1 :number minFractionDigits=$x} .local $x = {2} {{{$a}}}"#,
+        r#".input {$n :number minFractionDigits=$dp} .input {$dp :integer} {{{$n}}}"#,
+        r#".input {$n :number minFractionDigits=$dp} .local $dp = {2} {{{$n}}}"#,
+        r#".local $a = {$x} .local $b = {$a} .input {$x :number} {{{$b}}}"#,
+        r#".input {$x :number} .input {$x :integer} {{{$x}}}"#,
+        r#".input {$x :number} .local $x = {1} {{{$x}}}"#,
+        r#".local $x = {1} .input {$x :number} {{{$x}}}"#,
+        r#".local $x = {1} .local $x = {2} {{{$x}}}"#,
+        r#".local $a = {$x} .input {$x :number} .match $x * {{{$a}}}"#,
+        r#".local $x = {$x} .match $x * {{{$x}}}"#,
+        r#".input {$x :number minFractionDigits=$x} {{{$x}}}"#,
+        r#".input {$x :currency code=$x} {{{$x}}}"#,
+    ] {
+        assert (try validate_template(bad)).is_err()
+        assert (try format_mf2(en, bad, [arg_i64("x", 2i64), arg_i64("n", 1i64), arg_i64("dp", 2i64)])).is_err()
+    }
+
+    // Valid declaration orders: shared external input across two .locals, and prior-declared option var.
+    let shared_ext = r#".local $a = {$x :number} .local $b = {$x :integer} {{{$a} / {$b}}}"#
+    assert format_mf2(en, shared_ext, [arg_decimal("x", decimal.Decimal.parse("1234.5")?)])? == "1,234.5 / 1,234"
+    assert extract_placeholders(shared_ext)? == ["x"]
+
+    let ordered_opt = r#".input {$dp :integer} .input {$n :number minFractionDigits=$dp} {{{$n}}}"#
+    assert format_mf2(en, ordered_opt, [arg_i64("dp", 2i64), arg_decimal("n", decimal.Decimal.parse("1.5")?)])? == "1.50"
+    assert extract_placeholders(ordered_opt)? == ["dp", "n"]
+}
+
+test "MF2 & ICU1 edge cases: missing args, fraction-aware plurals, .local chains, var options, XSS rel, multi-selector audit" {
+    let en = Locale.parse("en-US")?
+    let fr = Locale.parse("fr-FR")?
+    let ar = Locale.parse("ar")?
+    let pl = Locale.parse("pl")?
+    let de = Locale.parse("de-DE")?
+
+    // Missing or non-numeric plural args must fall back to '*' / 'other' (never fabricate 0).
+    assert format_mf2(fr, r#".input {$n :number} .match $n one {{un}} * {{autre}}"#, [])? == "autre"
+    assert format_mf2(ar, r#".input {$n :number} .match $n zero {{صفر}} * {{غير}}"#, [arg_str("n", "oops")])? == "غير"
+    assert format_message(fr, "{n, plural, one {un} other {autre}}", [])? == "autre"
+    assert format_message(ar, "{n, plural, zero {صفر} other {غير}}", [arg_str("n", "abc")])? == "غير"
+
+    // Unresolved string/.local selectors must NEVER match empty key `||` or fallback text `|{$x}|`.
+    assert format_mf2(en, r#".match $x || {{empty}} * {{fallback}}"#, [])? == "fallback"
+    assert format_mf2(en, r#".match $x || {{empty}} * {{fallback}}"#, [arg_str("x", "")])? == "empty"
+    assert format_mf2(en, r#".input {$x :string} .match $x || {{empty}} * {{fallback}}"#, [])? == "fallback"
+    assert format_mf2(en, r#".local $y = {$missing} .match $y |{$missing}| {{bad}} * {{fallback}}"#, [])? == "fallback"
+    assert format_mf2(en, r#".local $y = {||} .match $y || {{empty}} * {{fallback}}"#, [])? == "empty"
+
+    // Formatting-aware MF2 plural operands (default :number maxFractionDigits=3, trailing zeros, min>max clamp, :integer rounding, select=exact).
+    assert format_mf2(en, r#".input {$n :number} .match $n one {{{$n} file}} * {{{$n} files}}"#, [arg_decimal("n", decimal.Decimal.parse("1.00")?)])? == "1 file"
+    assert format_mf2(en, r#".input {$n :number} .match $n 1 {{exact}} one {{{$n} file}} * {{{$n} files}}"#, [arg_decimal("n", decimal.Decimal.parse("1.0001")?)])? == "exact"
+    assert format_mf2(en, r#".input {$n :number} .match $n one {{{$n} file}} * {{{$n} files}}"#, [arg_decimal("n", decimal.Decimal.parse("0.9999")?)])? == "1 file"
+    assert format_mf2(ar, r#".input {$n :number} .match $n 0 {{zero-exact}} zero {{zero-cat}} * {{{$n}}}"#, [arg_decimal("n", decimal.Decimal.parse("-0.0001")?)])? == "zero-exact"
+    assert format_mf2(en, r#".input {$n :number minFractionDigits=2 maxFractionDigits=1} .match $n 1.0 {{bad}} 1.04 {{{$n} ok}} * {{other}}"#, [arg_decimal("n", decimal.Decimal.parse("1.04")?)])? == "1.04 ok"
+    assert format_mf2(en, r#".input {$n :number minFractionDigits=2} .match $n one {{{$n} file}} * {{{$n} files}}"#, [arg_i64("n", 1i64)])? == "1.00 files"
+    assert format_mf2(en, r#".input {$n :integer} .match $n one {{{$n} file}} * {{{$n} files}}"#, [arg_decimal("n", decimal.Decimal.parse("1.2")?)])? == "1 file"
+    assert format_mf2(en, r#".input {$n :number select=exact} .match $n one {{plural}} * {{fallback}}"#, [arg_i64("n", 1i64)])? == "fallback"
+    assert format_mf2(en, r#".input {$n :number} .match $n -1 {{minus one}} 1.50 {{one half}} one {{one}} * {{other}}"#, [arg_i64("n", -1i64)])? == "minus one"
+    assert format_mf2(en, r#".input {$n :number} .match $n -1 {{minus one}} 1.50 {{one half}} one {{one}} * {{other}}"#, [arg_decimal("n", decimal.Decimal.parse("1.5")?)])? == "one half"
+
+    // .local alias chaining preserves formatter metadata and resolves in .match and markup attrs.
+    assert format_mf2(en, r#".local $a = {1000 :number} .local $b = {$a} .match $b 1000 {{thousand}} * {{other}}"#, [])? == "thousand"
+    assert format_mf2(en, r#".local $a = {1000 :number} .local $b = {$a} {{Value: {$b}}}"#, [])? == "Value: 1,000"
+    let loc_markup = format_mf2_html(en, r#".local $u = {|https://blood-lang.org/a?x=1|} {{Go {#link href=$u title=|a \| b \{c\}|}here{/link}}}"#, [])?
+    assert loc_markup.as_str() == "Go <a href=\"https://blood-lang.org/a?x=1\" title=\"a | b {c}\">here</a>"
+
+    // Dynamic variable options & range fraction precision for :decimal, :number, :percent, :currency, :bytes.
+    assert format_mf2(en, r#"{$v :decimal minFractionDigits=$dp maxFractionDigits=$dp}"#, [arg_decimal("v", decimal.Decimal.parse("1.5")?), arg_i64("dp", 2i64)])? == "1.50"
+    assert format_mf2(en, r#"{$n :number useGrouping=$g}"#, [arg_i64("n", 1234i64), arg_str("g", "false")])? == "1234"
+    assert format_mf2(en, r#"{$s :bytes base=$b decimals=$d}"#, [arg_u64("s", 1048576u64), arg_str("b", "binary"), arg_i64("d", 2i64)])? == "1.00\u{00A0}MiB"
+    assert format_mf2(en, r#"{$p :percent minFractionDigits=0 maxFractionDigits=2}"#, [arg_decimal("p", decimal.Decimal.parse("12.5")?)])? == "12.5%"
+    assert format_mf2(en, r#"{$r :percent input=ratio}"#, [arg_decimal("r", decimal.Decimal.parse("0.78")?)])? == "78%"
+    assert format_mf2(en, r#"{$r :percent input=ratio}"#, [arg_decimal("r", decimal.Decimal.parse("0.785")?)])? == "78.5%"
+    assert format_mf2(en, r#"{$c :currency code=USD minFractionDigits=0 maxFractionDigits=2}"#, [arg_decimal("c", decimal.Decimal.parse("19.99")?)])? == "$19.99"
+    assert format_mf2(en, r#"{$c :currency code=USD minFractionDigits=0 maxFractionDigits=2}"#, [arg_decimal("c", decimal.Decimal.parse("19.00")?)])? == "$19"
+
+    // LDML Part 9 syntax strictness, quoted keys (|one|, |*| vs *), and literal auto-dispatch.
+    assert format_message(en, "{42 :number}", [])? == "42"
+    assert format_mf2(en, r#".input {$n :number} .match $n |one| {{ONE}} * {{OTHER}}"#, [arg_i64("n", 1i64)])? == "ONE"
+    assert format_mf2(en, r#".match $x |*| {{star}} * {{any}}"#, [arg_str("x", "*")])? == "star"
+    assert format_mf2(en, r#".match $x |*| {{star}} * {{any}}"#, [arg_str("x", "z")])? == "any"
+    for bad in [
+        r#"{$x :currency code=USD code=EUR}"#,
+        r#"{#link href=$a href=$b}x{/link}"#,
+        r#".match $x |one| {{a}} one {{b}} * {{c}}"#,
+        r#".match $a $b *foo {{x}} * * {{y}}"#,
+        r#".match $a$b * * {{y}}"#,
+        r#".match$x * {{y}}"#,
+        r#".local$x = {1} {{y}}"#,
+        r#"{$x :currency code=|USD|display=|code|}"#,
+        r#"{#link href=|https://a.com|target=|_blank|}x{/link}"#,
+        r#"{$x:number}"#,
+        r#"{42:number}"#,
+        r#"{|hello|:string}"#,
+    ] {
+        assert (try validate_template(bad)).is_err()
+    }
+
+    // HTML security: target=_blank ALWAYS enforces noopener noreferrer (even with custom rel or reversed order), and attrs deduplicate.
+    let rel1 = format_mf2_html(en, r#"{#link href=$u target=_blank rel=external}Go{/link}"#, [arg_str("u", "https://example.com")])?
+    assert rel1.as_str() == "<a href=\"https://example.com\" target=\"_blank\" rel=\"external noopener noreferrer\">Go</a>"
+    let rel2 = format_mf2_html(en, r#"{#link rel=noopener-fake target=_blank href=$u}Go{/link}"#, [arg_str("u", "https://example.com")])?
+    assert rel2.as_str() == "<a href=\"https://example.com\" target=\"_blank\" rel=\"noopener-fake noopener noreferrer\">Go</a>"
+    let dup_html = parts_to_html([
+        MessagePart.OpenTag {
+            name: "link"
+            attrs: [TagAttr { name: "href", value: "https://good.example" }, TagAttr { name: "href", value: "https://evil.example" }]
+        },
+        MessagePart.Text("go"),
+        MessagePart.CloseTag { name: "link" },
+    ])
+    assert dup_html.as_str() == "<a href=\"https://good.example\">go</a>"
+
+    // JSON edge cases: trailing newline, UTF-16 surrogates, exact depth boundary (15 ok, 16 rejected).
+    let cat_nl = Catalog.from_json(en, en, "{\"a\": \"ok\"}\n  ")?
+    assert cat_nl.format(en, "a", [])? == "ok"
+    let cat_sur = Catalog.from_json(en, en, r#"{"\uD83D\uDE80": "go \uD83D\uDE80"}"#)?
+    assert cat_sur.format(en, "🚀", [])? == "go 🚀"
+    let open15 = std.text.repeat("{\"a\":", 15u64)
+    let close15 = std.text.repeat("}", 15u64)
+    assert (try Catalog.from_json(en, en, "${open15}{}${close15}")).is_ok()
+    let open16 = std.text.repeat("{\"a\":", 16u64)
+    let close16 = std.text.repeat("}", 16u64)
+    assert (try Catalog.from_json(en, en, "${open16}{}${close16}")).is_err()
+
+    // Multi-selector MF2 MissingPluralBranch, shadowing detection, .local alias chains, select=exact, and ICU1 typed untranslated check.
+    let audit_pl = CatalogAudit.new(AuditOptions { check_plural_branches: true, ..AuditOptions.default() })
+    let c_multi = Catalog.new(en)
+    c_multi.add_locale(en, [("m", r#".input {$g :string} .input {$n :number} .match $g $n female one {{1}} female * {{n}} * one {{1}} * * {{n}}"#)])
+    c_multi.add_locale(pl, [("m", r#".input {$g :string} .input {$n :number} .match $g $n female one {{1}} female * {{n}} * one {{1}} * few {{2}} * many {{5}} * * {{n}}"#)])
+    assert !audit_pl.verify(c_multi).is_clean()
+
+    let c_chain = Catalog.new(en)
+    c_chain.add_locale(en, [("c", r#".input {$x :number} .local $b = {$x} .match $b one {{1}} * {{n}}"#)])
+    c_chain.add_locale(pl, [("c", r#".input {$x :number} .local $b = {$x} .match $b 0 {{0}} * {{n}}"#)])
+    assert !audit_pl.verify(c_chain).is_clean()
+
+    let c_exact = Catalog.new(en)
+    c_exact.add_locale(en, [("e", r#".input {$n :number select=exact} .match $n 0 {{zero}} * {{other}}"#)])
+    c_exact.add_locale(pl, [("e", r#".input {$n :number select=exact} .match $n 0 {{zero}} * {{inne}}"#)])
+    audit_pl.assert_clean(c_exact)
+
+    let c_untr = Catalog.new(en)
+    c_untr.add_locale(en, [("p", "{price, currency, USD}"), ("b", "{size, bytes}")])
+    c_untr.add_locale(de, [("p", "{price, currency, USD}"), ("b", "{size, bytes}")])
+    CatalogAudit.new(AuditOptions { check_untranslated: true, ..AuditOptions.default() }).assert_clean(c_untr)
+}
+
+test "MF2 strict lowercase plural keys, compact and percent ratio operands, and numeric audit parity" {
+    let en = Locale.parse("en-US")?
+    let fr = Locale.parse("fr-FR")?; let es = Locale.parse("es-ES")?
+    let it = Locale.parse("it-IT")?; let pt_br = Locale.parse("pt-BR")?; let pl = Locale.parse("pl")?
+
+    // LDML Part 9: plural category keys are strictly lowercase; uppercase ONE/Few never match.
+    assert format_mf2(en, r#".input {$n :number} .match $n ONE {{upper}} * {{fallback}}"#, [arg_i64("n", 1i64)])? == "fallback"
+    assert format_mf2(pl, r#".input {$n :number} .match $n Few {{upper}} * {{fallback}}"#, [arg_i64("n", 2i64)])? == "fallback"
+    let audit_pl = CatalogAudit.new(AuditOptions { check_plural_branches: true, ..AuditOptions.default() })
+    let c_upper = Catalog.new(en)
+    c_upper.add_locale(en, [("u", r#".input {$n :number} .match $n ONE {{1}} * {{n}}"#)])
+    assert !audit_pl.verify(c_upper).is_clean()
+
+    // Audit numeric selector classification matches runtime (:percent flagged unless select=exact).
+    let c_pct = Catalog.new(en)
+    c_pct.add_locale(en, [("p", r#".input {$r :percent input=ratio} .match $r one {{1%}} * {{{$r}}}"#)])
+    c_pct.add_locale(pl, [("p", r#".input {$r :percent input=ratio} .match $r 0 {{0%}} * {{{$r}}}"#)])
+    assert !audit_pl.verify(c_pct).is_clean()
+
+    // :compact and :number style=compact compute exact compact (scaled, c) operands with tier promotion.
+    let fr_compact = r#".input {$n :compact} .match $n 1 {{exact-one}} one {{{$n} fichier}} many {{{$n} de fichiers}} * {{{$n} fichiers}}"#
+    assert format_mf2(fr, fr_compact, [arg_i64("n", 1_200_000i64)])? == "1,2\u{00A0}M de fichiers"
+    assert format_mf2(fr, fr_compact, [arg_i64("n", 1_000_000i64)])? == "1\u{00A0}M de fichiers"
+    assert format_mf2(fr, fr_compact, [arg_i64("n", 999_960i64)])? == "1\u{00A0}M de fichiers"
+    assert format_mf2(fr, fr_compact, [arg_i64("n", 1_000i64)])? == "1\u{00A0}k fichiers"
+    assert format_mf2(fr, fr_compact, [arg_i64("n", 1i64)])? == "exact-one"
+
+    let style_compact = r#".input {$n :number style=compact} .match $n one {{one: {$n}}} many {{many: {$n}}} * {{other: {$n}}}"#
+    assert format_mf2(es, style_compact, [arg_i64("n", 1_200_000i64)])? == "many: 1,2\u{00A0}M"
+    assert format_mf2(it, style_compact, [arg_i64("n", 1_200_000i64)])? == "many: 1,2\u{00A0}Mln"
+    assert format_mf2(it, style_compact, [arg_decimal("n", decimal.Decimal.parse("999999.96")?)])? == "many: 1\u{00A0}Mln"
+    assert format_mf2(pt_br, style_compact, [arg_i64("n", 1_200_000i64)])? == "many: 1,2\u{00A0}mi"
+    assert format_mf2(en, style_compact, [arg_decimal("n", decimal.Decimal.parse("1.00")?)])? == "one: 1"
+    assert format_mf2(en, style_compact, [arg_i64("n", 1_000i64)])? == "other: 1K"
+
+    // :percent input=ratio scales by 100 before exact key and CLDR plural operand extraction.
+    let pct_tpl = r#".input {$r :percent input=ratio} .match $r one {{{$r} point}} * {{{$r} points}}"#
+    assert format_mf2(en, pct_tpl, [arg_decimal("r", decimal.Decimal.parse("0.01")?)])? == "1% point"
+    assert format_mf2(en, pct_tpl, [arg_decimal("r", decimal.Decimal.parse("0.010")?)])? == "1.0% points"
+    assert format_mf2(en, pct_tpl, [arg_decimal("r", decimal.Decimal.parse("0.02")?)])? == "2% points"
+    assert format_mf2(en, r#".input {$r :percent input=ratio maxFractionDigits=0} .match $r 1 {{exact-1}} * {{other}}"#, [arg_decimal("r", decimal.Decimal.parse("0.0099")?)])? == "exact-1"
+    assert format_mf2(en, r#".input {$r :percent input=ratio minFractionDigits=2} .match $r one {{{$r} pt}} * {{{$r} pts}}"#, [arg_decimal("r", decimal.Decimal.parse("0.01")?)])? == "1.00% pts"
+    let pl_pct = r#".input {$r :percent input=ratio} .match $r one {{one}} few {{few}} many {{many}} * {{other}}"#
+    assert format_mf2(pl, pl_pct, [arg_decimal("r", decimal.Decimal.parse("0.01")?)])? == "one"
+    assert format_mf2(pl, pl_pct, [arg_decimal("r", decimal.Decimal.parse("0.02")?)])? == "few"
+    assert format_mf2(pl, pl_pct, [arg_decimal("r", decimal.Decimal.parse("0.05")?)])? == "many"
+}

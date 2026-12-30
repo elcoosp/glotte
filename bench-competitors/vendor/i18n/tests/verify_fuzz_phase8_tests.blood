@@ -1,0 +1,187 @@
+/// Phase 8 `@budget(max_heap_allocs: 0)` zero-allocation guards for static locale
+/// dispatch and direct generated-message rendering, plus `@tag("fuzz")` VM tape fuzzers
+/// for ARB, OASIS XLIFF 2.0, and GNU Gettext `.po` parsers/exporters.
+namespace i18n
+
+// ---------------------------------------------------------------------------
+// Phase 8 Zero-Allocation `@budget` Guards
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_phase8_static_codegen_hotpath(
+    de_at: Locale,
+    zh_cn: Locale,
+    zh_tw: Locale,
+    pt: Locale,
+    sr_latn: Locale,
+    pl: Locale,
+    mut buf: std.bytes.Bytes,
+) -> u64 {
+    let tags = ["en-US", "de-DE", "pt-BR", "zh-Hans", "zh-Hant", "sr-Cyrl", "pl-PL"]
+    let acc = 0u64
+    if resolve_static_locale(de_at, tags, 0u64) == 1u64 { acc = acc + 1u64 }
+    if resolve_static_locale(zh_cn, tags, 0u64) == 3u64 { acc = acc + 2u64 }
+    if resolve_static_locale(zh_tw, tags, 0u64) == 4u64 { acc = acc + 4u64 }
+    if resolve_static_locale(pt, tags, 0u64) == 2u64 { acc = acc + 8u64 }
+    if resolve_static_locale(sr_latn, tags, 0u64) == 0u64 { acc = acc + 16u64 }
+
+    // Mirror exact zero-boxing code emitted by `i18n.gen` for a Polish 4-form plural HTML key.
+    let pl_idx = resolve_static_locale(pl, tags, 0u64)
+    if pl_idx == 6u64 {
+        buf.clear()
+        match plural_cardinal_i64(pl, 5i64) {
+            .One => {
+                buf.push_str("Zapisano <strong>")
+                format_i64_into(pl, 5i64, mut buf)
+                buf.push_str(" plik</strong>")
+            }
+            .Few => {
+                buf.push_str("Zapisano <strong>")
+                format_i64_into(pl, 5i64, mut buf)
+                buf.push_str(" pliki</strong>")
+            }
+            .Many => {
+                buf.push_str("Zapisano <strong>")
+                format_i64_into(pl, 5i64, mut buf)
+                buf.push_str(" plików</strong>")
+            }
+            _ => {
+                buf.push_str("Zapisano <strong>")
+                format_i64_into(pl, 5i64, mut buf)
+                buf.push_str(" pliku</strong>")
+            }
+        }
+        acc = acc + buf.len()
+    }
+    acc
+}
+
+test "Phase 8 static locale dispatch and generated plural HTML hot path run with zero heap allocs" {
+    let de_at = Locale.parse("de-AT")?
+    let zh_cn = Locale.parse("zh-CN")?
+    let zh_tw = Locale.parse("zh-TW")?
+    let pt = Locale.parse("pt")?
+    let sr_latn = Locale.parse("sr-Latn")?
+    let pl = Locale.parse("pl-PL")?
+    let buf = std.bytes.Bytes.with_capacity(128u64)
+
+    let res = budget_phase8_static_codegen_hotpath(de_at, zh_cn, zh_tw, pt, sr_latn, pl, mut buf)
+    assert res > 31u64
+    assert (try buf.to_str()).ok() == .Some("Zapisano <strong>5 plików</strong>")
+}
+
+// ---------------------------------------------------------------------------
+// Phase 8 Coverage-Guided VM Fuzz Targets (`@tag("fuzz")`)
+// ---------------------------------------------------------------------------
+
+priv fn fuzz_arb_payload(mut t: std.Tape) -> str {
+    let tokens = [
+        "{", "}", "[", "]", ":", ",", "\"", "@", "@@", "locale", "en-US", "de_DE", "bad!!",
+        "description", "context", "placeholders", "type", "int", "str", "Decimal", "Date",
+        "Unit", "bogus", "example", "format", "k1", "k2", "@k1", "@ghost", "Hello {name}",
+        "{count, plural, one {# a} other {# b}}", "\\\"", "\\n", "null", "true", "123", " ",
+    ]
+    let n = t.uint_span(0u64, 24u64)
+    let b = std.text.Builder.with_capacity(128u64)
+    let i = 0u64
+    while i < n {
+        b.push_str(tokens[t.pick(tokens.len())])
+        i = i + 1u64
+    }
+    b.finish()
+}
+
+priv fn fuzz_xliff_payload(mut t: std.Tape) -> str {
+    let tokens = [
+        "<?xml version=\"1.0\"?>", "<!DOCTYPE a>", "<!ENTITY x \"y\">", "<!-- c -->", "<!-- -- -->",
+        "<![CDATA[", "]]>", "<xliff", "</xliff>", "version=\"2.0\"", "version=\"1.2\"",
+        "srcLang=\"en\"", "trgLang=\"de\"", "<file id=\"f\">", "</file>", "<group id=\"g\">",
+        "</group>", "<unit id=\"u\">", "<unit id=\"\">", "</unit>", "<notes>", "</notes>",
+        "<note>", "</note>", "<segment>", "</segment>", "<source>", "</source>", "<target>",
+        "</target>", "<ph equiv=\"{$$x}\"/>", "&amp;", "&lt;", "&gt;", "&quot;", "&apos;",
+        "&bad;", "&#65;", "&#0;", "&#xD800;", "&#x1F600;", "&#999999999;", " ", ">", "/>", "text",
+    ]
+    let n = t.uint_span(0u64, 24u64)
+    let b = std.text.Builder.with_capacity(160u64)
+    let i = 0u64
+    while i < n {
+        b.push_str(tokens[t.pick(tokens.len())])
+        i = i + 1u64
+    }
+    b.finish()
+}
+
+priv fn fuzz_po_payload(mut t: std.Tape) -> str {
+    let tokens = [
+        "# comment\n", "#. extracted\n", "#, fuzzy\n", "#: file:1\n", "#~ old\n",
+        "msgctxt ", "msgid ", "msgid_plural ", "msgstr ", "msgstr[0] ", "msgstr[1] ",
+        "msgstr[2] ", "msgstr[3] ", "msgstr[9] ", "\"\"", "\"a\"", "\"{n} file\"",
+        "\"%d files\"", "\"{#bold}{$$n}{/bold}\"", "\"line\\n\\t\\\"\\\\\"", "\"\\x41\\101\"",
+        "\"\\xFF\"", "\"\\z\"", "\"Language: pl\\nContent-Type: text/plain; charset=UTF-8\\n\"",
+        "\"Content-Type: text/plain; charset=latin1\\n\"", "\n", "\r\n", "bogus ", " ",
+    ]
+    let n = t.uint_span(0u64, 24u64)
+    let b = std.text.Builder.with_capacity(160u64)
+    let i = 0u64
+    while i < n {
+        b.push_str(tokens[t.pick(tokens.len())])
+        i = i + 1u64
+    }
+    b.finish()
+}
+
+@tag("fuzz")
+test "fuzz ARB Catalog.from_arb, parse_arb_locale, to_arb, and CatalogAudit never trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let en = fuzz_loc("en-US")
+    let payload = fuzz_arb_payload(mut t)
+    assert payload.len() <= MAX_TMS_CATALOG_LEN
+    let _ = try Catalog.parse_arb_locale(payload)
+    if (try Catalog.from_arb(en, en, payload)).ok() is .Some(cat) {
+        assert cat.map_capacity_bytes() <= MAX_CATALOG_MAP_BYTES
+        let exported = cat.to_arb(en)
+        let eb: [u8] = exported
+        assert (try std.bytes.validate_utf8(eb)).is_ok()
+        let reparsed = try Catalog.from_arb(en, en, exported)
+        assert reparsed.is_ok()
+        let _ = CatalogAudit.default().verify(cat)
+    }
+}
+
+@tag("fuzz")
+test "fuzz XLIFF 2.0 Catalog.from_xliff and to_xliff resist XXE/malformed XML and never trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let payload = fuzz_xliff_payload(mut t)
+    assert payload.len() <= MAX_TMS_CATALOG_LEN
+    if (try Catalog.from_xliff(payload)).ok() is .Some(cat) {
+        assert cat.map_capacity_bytes() <= MAX_CATALOG_MAP_BYTES
+        let de = fuzz_loc("de-DE")
+        let exported = cat.to_xliff(de)
+        let eb: [u8] = exported
+        assert (try std.bytes.validate_utf8(eb)).is_ok()
+        let reparsed = try Catalog.from_xliff(exported)
+        assert reparsed.is_ok()
+    }
+}
+
+@tag("fuzz")
+test "fuzz Gettext .po Catalog.from_po, merge_po_with, and to_po never trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let locs = ["en-US", "de-DE", "pl-PL", "ru-RU", "ar-SA", "ja-JP"]
+    let loc = fuzz_loc(locs[t.pick(locs.len())])
+    let payload = fuzz_po_payload(mut t)
+    assert payload.len() <= MAX_TMS_CATALOG_LEN
+    let opts = PoOptions {
+        include_fuzzy: t.pick(2u64) == 0u64
+        context_separator: "."
+    }
+    let cat = Catalog.new(loc)
+    if (try cat.merge_po_with(loc, payload, opts)).is_ok() {
+        assert cat.map_capacity_bytes() <= MAX_CATALOG_MAP_BYTES
+        let exported = cat.to_po(loc)
+        let eb: [u8] = exported
+        assert (try std.bytes.validate_utf8(eb)).is_ok()
+        let reparsed = try Catalog.from_po(loc, loc, exported)
+        assert reparsed.is_ok()
+    }
+}

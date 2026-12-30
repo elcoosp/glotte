@@ -1,0 +1,293 @@
+/// Translation catalog hardened with `std.SecureMap` (`with_key` + `capacity_bytes` budgeting),
+/// script-safe BCP 47 fallback resolution, structured `MessagePart` and XSS-safe `html.Html`
+/// formatting, and atomic bounded nested-JSON loading (`std.json.Cursor`).
+namespace i18n
+
+/// Deterministic 128-bit SipHash key for `caps: []` default catalogs (`"blood-i18n-v030!"`).
+priv const DEFAULT_CATALOG_SIP_KEY_BYTES: [u8; 16] = [
+    0x62u8, 0x6Cu8, 0x6Fu8, 0x6Fu8, 0x64u8, 0x2Du8, 0x69u8, 0x31u8,
+    0x38u8, 0x6Eu8, 0x2Du8, 0x76u8, 0x30u8, 0x33u8, 0x30u8, 0x21u8,
+]
+
+priv fn default_catalog_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes(DEFAULT_CATALOG_SIP_KEY_BYTES)
+}
+
+priv struct CatalogBundle {
+    locale: Locale
+    entries: std.SecureMap<str, u32>
+}
+
+priv struct StagedBundle {
+    entries: std.SecureMap<str, u32>
+    values: Vec<str>
+}
+
+priv fn staged_bundle_new(key: std.crypto.SipKey) -> StagedBundle {
+    StagedBundle {
+        entries: std.SecureMap.with_key<str, u32>(key)
+        values: []
+    }
+}
+
+priv fn staged_bundle_insert(mut sb: StagedBundle, move key: str, move val: str) {
+    if sb.entries.get_view_str(key) is .Some(idx) {
+        sb.values[idx.to_u64()] = move val
+        return
+    }
+    let idx = sb.values.len().to_u32()
+    sb.values.push(move val)
+    sb.entries.insert(move key, idx)
+}
+
+priv struct LocaleSlot {
+    locale: Locale
+    bundle_id: u32
+}
+
+priv fn locale_index_find(slots: [LocaleSlot], target: Locale) -> Option<u32> {
+    let lo = 0u64
+    let hi = slots.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match slots[mid].locale.cmp(target) {
+            .Equal => return .Some(slots[mid].bundle_id)
+            .Less => lo = mid + 1u64
+            .Greater => hi = mid
+        }
+    }
+    .None
+}
+
+priv fn locale_index_insert(mut slots: Vec<LocaleSlot>, move locale: Locale, bundle_id: u32) {
+    let lo = 0u64
+    let hi = slots.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match slots[mid].locale.cmp(locale) {
+            .Equal => { slots[mid].bundle_id = bundle_id; return }
+            .Less => lo = mid + 1u64
+            .Greater => hi = mid
+        }
+    }
+    slots.push(LocaleSlot { locale: move locale, bundle_id })
+    let k = slots.len() - 1u64
+    while k > lo {
+        slots.swap(k, k - 1u64)
+        k = k - 1u64
+    }
+}
+
+priv fn locale_index_bytes(count: u64) -> Option<u64> {
+    if count > std.u64.MAX / 96u64 { return .None }
+    .Some(count * 96u64)
+}
+
+/// Multi-locale message catalog backed by HashDoS-hardened `std.SecureMap` with
+/// byte-level `capacity_bytes` budgeting and script-safe BCP 47 fallback resolution.
+pub struct Catalog {
+    priv base_locale: Locale
+    priv sip_key: std.crypto.SipKey
+    priv max_map_bytes: u64
+    priv locale_index: Vec<LocaleSlot>
+    priv bundles: Vec<CatalogBundle>
+    priv templates: Vec<str>
+    priv metadata_store: Option<std.SecureMap<str, u32>>
+    priv metadata_values: Vec<str>
+}
+
+/// Creates a new empty `Catalog` anchored at `base_locale` using the deterministic
+/// pure-Blood default SipHash key (`caps: []`) and `MAX_CATALOG_MAP_BYTES` budget.
+pub fn Catalog.new(base_locale: Locale) -> Catalog {
+    Catalog.with_budget(base_locale, default_catalog_sip_key(), MAX_CATALOG_MAP_BYTES)
+}
+
+/// Creates a new empty `Catalog` keyed with caller-supplied `key` (e.g. `std.crypto.SipKey.random()`
+/// in network servers accepting untrusted tenant translation bundles).
+pub fn Catalog.with_sip_key(base_locale: Locale, key: std.crypto.SipKey) -> Catalog {
+    Catalog.with_budget(base_locale, key, MAX_CATALOG_MAP_BYTES)
+}
+
+/// Creates a new empty `Catalog` keyed with `key` and enforcing an explicit `max_map_bytes`
+/// ceiling on combined `std.SecureMap.capacity_bytes` backing tables.
+pub fn Catalog.with_budget(
+    base_locale: Locale,
+    key: std.crypto.SipKey,
+    max_map_bytes: u64,
+) -> Catalog {
+    let c = Catalog {
+        base_locale: base_locale.clone()
+        sip_key: key
+        max_map_bytes
+        locale_index: []
+        bundles: []
+        templates: []
+        metadata_store: .None
+        metadata_values: []
+    }
+    let _ = ensure_locale_bucket(mut c, base_locale)
+    c
+}
+
+/// Creates a new `Catalog` anchored at `base` and loads nested JSON translations for `locale`
+/// (flattening nested objects with `.` separators, e.g. `{"nav": {"home": "Home"}}` -> `"nav.home"`).
+pub fn Catalog.from_json(base: Locale, locale: Locale, json_str: str) -> Catalog fails { Error } {
+    Catalog.from_json_with_sip_key(base, locale, json_str, default_catalog_sip_key())?
+}
+
+/// Creates a SipHash-keyed `Catalog` anchored at `base` and loads nested JSON translations for `locale`.
+pub fn Catalog.from_json_with_sip_key(
+    base: Locale,
+    locale: Locale,
+    json_str: str,
+    key: std.crypto.SipKey,
+) -> Catalog fails { Error } {
+    let cat = Catalog.with_sip_key(base, key)
+    cat.merge_json(locale, json_str)?
+    cat
+}
+
+/// Returns the logical `std.SecureMap` backing-table byte footprint across all bundles in `c`.
+pub fn Catalog.map_capacity_bytes(c: Catalog) -> u64 {
+    let total = locale_index_bytes(c.locale_index.len()) ?? std.u64.MAX
+    let i = 0u64
+    while i < c.bundles.len() {
+        let b_bytes = std.SecureMap.capacity_bytes<str, u32>(c.bundles[i].entries.len()) ?? std.u64.MAX
+        total = total.saturating_add(b_bytes)
+        i = i + 1u64
+    }
+    if c.metadata_store is .Some(ms) {
+        let m_bytes = std.SecureMap.capacity_bytes<str, u32>(ms.len()) ?? std.u64.MAX
+        total = total.saturating_add(m_bytes)
+    }
+    total
+}
+
+/// Parses a bounded UTF-8 JSON object (`<= MAX_JSON_CATALOG_LEN` bytes, `<= MAX_JSON_CATALOG_DEPTH`
+/// nesting levels, `<= MAX_JSON_CATALOG_KEYS` flattened keys, and `<= max_map_bytes` backing
+/// `SecureMap` bytes) using zero-DOM `std.json.Cursor` and atomically merges all entries into `locale`.
+///
+/// ```blood
+/// let en = i18n.Locale.parse("en-US")?
+/// let cat = i18n.Catalog.from_json(en, en, r#"{"greeting":"Hello {$name}"}"#)?
+/// ```
+pub fn Catalog.merge_json(mut c: Catalog, locale: Locale, json_str: str) -> () fails { Error } {
+    if json_str.len() > MAX_JSON_CATALOG_LEN {
+        fail Error.InputTooLong { len: json_str.len(), limit: MAX_JSON_CATALOG_LEN }
+    }
+    let raw: [u8] = json_str
+    let cur = std.json.Cursor.new(raw)
+    let root_kind = match (try cur.kind()) { .Ok(k) => k, .Err(b) => fail json_err(b) }
+    if root_kind != .Object {
+        fail Error.InvalidJson { at: cur.offset(), detail: "expected top-level JSON object" }
+    }
+
+    let budget = prepare_merge_budget(c, locale)?
+    let staged = staged_bundle_new(c.sip_key)
+    let state = FlattenState { parsed_count: 0u64, new_distinct: 0u64, key_bytes: 0u64 }
+    let existing_id = catalog_bundle_id(c, locale)
+    flatten_json_object(mut cur, "", 0u64, budget, c, existing_id, mut staged, mut state)?
+
+    if !cur.at_end() {
+        fail Error.InvalidJson { at: cur.offset(), detail: "unexpected trailing content after JSON object" }
+    }
+
+    merge_staged_bundle(mut c, locale, move staged)
+    ()
+}
+
+/// Returns the catalog's authoritative base locale.
+pub fn Catalog.base(c: Catalog) -> Locale {
+    c.base_locale.clone()
+}
+
+/// Inserts or updates a single `(key, template)` translation for `locale`.
+pub fn Catalog.insert(mut c: Catalog, locale: Locale, key: str, template: str) {
+    let bid = ensure_locale_bucket(mut c, locale)
+    catalog_put_in_bundle(mut c, bid, key.clone(), template.clone())
+}
+
+/// Bulk-inserts `(key, template)` pairs for `locale`.
+pub fn Catalog.add_locale(mut c: Catalog, locale: Locale, entries: [(str, str)]) {
+    let bid = ensure_locale_bucket(mut c, locale)
+    let i = 0u64
+    while i < entries.len() {
+        let pair = entries[i]
+        catalog_put_in_bundle(mut c, bid, pair.0.clone(), pair.1.clone())
+        i = i + 1u64
+    }
+}
+
+/// Returns all registered locales in registration order.
+pub fn Catalog.locales(c: Catalog) -> Vec<Locale> {
+    let out = Vec.with_capacity<Locale>(c.bundles.len())
+    let i = 0u64
+    while i < c.bundles.len() {
+        out.push(c.bundles[i].locale.clone())
+        i = i + 1u64
+    }
+    out
+}
+
+/// Looks up the template for `key` by walking script-compatible entries of
+/// `locale.fallback_chain()`, likely-subtag affinity when `locale` omits script or region
+/// (e.g. `pt` -> `pt-BR`, `zh` -> `zh-Hans`, `zh-Hant` -> `zh-Hant-TW`, never crossing
+/// incompatible scripts), and finally `base_locale.fallback_chain()`.
+pub fn Catalog.lookup(c: Catalog, locale: Locale, key: str) -> Option<view str> {
+    let candidates = build_lookup_locales(locale, c.base_locale)
+    let i = 0u64
+    while i < candidates.len() {
+        if locale_index_find(c.locale_index.view_of(), candidates[i]) is .Some(bid) {
+            if c.bundles[bid.to_u64()].entries.get_view_str(key) is .Some(tid) {
+                return .Some(c.templates[tid.to_u64()])
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Looks up and formats `key` for `locale` with `args`. Fails with `Error.MissingKey`
+/// if absent or `Error.InvalidTemplate` if malformed.
+pub fn Catalog.format(
+    c: Catalog,
+    locale: Locale,
+    key: str,
+    args: [ArgEntry],
+) -> str fails { Error } {
+    let .Some(tpl) = c.lookup(locale, key) else {
+        fail Error.MissingKey { locale: locale.to_bcp47(), key: key.clone() }
+    }
+    format_message(locale, tpl.to_owned(), args)?
+}
+
+/// Looks up and formats `key` into structured `MessagePart` segments (preserving MF2 inline markup).
+pub fn Catalog.format_parts(
+    c: Catalog,
+    locale: Locale,
+    key: str,
+    args: [ArgEntry],
+) -> Vec<MessagePart> fails { Error } {
+    let .Some(tpl) = c.lookup(locale, key) else {
+        fail Error.MissingKey { locale: locale.to_bcp47(), key: key.clone() }
+    }
+    format_message_parts(locale, tpl.to_owned(), args)?
+}
+
+/// Looks up and formats `key` into XSS-safe sealed `html.Html`.
+pub fn Catalog.format_html(
+    c: Catalog,
+    locale: Locale,
+    key: str,
+    args: [ArgEntry],
+) -> html.Html fails { Error } {
+    let .Some(tpl) = c.lookup(locale, key) else {
+        fail Error.MissingKey { locale: locale.to_bcp47(), key: key.clone() }
+    }
+    format_message_html(locale, tpl.to_owned(), args)?
+}
+
+/// Fail-soft formatter for UI rendering: returns `key` if missing or malformed.
+pub fn Catalog.format_or_key(c: Catalog, locale: Locale, key: str, args: [ArgEntry]) -> str {
+    (try c.format(locale, key, args)).ok() ?? key.clone()
+}

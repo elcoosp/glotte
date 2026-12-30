@@ -1,0 +1,205 @@
+/// Pluralized Unicode CLDR v48 compact notation (`format_compact[_into]`,
+/// `format_compact_decimal[_into]`, `format_compact_with_provider`) with shared single-pass
+/// tier scaling and boundary promotion (`999.96 -> 1K`, preventing `"1,000K"`).
+namespace i18n
+
+@derive(Copy)
+priv struct CompactScaled {
+    scaled: decimal.Decimal
+    max_dp: u8
+    exp: u8
+}
+
+priv struct CompactResolved {
+    scaled: decimal.Decimal
+    exact: decimal.Decimal
+    max_dp: u8
+    exp_c: u32
+    suffix: str
+}
+
+/// Shared single-pass compact tier selector & boundary-promotion engine used by both
+/// baked CLDR tables (`resolve_compact_decimal`) and zero-copy `.bdat` packs (`BlobProvider`).
+priv fn compact_scale_decimal(exps: [u8; 8], tier_count: u64, value: decimal.Decimal) -> CompactScaled {
+    let neg = value.is_negative()
+    let mag = value.abs()
+
+    let chosen_idx: Option<u64> = .None
+    let idx = 0u64
+    while idx < tier_count {
+        if mag.ge(decimal.Decimal.from_u64(exp10_u64(exps[idx]))) {
+            chosen_idx = .Some(idx)
+            break
+        }
+        idx = idx + 1u64
+    }
+
+    if chosen_idx.is_none() && tier_count > 0u64 {
+        let last_idx = tier_count - 1u64
+        let rounded_plain = if mag.scale() > 1u8 {
+            (try mag.round_dp_with(1u8, .HalfEven)).ok() ?? mag
+        } else {
+            mag
+        }
+        if rounded_plain.ge(decimal.Decimal.from_u64(exp10_u64(exps[last_idx]))) {
+            chosen_idx = .Some(last_idx)
+        }
+    }
+
+    let .Some(mut_idx) = chosen_idx else {
+        let rounded = if value.scale() > 1u8 {
+            (try value.round_dp_with(1u8, .HalfEven)).ok() ?? value
+        } else {
+            value
+        }
+        return CompactScaled { scaled: rounded.normalize(), max_dp: 1u8, exp: 0u8 }
+    }
+
+    let tier_idx = mut_idx
+    let scaled = decimal.Decimal.ZERO
+    let chosen_dp = 0u8
+    loop {
+        let divisor = exp10_u64(exps[tier_idx])
+        let div_dec = decimal.Decimal.from_u64(divisor)
+        let dp: u8 = if mag.lt(decimal.Decimal.from_u64(divisor * 100u64)) { 1u8 } else { 0u8 }
+        let candidate = (try mag.div_rounded(div_dec, dp, .HalfEven)).ok() ?? mag
+        if tier_idx > 0u64 {
+            let ratio = exp10_u64(exps[tier_idx - 1u64]) / divisor
+            if candidate.ge(decimal.Decimal.from_u64(ratio)) {
+                tier_idx = tier_idx - 1u64
+                continue
+            }
+        }
+        scaled = candidate
+        chosen_dp = dp
+        break ()
+    }
+
+    let signed_scaled = if neg && !scaled.is_zero() { scaled.neg() } else { scaled }
+    CompactScaled { scaled: signed_scaled.normalize(), max_dp: chosen_dp, exp: exps[tier_idx] }
+}
+
+priv fn resolve_compact_decimal(locale: Locale, value: decimal.Decimal) -> CompactResolved {
+    let (r_start, r_end) = compact_range_for_locale(locale)
+    let exps = [0u8; 8]
+    let tier_count = cldr_compact_exps_for(r_start, r_end, mut exps)
+    let sc = compact_scale_decimal(exps, tier_count, value)
+    if sc.exp == 0u8 {
+        return CompactResolved { scaled: sc.scaled, exact: sc.scaled, max_dp: sc.max_dp, exp_c: 0u32, suffix: "" }
+    }
+    let divisor = exp10_u64(sc.exp)
+    let exact = (try sc.scaled.checked_mul(decimal.Decimal.from_u64(divisor))).ok() ?? value
+    let cat = plural_cardinal(locale, PluralOperands.from_decimal(sc.scaled))
+    let suffix = cldr_compact_suffix_at(r_start, r_end, sc.exp, cat)
+    CompactResolved { scaled: sc.scaled, exact, max_dp: sc.max_dp, exp_c: sc.exp.to_u32(), suffix }
+}
+
+/// Zero-allocation buffer writer for a signed integer in pluralized CLDR compact notation.
+pub fn format_compact_into(locale: Locale, value: i64, mut out: std.bytes.Bytes) {
+    format_compact_decimal_into(locale, decimal.Decimal.from_i64(value), mut out)
+}
+
+/// Formats a signed integer in pluralized CLDR compact notation
+/// (`1.2K`, `1,2\u{00A0}Mio.`, `1.2万`, `3\u{00A0}آلاف`, `1.2\u{00A0}ألف`).
+pub fn format_compact(locale: Locale, value: i64) -> str {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    format_compact_into(locale, value, mut out)
+    (try out.into_str()).ok() ?? ""
+}
+
+/// Zero-allocation buffer writer for pluralized CLDR compact notation when `out` has capacity.
+pub fn format_compact_decimal_into(locale: Locale, value: decimal.Decimal, mut out: std.bytes.Bytes) {
+    let syms = number_symbols(locale)
+    let c = resolve_compact_decimal(locale, value)
+    let opts = NumberOptions { min_fraction_digits: 0u8, max_fraction_digits: c.max_dp, use_grouping: true, rounding: .HalfEven }
+    format_decimal_with_symbols_into(c.scaled, opts, syms, mut out)
+    out.push_str(c.suffix)
+}
+
+/// Formats an exact `decimal.Decimal` in pluralized CLDR compact notation with single-pass
+/// rounding and automatic tier promotion (preventing double-rounding and `"1,000K"`).
+pub fn format_compact_decimal(locale: Locale, value: decimal.Decimal) -> str {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    format_compact_decimal_into(locale, value, mut out)
+    (try out.into_str()).ok() ?? ""
+}
+
+/// Formats a signed 64-bit integer in CLDR compact notation via the active `service DataProvider`.
+pub fn format_compact_with_provider(locale: Locale, value: i64) -> str needs { DataProvider } {
+    DataProvider.format_compact(locale, value)
+}
+
+priv fn compact_proxy_i64(value: decimal.Decimal) -> Option<i64> {
+    let trunc = (try value.to_i64_trunc()).ok()?
+    let trunc_dec = decimal.Decimal.from_i64(trunc)
+    let has_frac = value.cmp(trunc_dec) != .Equal
+    if !has_frac { return .Some(trunc) }
+    let mag = trunc.unsigned_abs()
+    if mag % 50u64 == 0u64 {
+        if value.is_negative() {
+            if trunc > std.i64.MIN { return .Some(trunc - 1i64) }
+        } else if trunc < std.i64.MAX {
+            return .Some(trunc + 1i64)
+        }
+    }
+    .Some(trunc)
+}
+
+priv fn format_compact_decimal_with_provider_into(
+    locale: Locale,
+    value: decimal.Decimal,
+    mut out: std.bytes.Bytes,
+) needs { DataProvider } {
+    if value.scale() == 0u8 {
+        if (try value.to_i64_trunc()).ok() is .Some(iv) {
+            out.push_str(DataProvider.format_compact(locale, iv))
+            return
+        }
+    }
+    let syms = DataProvider.number_symbols(locale)
+    let mag = value.abs()
+    let k1 = decimal.Decimal.from_u64(1_000u64)
+    let k10 = decimal.Decimal.from_u64(10_000u64)
+    if mag.lt(k1) {
+        let rounded = if value.scale() > 1u8 { (try value.round_dp_with(1u8, .HalfEven)).ok() ?? value } else { value }
+        if rounded.abs().ge(k1) {
+            let promoted: i64 = if rounded.is_negative() { -1_000i64 } else { 1_000i64 }
+            out.push_str(DataProvider.format_compact(locale, promoted))
+            return
+        }
+        let opts = NumberOptions { min_fraction_digits: 0u8, max_fraction_digits: 1u8, use_grouping: true, rounding: .HalfEven }
+        format_decimal_with_symbols_into(rounded.normalize(), opts, syms, mut out)
+        return
+    }
+    if mag.lt(k10) {
+        let probe_1k = DataProvider.format_compact(locale, 1_000i64)
+        let plain_1k = format_i64_with_provider(locale, 1_000i64)
+        if probe_1k == plain_1k {
+            // Locale's smallest compact tier is >= 10^4 (e.g. ja/zh/ko): keep fractional precision below 10^4.
+            let rounded = if value.scale() > 1u8 { (try value.round_dp_with(1u8, .HalfEven)).ok() ?? value } else { value }
+            if rounded.abs().ge(k10) {
+                let promoted: i64 = if rounded.is_negative() { -10_000i64 } else { 10_000i64 }
+                out.push_str(DataProvider.format_compact(locale, promoted))
+                return
+            }
+            let opts = NumberOptions { min_fraction_digits: 0u8, max_fraction_digits: 1u8, use_grouping: true, rounding: .HalfEven }
+            format_decimal_with_symbols_into(rounded.normalize(), opts, syms, mut out)
+            return
+        }
+    }
+    if compact_proxy_i64(value) is .Some(proxy) {
+        out.push_str(DataProvider.format_compact(locale, proxy))
+        return
+    }
+    // Magnitude exceeds i64 (e.g. >= 10^19): scale using locale tiers and DataProvider symbols/plurals.
+    let (r_start, r_end) = compact_range_for_locale(locale)
+    let exps = [0u8; 8]
+    let tier_count = cldr_compact_exps_for(r_start, r_end, mut exps)
+    let sc = compact_scale_decimal(exps, tier_count, value)
+    let opts = NumberOptions { min_fraction_digits: 0u8, max_fraction_digits: sc.max_dp, use_grouping: true, rounding: .HalfEven }
+    format_decimal_with_symbols_into(sc.scaled, opts, syms, mut out)
+    if sc.exp > 0u8 {
+        let cat = DataProvider.plural_cardinal(locale, PluralOperands.from_decimal(sc.scaled))
+        out.push_str(cldr_compact_suffix_at(r_start, r_end, sc.exp, cat))
+    }
+}

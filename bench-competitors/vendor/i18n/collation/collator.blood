@@ -1,0 +1,261 @@
+/// Pure-Blood Unicode Collation Algorithm (UTS #10) and CLDR 48.2 locale-aware
+/// `Collator` supporting primary/secondary/tertiary/quaternary strengths, numeric
+/// natural sort (`-u-kn-*`), case-first (`-u-kf-*`), punctuation ignoring (Shifted),
+/// CLDR language tailorings (`-u-co-*`), zero-alloc `sort_key_into`, `sort_strings`,
+/// and locale-aware `contains` search (`caps: []`, zero FFI).
+namespace i18n
+
+/// Comparison sensitivity level per UCA (UTS #10) / CLDR collation strength.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum CollationStrength {
+    /// Level 1: base letters only (ignores accents, case, and shifted punctuation).
+    Primary
+    /// Level 2: base letters + accents/diacritics (ignores case).
+    Secondary
+    /// Level 3: base letters + accents + case/width (UCA default).
+    Tertiary
+    /// Level 4: adds shifted variable punctuation tiebreaker weights.
+    Quaternary
+}
+
+/// Intended collation use mode (`Sort` for ordering, `Search` for accent/case-insensitive matching).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum CollationUsage {
+    /// Standard locale-aware lexicographic sorting.
+    Sort
+    /// Locale-aware string search (defaults to `Primary` strength when `strength` is `Tertiary`).
+    Search
+}
+
+/// Configuration options for `Collator.new` and `Collator.new_with_provider`.
+@derive(Copy, Eq, Show)
+pub struct CollatorOptions {
+    /// Comparison sensitivity (`Primary`, `Secondary`, `Tertiary`, `Quaternary`).
+    pub strength: CollationStrength = .Tertiary
+    /// When `true` (or locale `-u-kn-true`), compares decimal digit runs numerically (`"file2" < "file10"`).
+    pub numeric: bool = false
+    /// Case ordering preference (`Off`, `Upper`, `Lower`), honoring `-u-kf-*` when `Off`.
+    pub case_first: CaseFirst = .Off
+    /// When `true`, uses UCA Shifted variable weighting to ignore punctuation/spaces at Levels 1..3.
+    pub ignore_punctuation: bool = false
+    /// Sort vs Search usage mode.
+    pub usage: CollationUsage = .Sort
+}
+
+/// Returns the default `CollatorOptions` (`Tertiary`, `numeric: false`, `case_first: .Off`, `Sort`).
+pub fn CollatorOptions.default() -> CollatorOptions {
+    CollatorOptions {}
+}
+
+/// Returns search-optimized `CollatorOptions` (`usage: .Search`, `strength: .Primary`).
+pub fn CollatorOptions.search() -> CollatorOptions
+    ensures { r => r.usage == .Search && r.strength == .Primary }
+{
+    CollatorOptions { strength: .Primary, usage: .Search }
+}
+
+/// Returns numeric natural-sort `CollatorOptions` (`numeric: true`, `strength: .Tertiary`).
+pub fn CollatorOptions.numeric() -> CollatorOptions
+    ensures { r => r.numeric }
+{
+    CollatorOptions { numeric: true }
+}
+
+/// Pure-Blood UCA/CLDR locale-aware collator (`Copy`, zero heap allocations to construct).
+@derive(Copy, Eq, Show)
+pub struct Collator {
+    priv options: CollatorOptions
+    priv tailoring: CollationTailoring
+}
+
+priv fn collator_from_parts(locale: Locale, options: CollatorOptions, tailoring: CollationTailoring) -> Collator {
+    let eff_numeric = options.numeric || (locale.extensions.collation_numeric() ?? false)
+    let eff_cf: CaseFirst = if options.case_first != .Off {
+        options.case_first
+    } else {
+        match locale.extensions.case_first() {
+            .Some(cf) => cf
+            .None => tailoring.default_case_first
+        }
+    }
+    let eff_backwards: bool = match locale.extensions.collation_backwards() {
+        .Some(b) => b
+        .None => tailoring.backwards_secondary
+    }
+    let eff_strength: CollationStrength = if options.usage == .Search && options.strength == .Tertiary {
+        .Primary
+    } else {
+        options.strength
+    }
+    let eff_opts = CollatorOptions {
+        strength: eff_strength
+        numeric: eff_numeric
+        case_first: eff_cf
+        ignore_punctuation: options.ignore_punctuation
+        usage: options.usage
+    }
+    let eff_tailor = CollationTailoring {
+        id: tailoring.id
+        backwards_secondary: eff_backwards
+        default_case_first: eff_cf
+        reorder: tailoring.reorder
+    }
+    Collator { options: eff_opts, tailoring: eff_tailor }
+}
+
+/// Constructs a `Collator` for `locale` using baked CLDR 48.2 DUCET + language tailorings,
+/// honoring BCP 47 `-u-co-*`, `-u-kf-*`, `-u-kn-*`, and `-u-kb-*` locale extensions.
+///
+/// ```blood
+/// let sv = i18n.Locale.parse("sv-SE")?
+/// let coll = i18n.Collator.new(sv, i18n.CollatorOptions.default())
+/// assert coll.compare("z", "ä") == .Less
+/// ```
+pub fn Collator.new(locale: Locale, options: CollatorOptions) -> Collator {
+    let tailoring = baked_collation_tailoring(locale)
+    collator_from_parts(locale, options, tailoring)
+}
+
+/// Constructs a `Collator` for `locale` resolving its CLDR tailoring profile through `service DataProvider`.
+pub fn Collator.new_with_provider(locale: Locale, options: CollatorOptions) -> Collator needs { DataProvider } {
+    let tailoring = DataProvider.collation_tailoring(locale)
+    collator_from_parts(locale, options, tailoring)
+}
+
+/// Returns the effective resolved `CollatorOptions` (after applying locale `-u-` extensions).
+pub fn Collator.options(collator: Collator) -> CollatorOptions {
+    collator.options
+}
+
+/// Compares `a` and `b` according to `collator`'s UCA/CLDR locale order and options.
+/// Uses the SIMD ASCII fast path when both inputs are ASCII and no ASCII-modifying tailoring is active.
+pub fn Collator.compare(collator: Collator, a: str, b: str) -> Ordering {
+    if a == b { return .Equal }
+    let opts = collator.options
+    let tl = collator.tailoring
+    if !opts.numeric && !tl.backwards_secondary && tailoring_ascii_safe(tl.id) {
+        let ab: [u8] = a
+        let bb: [u8] = b
+        if ascii_compare_fast(ab, bb, opts.strength, opts.case_first, opts.ignore_punctuation) is .Some(ord) {
+            return ord
+        }
+    }
+    let nfd_a = [0u32; 256]
+    let nfd_b = [0u32; 256]
+    let ces_a = [0u32; 384]
+    let ces_b = [0u32; 384]
+    if nfd_decompose_stack(a, mut nfd_a) is .Some(la) {
+        if nfd_decompose_stack(b, mut nfd_b) is .Some(lb) {
+            if uca_extract_ces_stack(mut nfd_a[0u64..la], la, tl.id, opts.numeric, mut ces_a) is .Some(ca) {
+                if uca_extract_ces_stack(mut nfd_b[0u64..lb], lb, tl.id, opts.numeric, mut ces_b) is .Some(cb) {
+                    return uca_compare_ces(
+                        ces_a[0u64..ca],
+                        ces_b[0u64..cb],
+                        opts.strength,
+                        opts.case_first,
+                        opts.ignore_punctuation,
+                        tl.backwards_secondary,
+                        tl.reorder,
+                    )
+                }
+            }
+        }
+    }
+    let va = uca_extract_ces_vec(a, tl.id, opts.numeric)
+    let vb = uca_extract_ces_vec(b, tl.id, opts.numeric)
+    uca_compare_ces(
+        va.view_of(),
+        vb.view_of(),
+        opts.strength,
+        opts.case_first,
+        opts.ignore_punctuation,
+        tl.backwards_secondary,
+        tl.reorder,
+    )
+}
+
+/// Returns `true` when `a` and `b` collate as equal under `collator` (`compare(a, b) == .Equal`).
+pub fn Collator.equal(collator: Collator, a: str, b: str) -> bool {
+    collator.compare(a, b) == .Equal
+}
+
+/// Appends the byte-comparable UCA/CLDR sort key for `input` into `out`.
+/// Performs zero heap allocations when `input` decomposes to `<= 256` scalars / `<= 384` CEs
+/// and `out` has sufficient pre-allocated capacity.
+pub fn Collator.sort_key_into(collator: Collator, input: str, mut out: std.bytes.Bytes) {
+    let opts = collator.options
+    let tl = collator.tailoring
+    let nfd = [0u32; 256]
+    let ces = [0u32; 384]
+    if nfd_decompose_stack(input, mut nfd) is .Some(ln) {
+        if uca_extract_ces_stack(mut nfd[0u64..ln], ln, tl.id, opts.numeric, mut ces) is .Some(cn) {
+            uca_write_sort_key_into(
+                ces[0u64..cn],
+                opts.strength,
+                opts.case_first,
+                opts.ignore_punctuation,
+                tl.backwards_secondary,
+                tl.reorder,
+                mut out,
+            )
+            return
+        }
+    }
+    let vces = uca_extract_ces_vec(input, tl.id, opts.numeric)
+    uca_write_sort_key_into(
+        vces.view_of(),
+        opts.strength,
+        opts.case_first,
+        opts.ignore_punctuation,
+        tl.backwards_secondary,
+        tl.reorder,
+        mut out,
+    )
+}
+
+/// Returns a freshly allocated byte-comparable UCA/CLDR sort key for `input`.
+pub fn Collator.sort_key(collator: Collator, input: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(input.len() * 4u64 + 16u64)
+    collator.sort_key_into(input, mut out)
+    out
+}
+
+/// Sorts `items` in place according to `collator`'s locale collation order.
+pub fn Collator.sort_strings(collator: Collator, mut items: Vec<str>) {
+    items.sort_by(|a, b| collator.compare(a, b))
+}
+
+/// Performs locale-aware substring search (`true` when `haystack` contains a grapheme-aligned
+/// substring that collates equal to `needle` under `collator`, e.g. accent/case-insensitive search).
+pub fn Collator.contains(collator: Collator, haystack: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    if haystack.is_empty() { return false }
+    if haystack == needle { return true }
+    let n_len = haystack.len()
+    let start = 0u64
+    while start < n_len {
+        // Walk candidate end boundaries along grapheme clusters so combining marks are never split.
+        let end = start
+        while end < n_len {
+            end = std.text.next_grapheme(haystack, end)
+            let ord = collator.compare(haystack[start..end], needle)
+            if ord == .Equal { return true }
+            // Monotonicity pruning: once candidate substring exceeds needle at Primary level
+            // (and needle is non-empty without ignorable-only tail), extending further only grows L1.
+            if ord == .Greater && !collator.options.numeric {
+                let p_coll = Collator {
+                    options: CollatorOptions { strength: .Primary, ..collator.options }
+                    tailoring: collator.tailoring
+                }
+                if p_coll.compare(haystack[start..end], needle) == .Greater {
+                    // Only safe to prune if the next char cannot contract with end to lower primary.
+                    if end >= n_len || std.text.byte(haystack, end) < 0x80u8 {
+                        if tailoring_ascii_safe(collator.tailoring.id) { break }
+                    }
+                }
+            }
+        }
+        start = std.text.next_grapheme(haystack, start)
+    }
+    false
+}

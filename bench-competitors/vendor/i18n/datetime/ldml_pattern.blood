@@ -1,0 +1,248 @@
+/// Shared zero-allocation LDML date/time pattern tokenizer and token renderer used by
+/// `datetime/skeleton.blood`, `datetime/date_range.blood`, and `datetime/date_parts.blood`.
+namespace i18n
+
+priv fn ldml_field_bit(ch: u8) -> u32 {
+    match ch {
+        121u8 | 89u8 => 1u32  // 'y' | 'Y'
+        77u8 | 76u8 => 2u32   // 'M' | 'L'
+        100u8 => 4u32         // 'd'
+        69u8 | 99u8 => 8u32   // 'E' | 'c'
+        81u8 | 113u8 => 16u32 // 'Q' | 'q'
+        72u8 | 104u8 | 75u8 | 107u8 => 32u32 // 'H' | 'h' | 'K' | 'k'
+        109u8 => 64u32        // 'm'
+        115u8 => 128u32       // 's'
+        97u8 | 66u8 => 256u32 // 'a' | 'B'
+        71u8 => 512u32        // 'G'
+        _ => 0u32
+    }
+}
+
+/// Scans an LDML quoted literal starting at `pat[i] == '\''`, appending unescaped bytes to `out`
+/// and returning the updated cursor index past the closing quote.
+priv fn ldml_consume_quoted_into(pat: [u8], start: u64, mut out: std.bytes.Bytes) -> u64 {
+    let n = pat.len()
+    let i = start
+    if i + 1u64 < n && pat[i + 1u64] == 39u8 {
+        out.push_byte(39u8)
+        return i + 2u64
+    }
+    i = i + 1u64
+    while i < n {
+        if pat[i] == 39u8 {
+            if i + 1u64 < n && pat[i + 1u64] == 39u8 {
+                out.push_byte(39u8)
+                i = i + 2u64
+            } else {
+                return i + 1u64
+            }
+        } else {
+            out.push_byte(pat[i])
+            i = i + 1u64
+        }
+    }
+    i
+}
+
+priv fn push_ldml_hour_into(hour24: u8, ch: u8, count: u64, explicit_hc: Option<HourCycle>, mut out: std.bytes.Bytes) {
+    let val: u8 = match explicit_hc {
+        .Some(.H11) => hour24 % 12u8
+        .Some(.H12) => { let h12 = hour24 % 12u8; if h12 == 0u8 { 12u8 } else { h12 } }
+        .Some(.H23) => hour24
+        .Some(.H24) => if hour24 == 0u8 { 24u8 } else { hour24 }
+        .None => match ch {
+            72u8 => hour24
+            107u8 => if hour24 == 0u8 { 24u8 } else { hour24 }
+            75u8 => hour24 % 12u8
+            _ => { let h12 = hour24 % 12u8; if h12 == 0u8 { 12u8 } else { h12 } }
+        }
+    }
+    if count >= 2u64 { push_2digits_into(mut out, val) } else { out.push_u64(val.to_u64()) }
+}
+
+priv fn push_ldml_token_baked_into(
+    locale: Locale,
+    dt: std.time.DateTime,
+    explicit_hc: Option<HourCycle>,
+    ch: u8,
+    count: u64,
+    mut out: std.bytes.Bytes,
+) {
+    let d = dt.date
+    let t = dt.time
+    match ch {
+        121u8 | 89u8 => {
+            if count == 2u64 { push_2digits_into(mut out, (d.year.to_i64().unsigned_abs() % 100u64).to_u8()) }
+            else { push_year_into(mut out, d.year) }
+        }
+        77u8 => {
+            if count <= 2u64 { push_num_opt_pad_into(mut out, d.month, count == 2u64) }
+            else {
+                let kind: u8 = if count >= 4u64 { 0u8 } else { 1u8 }
+                cldr_push_mw_symbol_into(locale, kind, kind, d.month - 1u8, mut out)
+            }
+        }
+        76u8 => {
+            if count <= 2u64 { push_num_opt_pad_into(mut out, d.month, count == 2u64) }
+            else {
+                let (k, fb): (u8, u8) = if count >= 4u64 { (2u8, 0u8) } else { (3u8, 1u8) }
+                cldr_push_mw_symbol_into(locale, k, fb, d.month - 1u8, mut out)
+            }
+        }
+        100u8 => push_num_opt_pad_into(mut out, d.day, count >= 2u64)
+        69u8 => {
+            let k: u8 = if count >= 4u64 { 4u8 } else { 5u8 }
+            cldr_push_mw_symbol_into(locale, k, k, weekday_index(std.time.weekday(d)).to_u8(), mut out)
+        }
+        99u8 => {
+            let (k, fb): (u8, u8) = if count >= 4u64 { (6u8, 4u8) } else { (7u8, 5u8) }
+            cldr_push_mw_symbol_into(locale, k, fb, weekday_index(std.time.weekday(d)).to_u8(), mut out)
+        }
+        81u8 | 113u8 => {
+            let q = date_quarter_for(d.month)
+            let qidx: u8 = match q { .Q1 => 0u8, .Q2 => 1u8, .Q3 => 2u8, .Q4 => 3u8 }
+            if count <= 2u64 {
+                push_num_opt_pad_into(mut out, qidx + 1u8, count == 2u64)
+            } else {
+                let is_stand = ch == 113u8
+                let (k, fb): (u8, u8) = if count >= 4u64 {
+                    if is_stand { (10u8, 8u8) } else { (8u8, 8u8) }
+                } else {
+                    if is_stand { (11u8, 9u8) } else { (9u8, 9u8) }
+                }
+                let (off, len) = cldr_qed_span(locale, k, fb, qidx)
+                if len > 0u64 && off <= CLDR_QED_STRS.len() && len <= CLDR_QED_STRS.len() - off {
+                    out.push_bytes(CLDR_QED_STRS[off..(off + len)])
+                }
+            }
+        }
+        72u8 | 104u8 | 75u8 | 107u8 => push_ldml_hour_into(t.hour, ch, count, explicit_hc, mut out)
+        109u8 => push_num_opt_pad_into(mut out, t.minute, count >= 2u64)
+        115u8 => push_num_opt_pad_into(mut out, t.second, count >= 2u64)
+        97u8 | 66u8 => {
+            let idx: u8 = if t.hour >= 12u8 { 1u8 } else { 0u8 }
+            let (off, len) = cldr_dp_span(locale, idx)
+            if len > 0u64 && off <= CLDR_DP_STRS.len() && len <= CLDR_DP_STRS.len() - off {
+                out.push_bytes(CLDR_DP_STRS[off..(off + len)])
+            }
+        }
+        71u8 => {
+            let idx: u8 = if d.year <= 0i32 { 0u8 } else { 1u8 }
+            let k: u8 = if count >= 4u64 { 12u8 } else { 13u8 }
+            let (off, len) = cldr_qed_span(locale, k, k, idx)
+            if len > 0u64 && off <= CLDR_QED_STRS.len() && len <= CLDR_QED_STRS.len() - off {
+                out.push_bytes(CLDR_QED_STRS[off..(off + len)])
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn push_ldml_token_provider_into(
+    locale: Locale,
+    dt: std.time.DateTime,
+    explicit_hc: Option<HourCycle>,
+    ch: u8,
+    count: u64,
+    mut out: std.bytes.Bytes,
+) needs { DataProvider } {
+    let d = dt.date
+    let t = dt.time
+    match ch {
+        121u8 | 89u8 => {
+            if count == 2u64 { push_2digits_into(mut out, (d.year.to_i64().unsigned_abs() % 100u64).to_u8()) }
+            else { push_year_into(mut out, d.year) }
+        }
+        77u8 => {
+            if count <= 2u64 { push_num_opt_pad_into(mut out, d.month, count == 2u64) }
+            else { out.push_str(DataProvider.month_name(locale, d.month, count < 4u64, .Format)) }
+        }
+        76u8 => {
+            if count <= 2u64 { push_num_opt_pad_into(mut out, d.month, count == 2u64) }
+            else { out.push_str(DataProvider.month_name(locale, d.month, count < 4u64, .Standalone)) }
+        }
+        100u8 => push_num_opt_pad_into(mut out, d.day, count >= 2u64)
+        69u8 => out.push_str(DataProvider.weekday_name(locale, std.time.weekday(d), count < 4u64, .Format))
+        99u8 => out.push_str(DataProvider.weekday_name(locale, std.time.weekday(d), count < 4u64, .Standalone))
+        81u8 | 113u8 => {
+            let q = date_quarter_for(d.month)
+            if count <= 2u64 {
+                let qi: u8 = match q { .Q1 => 1u8, .Q2 => 2u8, .Q3 => 3u8, .Q4 => 4u8 }
+                push_num_opt_pad_into(mut out, qi, count == 2u64)
+            } else {
+                let cf: CalendarForm = if ch == 113u8 { .Standalone } else { .Format }
+                out.push_str(DataProvider.quarter_name(locale, q, count < 4u64, cf))
+            }
+        }
+        72u8 | 104u8 | 75u8 | 107u8 => push_ldml_hour_into(t.hour, ch, count, explicit_hc, mut out)
+        109u8 => push_num_opt_pad_into(mut out, t.minute, count >= 2u64)
+        115u8 => push_num_opt_pad_into(mut out, t.second, count >= 2u64)
+        97u8 | 66u8 => out.push_str(DataProvider.day_period_name(locale, if t.hour >= 12u8 { .Pm } else { .Am }))
+        71u8 => out.push_str(DataProvider.era_name(locale, if d.year <= 0i32 { .Bce } else { .Ce }, count < 4u64))
+        _ => ()
+    }
+}
+
+priv fn render_ldml_pattern_baked_into(
+    locale: Locale,
+    start_dt: std.time.DateTime,
+    end_dt: std.time.DateTime,
+    is_interval: bool,
+    pat: [u8],
+    mut out: std.bytes.Bytes,
+) {
+    let explicit_hc = locale.extensions.hour_cycle
+    let n = pat.len()
+    let i = 0u64
+    let seen_mask = 0u32
+    let use_end = false
+    while i < n {
+        let b = pat[i]
+        if b == 39u8 { i = ldml_consume_quoted_into(pat, i, mut out); continue }
+        let fbit = ldml_field_bit(b)
+        if fbit != 0u32 {
+            let j = i + 1u64
+            while j < n && pat[j] == b { j = j + 1u64 }
+            if is_interval && !use_end {
+                if (seen_mask & fbit) != 0u32 { use_end = true } else { seen_mask = seen_mask | fbit }
+            }
+            push_ldml_token_baked_into(locale, if use_end { end_dt } else { start_dt }, explicit_hc, b, j - i, mut out)
+            i = j
+        } else {
+            out.push_byte(b)
+            i = i + 1u64
+        }
+    }
+}
+
+priv fn render_ldml_pattern_provider_into(
+    locale: Locale,
+    start_dt: std.time.DateTime,
+    end_dt: std.time.DateTime,
+    is_interval: bool,
+    pat: [u8],
+    mut out: std.bytes.Bytes,
+) needs { DataProvider } {
+    let explicit_hc = locale.extensions.hour_cycle
+    let n = pat.len()
+    let i = 0u64
+    let seen_mask = 0u32
+    let use_end = false
+    while i < n {
+        let b = pat[i]
+        if b == 39u8 { i = ldml_consume_quoted_into(pat, i, mut out); continue }
+        let fbit = ldml_field_bit(b)
+        if fbit != 0u32 {
+            let j = i + 1u64
+            while j < n && pat[j] == b { j = j + 1u64 }
+            if is_interval && !use_end {
+                if (seen_mask & fbit) != 0u32 { use_end = true } else { seen_mask = seen_mask | fbit }
+            }
+            push_ldml_token_provider_into(locale, if use_end { end_dt } else { start_dt }, explicit_hc, b, j - i, mut out)
+            i = j
+        } else {
+            out.push_byte(b)
+            i = i + 1u64
+        }
+    }
+}

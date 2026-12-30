@@ -1,0 +1,468 @@
+/// Differential Unicode CLDR v48 verification (224 cardinal / 108 ordinal / 91 plural ranges,
+/// 166 active ISO 4217 currencies, likely subtags, deprecated aliases, 37 RTL scripts,
+/// numbering systems, format & standalone date/weekday/quarter/era/dayPeriod symbols,
+/// `script_name`, and pure `service DataProvider` with `BakedProvider` and `BlobProvider`).
+namespace i18n
+
+priv fn make_test_bdat_pack() -> std.bytes.Bytes {
+    // Builds a valid BDAT v1 pack in memory matching tools/cldrgen/emit_bdat.py layout:
+    // Sec 0: String pool ("48.2.3" | "Hawaiian" | "CustomMonth" | "Kustom" | "CustomScript" | "CustomReg" | "CustomCur" | "٫" | "٬" | "−" | "٪")
+    let pool = std.bytes.Bytes.with_capacity(128u64)
+    let ver_off = 0u32; pool.push_str("48.2.3"); let ver_len = 6u32
+    let haw_off = pool.len().to_u32(); pool.push_str("Hawaiian"); let haw_len = 8u16
+    let mon_off = pool.len().to_u32(); pool.push_str("Ianuali"); let mon_len = 7u16
+    let cmp_off = pool.len().to_u32(); pool.push_str("K-haw"); let cmp_len = 5u16
+    let scr_off = pool.len().to_u32(); pool.push_str("Cherokee"); let scr_len = 8u16
+    let reg_off = pool.len().to_u32(); pool.push_str("Aotearoa"); let reg_len = 8u16
+    let cur_off = pool.len().to_u32(); pool.push_str("Kiwi Dollar"); let cur_len = 11u16
+    let dec_off = pool.len().to_u32(); pool.push_str(","); let dec_len = 1u16
+    let grp_off = pool.len().to_u32(); pool.push_str("."); let grp_len = 1u16
+    let min_off = pool.len().to_u32(); pool.push_str("−"); let min_len = 3u16
+    let pct_off = pool.len().to_u32(); pool.push_str("%"); let pct_len = 1u16
+
+    let haw_lang = Language.parse("haw") ?? LANG_EN
+    let cher_scr = Script.parse("Cher") ?? SCR_LATN
+    let nz_reg = Region.parse("NZ") ?? REG_US
+
+    // Sec 1 (16 B): haw -> cardinal=1 (Other-only), ordinal=0 (Other), range=0
+    let sec1 = std.bytes.Bytes.with_capacity(16u64)
+    sec1.push_u64_le(haw_lang.raw); sec1.push_u32_le(0u32)
+    sec1.push_byte(1u8); sec1.push_byte(0u8); sec1.push_byte(0u8); sec1.push_byte(0u8)
+
+    // Sec 2 (32 B): rare language `chr` -> `chr-Cher-US` (out-of-band likely subtag!)
+    let chr_lang = Language.parse("chr") ?? LANG_EN
+    let sec2 = std.bytes.Bytes.with_capacity(32u64)
+    sec2.push_u64_le(chr_lang.raw); sec2.push_u32_le(0u32); sec2.push_u32_le(0u32)
+    sec2.push_u64_le(chr_lang.raw); sec2.push_u32_le(cher_scr.raw); sec2.push_u32_le(REG_US.raw)
+
+    // Sec 3 & 4 empty (test fallback to baked currencies & region currencies)
+    let sec3 = std.bytes.Bytes.new()
+    let sec4 = std.bytes.Bytes.new()
+
+    // Sec 5 (48 B): haw latn number symbols with comma decimal, dot group, U+2212 minus
+    let sec5 = std.bytes.Bytes.with_capacity(48u64)
+    sec5.push_u64_le(haw_lang.raw); sec5.push_u32_le(0u32)
+    sec5.push_byte(0u8); sec5.push_byte(0u8); sec5.push_byte(0u8) // ns=latn, def=latn, pp=Suffix
+    sec5.push_byte(3u8); sec5.push_byte(3u8); sec5.push_byte(1u8) // grouping 3,3,1
+    sec5.push_u16_le(dec_len); sec5.push_u32_le(dec_off)
+    sec5.push_u32_le(grp_off); sec5.push_u16_le(grp_len)
+    sec5.push_u16_le(min_len); sec5.push_u32_le(min_off)
+    sec5.push_u32_le(pct_off); sec5.push_u16_le(pct_len)
+    sec5.push_u16_le(0u16); sec5.push_u32_le(0u32)
+
+    // Sec 6 (24 B): haw compact 10^3 -> "K-haw"
+    let sec6 = std.bytes.Bytes.with_capacity(24u64)
+    sec6.push_u64_le(haw_lang.raw); sec6.push_u32_le(0u32)
+    sec6.push_byte(3u8); sec6.push_byte(0xFFu8); sec6.push_u16_le(cmp_len)
+    sec6.push_u32_le(cmp_off); sec6.push_u32_le(0u32)
+
+    // Sec 7 (24 B): haw month 1 wide format = "Ianuali"
+    let sec7 = std.bytes.Bytes.with_capacity(24u64)
+    sec7.push_u64_le(haw_lang.raw); sec7.push_u32_le(0u32)
+    sec7.push_byte(0u8); sec7.push_byte(0u8); sec7.push_u16_le(mon_len)
+    sec7.push_u32_le(mon_off); sec7.push_u32_le(0u32)
+
+    // Sec 8 (32 B): en display name for `haw` = "Hawaiian"
+    let sec8 = std.bytes.Bytes.with_capacity(32u64)
+    sec8.push_u64_le(LANG_EN.raw); sec8.push_u32_le(0u32)
+    sec8.push_u64_le(haw_lang.raw); sec8.push_u32_le(0u32)
+    sec8.push_u32_le(haw_off); sec8.push_u16_le(haw_len); sec8.push_u16_le(0u16)
+
+    // Sec 9 (24 B): en display name for `Cher` = "Cherokee"
+    let sec9 = std.bytes.Bytes.with_capacity(24u64)
+    sec9.push_u64_le(LANG_EN.raw); sec9.push_u32_le(0u32); sec9.push_u32_le(cher_scr.raw)
+    sec9.push_u32_le(scr_off); sec9.push_u16_le(scr_len); sec9.push_u16_le(0u16)
+
+    // Sec 10 (24 B): haw display name for `NZ` = "Aotearoa"
+    let sec10 = std.bytes.Bytes.with_capacity(24u64)
+    sec10.push_u64_le(haw_lang.raw); sec10.push_u32_le(0u32); sec10.push_u32_le(nz_reg.raw)
+    sec10.push_u32_le(reg_off); sec10.push_u16_le(reg_len); sec10.push_u16_le(0u16)
+
+    // Sec 11 (24 B): haw display name for `NZD` = "Kiwi Dollar"
+    let nzd_u32: u32 = (78u32 << 24u32) | (90u32 << 16u32) | (68u32 << 8u32)
+    let sec11 = std.bytes.Bytes.with_capacity(24u64)
+    sec11.push_u64_le(haw_lang.raw); sec11.push_u32_le(0u32); sec11.push_u32_le(nzd_u32)
+    sec11.push_u32_le(cur_off); sec11.push_u16_le(cur_len); sec11.push_u16_le(0u16)
+
+    let sec_lens: [u32; 12] = [
+        pool.len().to_u32(), sec1.len().to_u32(), sec2.len().to_u32(), sec3.len().to_u32(),
+        sec4.len().to_u32(), sec5.len().to_u32(), sec6.len().to_u32(), sec7.len().to_u32(),
+        sec8.len().to_u32(), sec9.len().to_u32(), sec10.len().to_u32(), sec11.len().to_u32(),
+    ]
+    let sec_counts: [u32; 12] = [pool.len().to_u32(), 1u32, 1u32, 0u32, 0u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32]
+
+    let body = std.bytes.Bytes.with_capacity(512u64)
+    body.push_u32_le(ver_off); body.push_u32_le(ver_len)
+    let zi = 0u64
+    while zi < 32u64 { body.push_byte(0u8); zi = zi + 1u64 }
+
+    let cur_off = 256u32
+    let si = 0u64
+    while si < 12u64 {
+        body.push_u32_le(si.to_u32())
+        body.push_u32_le(cur_off)
+        body.push_u32_le(sec_lens[si])
+        body.push_u32_le(sec_counts[si])
+        cur_off = cur_off + sec_lens[si]
+        si = si + 1u64
+    }
+    body.push_bytes(pool.view_of())
+    body.push_bytes(sec1.view_of())
+    body.push_bytes(sec2.view_of())
+    body.push_bytes(sec3.view_of())
+    body.push_bytes(sec4.view_of())
+    body.push_bytes(sec5.view_of())
+    body.push_bytes(sec6.view_of())
+    body.push_bytes(sec7.view_of())
+    body.push_bytes(sec8.view_of())
+    body.push_bytes(sec9.view_of())
+    body.push_bytes(sec10.view_of())
+    body.push_bytes(sec11.view_of())
+
+    let checksum = blob_fnv1a_64(body.view_of())
+    let out = std.bytes.Bytes.with_capacity(24u64 + body.len())
+    out.push_str("BDAT")
+    out.push_u16_le(1u16)
+    out.push_u16_le(4u16) // subset flag
+    out.push_u32_le(cur_off)
+    out.push_u32_le(12u32)
+    out.push_u64_le(checksum)
+    out.push_bytes(body.view_of())
+    out
+}
+
+test "differential CLDR v48 cardinal, ordinal, and plural_range coverage across world languages" {
+    // Celtic & rare 5-6 category cardinal rules: Irish (ga), Scottish Gaelic (gd), Manx (gv), Cornish (kw), Breton (br), Maltese (mt).
+    let ga = Locale.parse("ga")?
+    assert plural_cardinal_i64(ga, 1i64) == .One && plural_cardinal_i64(ga, 2i64) == .Two
+    assert plural_cardinal_i64(ga, 5i64) == .Few && plural_cardinal_i64(ga, 9i64) == .Many && plural_cardinal_i64(ga, 11i64) == .Other
+
+    let gd = Locale.parse("gd")?
+    assert plural_cardinal_i64(gd, 11i64) == .One && plural_cardinal_i64(gd, 12i64) == .Two
+    assert plural_cardinal_i64(gd, 15i64) == .Few && plural_cardinal_i64(gd, 20i64) == .Other
+
+    let gv = Locale.parse("gv")?
+    assert plural_cardinal_i64(gv, 1i64) == .One && plural_cardinal_i64(gv, 2i64) == .Two
+    assert plural_cardinal_i64(gv, 20i64) == .Few && plural_cardinal_decimal(gv, decimal.Decimal.parse("1.5")?) == .Many
+
+    let kw = Locale.parse("kw")?
+    assert plural_cardinal_i64(kw, 0i64) == .Zero && plural_cardinal_i64(kw, 1i64) == .One
+    assert plural_cardinal_i64(kw, 22i64) == .Two && plural_cardinal_i64(kw, 23i64) == .Few
+    assert plural_cardinal_i64(kw, 21i64) == .Many && plural_cardinal_i64(kw, 100000i64) == .Two
+
+    let br = Locale.parse("br")?
+    assert plural_cardinal_i64(br, 21i64) == .One && plural_cardinal_i64(br, 71i64) == .Other
+    assert plural_cardinal_i64(br, 22i64) == .Two && plural_cardinal_i64(br, 72i64) == .Other
+    assert plural_cardinal_i64(br, 29i64) == .Few && plural_cardinal_i64(br, 1_000_000i64) == .Many
+
+    let mt = Locale.parse("mt")?
+    assert plural_cardinal_i64(mt, 1i64) == .One && plural_cardinal_i64(mt, 2i64) == .Two
+    assert plural_cardinal_i64(mt, 0i64) == .Few && plural_cardinal_i64(mt, 15i64) == .Many && plural_cardinal_i64(mt, 25i64) == .Other
+
+    // Fractional-modulo rules: Latvian (lv), Bosnian/Croatian/Serbian (bs/hr/sr), Filipino (fil), Icelandic (is), Macedonian (mk), Sorbian (dsb/hsb).
+    let lv = Locale.parse("lv")?
+    assert plural_cardinal_i64(lv, 0i64) == .Zero && plural_cardinal_i64(lv, 11i64) == .Zero
+    assert plural_cardinal_i64(lv, 21i64) == .One && plural_cardinal_decimal(lv, decimal.Decimal.parse("0.11")?) == .Zero
+    assert plural_cardinal_decimal(lv, decimal.Decimal.parse("0.21")?) == .One
+
+    let sr = Locale.parse("sr")?
+    assert plural_cardinal_i64(sr, 21i64) == .One && plural_cardinal_i64(sr, 23i64) == .Few
+    assert plural_cardinal_decimal(sr, decimal.Decimal.parse("0.1")?) == .One
+    assert plural_cardinal_decimal(sr, decimal.Decimal.parse("0.11")?) == .Other
+
+    let is_loc = Locale.parse("is")?
+    assert plural_cardinal_i64(is_loc, 21i64) == .One && plural_cardinal_i64(is_loc, 11i64) == .Other
+    assert plural_cardinal_decimal(is_loc, decimal.Decimal.parse("0.21")?) == .One
+
+    let fil = Locale.parse("fil")?
+    assert plural_cardinal_i64(fil, 1i64) == .One && plural_cardinal_i64(fil, 4i64) == .Other
+    assert plural_cardinal_i64(fil, 5i64) == .One && plural_cardinal_decimal(fil, decimal.Decimal.parse("0.6")?) == .Other
+
+    // Ordinals across CLDR v48 families: az, be, bn, ca, gd, hu, ka, kk, kok-Latn, kw, mk, mr, ne, or, sq, tk.
+    assert plural_ordinal_i64(Locale.parse("az")?, 6i64) == .Many
+    assert plural_ordinal_i64(Locale.parse("az")?, 3i64) == .Few
+    assert plural_ordinal_i64(Locale.parse("az")?, 1i64) == .One
+    assert plural_ordinal_i64(Locale.parse("bn")?, 10i64) == .One && plural_ordinal_i64(Locale.parse("bn")?, 4i64) == .Few
+    assert plural_ordinal_i64(Locale.parse("ca")?, 1i64) == .One && plural_ordinal_i64(Locale.parse("ca")?, 2i64) == .Two && plural_ordinal_i64(Locale.parse("ca")?, 4i64) == .Few
+    assert plural_ordinal_i64(Locale.parse("ka")?, 0i64) == .Many && plural_ordinal_i64(Locale.parse("ka")?, 1i64) == .One
+    assert plural_ordinal_i64(Locale.parse("kk")?, 6i64) == .Many && plural_ordinal_i64(Locale.parse("kk")?, 10i64) == .Many
+    assert plural_ordinal_i64(Locale.parse("kok-Latn")?, 2i64) == .Two && plural_ordinal_i64(Locale.parse("kok-Latn")?, 4i64) == .Few
+    assert plural_ordinal_i64(Locale.parse("mk")?, 7i64) == .Many && plural_ordinal_i64(Locale.parse("mk")?, 17i64) == .Other
+    assert plural_ordinal_i64(Locale.parse("sq")?, 4i64) == .Many && plural_ordinal_i64(Locale.parse("sq")?, 14i64) == .Other
+
+    // CLDR v48 plural_range across en, ar, sl, fr, pl, ru, cy, ro, and default fallback.
+    let en = Locale.parse("en")?
+    let ar = Locale.parse("ar")?
+    let sl = Locale.parse("sl")?
+    let pl = Locale.parse("pl")?
+    let fr = Locale.parse("fr")?
+    assert plural_range(en, .One, .Other) == .Other
+    assert plural_range(en, .Other, .One) == .Other
+    assert plural_range(ar, .Zero, .One) == .Zero
+    assert plural_range(ar, .Zero, .Two) == .Zero
+    assert plural_range(ar, .One, .Two) == .Other
+    assert plural_range(ar, .One, .Few) == .Few
+    assert plural_range(ar, .Few, .Many) == .Many
+    assert plural_range(sl, .One, .One) == .Few
+    assert plural_range(sl, .One, .Two) == .Two
+    assert plural_range(sl, .Few, .Other) == .Other
+    assert plural_range(pl, .One, .Few) == .Few
+    assert plural_range(pl, .One, .Many) == .Many
+    assert plural_range(fr, .One, .One) == .One
+    assert plural_range(fr, .One, .Other) == .Other
+    // Unlisted locale falls back to `end` per UTS #35 Part 3.
+    assert plural_range(Locale.parse("tlh")?, .One, .Few) == .Few
+}
+
+test "differential CLDR v48 aliases, 37 RTL scripts, and 166 active ISO 4217 currencies" {
+    // Deprecated / overlong / legacy / script aliases from CLDR v48 aliases.json.
+    assert Locale.parse("tl")?.to_bcp47() == "fil"
+    assert Locale.parse("cnr")?.to_bcp47() == "sr-ME"
+    assert Locale.parse("aar")?.to_bcp47() == "aa"
+    assert Locale.parse("ger")?.to_bcp47() == "de"
+    assert Locale.parse("fre")?.to_bcp47() == "fr"
+    assert Locale.parse("en-Qaai")?.to_bcp47() == "en-Zinh"
+    assert Locale.parse("en-UK")?.to_bcp47() == "en-GB"
+    assert Locale.parse("en-RH")?.to_bcp47() == "en-ZW"
+    assert Locale.parse("vi-VD")?.to_bcp47() == "vi-VN"
+
+    // Expanded CLDR v48 RTL scripts (including Adlm, Rohg, Yezi, Syrc, Thaa, Nkoo, Mand, Samr, Mend).
+    for scr in ["Arab", "Hebr", "Syrc", "Thaa", "Nkoo", "Adlm", "Rohg", "Yezi", "Mand", "Samr", "Mend", "Phnx", "Khar"] {
+        assert Locale.parse("en-$scr")?.is_rtl()
+    }
+    assert !Locale.parse("en-Latn")?.is_rtl()
+    assert !Locale.parse("hi-Deva")?.is_rtl()
+
+    // All 166 active ISO 4217 currencies round-trip cleanly with valid minor units & non-empty metadata.
+    assert CLDR_CURRENCY_COUNT == 166u64
+    let i = 0u8
+    while i.to_u64() < CLDR_CURRENCY_COUNT {
+        let code = currency_code_from_index(i)
+        let iso = code.as_str()
+        assert iso.len() == 3u64
+        assert CurrencyCode.parse(iso)? == code
+        let meta = currency_meta(code)
+        assert meta.iso == iso
+        assert meta.minor_units <= 4u8
+        assert !meta.symbol.is_empty() && !meta.narrow_symbol.is_empty()
+        assert !currency_name(Locale.parse("en")?, code).is_empty()
+        i = i + 1u8
+    }
+
+    // Spot-check newly added ISO 4217 currencies & territory mappings.
+    assert CurrencyCode.parse("SLE")? == .SLE && currency_meta(.SLE).minor_units == 2u8
+    assert CurrencyCode.parse("ZWG")? == .ZWG && currency_meta(.ZWG).minor_units == 2u8
+    assert CurrencyCode.parse("XCG")? == .XCG && currency_meta(.XCG).minor_units == 2u8
+    assert CurrencyCode.parse("CLF")? == .CLF && currency_meta(.CLF).minor_units == 4u8
+    assert CurrencyCode.parse("UYW")? == .UYW && currency_meta(.UYW).minor_units == 4u8
+    assert CurrencyCode.parse("XOF")? == .XOF && currency_meta(.XOF).minor_units == 0u8
+    assert CurrencyCode.parse("XAF")? == .XAF && currency_meta(.XAF).minor_units == 0u8
+    assert CurrencyCode.parse("XDR")? == .XDR
+    assert default_currency(Locale.parse("en-NG")?) == .NGN
+    assert default_currency(Locale.parse("ar-EG")?) == .EGP
+    assert default_currency(Locale.parse("es-AR")?) == .ARS
+    assert default_currency(Locale.parse("es-CO")?) == .COP
+    assert default_currency(Locale.parse("en-PH")?) == .PHP
+    assert default_currency(Locale.parse("ms-MY")?) == .MYR
+    assert default_currency(Locale.parse("ur-PK")?) == .PKR
+    assert default_currency(Locale.parse("bn-BD")?) == .BDT
+    assert default_currency(Locale.parse("fr-SN")?) == .XOF
+    assert default_currency(Locale.parse("en-ZW")?) == .ZWG
+    assert default_currency(Locale.parse("en-SL")?) == .SLE
+}
+
+test "CLDR v48 format & standalone weekdays, quarters, eras, dayPeriods, and script_name" {
+    let en = Locale.parse("en-US")?
+    let de = Locale.parse("de-DE")?
+    let fr = Locale.parse("fr-FR")?
+    let fi = Locale.parse("fi-FI")?
+    let pl = Locale.parse("pl-PL")?
+    let ar = Locale.parse("ar")?
+    let ja = Locale.parse("ja-JP")?
+
+    // Format vs Standalone weekdays (German abbreviated dot, Finnish essive vs nominative).
+    assert weekday_name_with(de, .Mon, true, .Format) == "Mo."
+    assert weekday_name_with(de, .Mon, true, .Standalone) == "Mo"
+    assert weekday_name_with(fi, .Mon, false, .Format) == "maanantaina"
+    assert weekday_name_with(fi, .Mon, false, .Standalone) == "maanantai"
+
+    // Quarters (format & standalone, short & long).
+    assert quarter_name(en, .Q1, true) == "Q1"
+    assert quarter_name(en, .Q2, false) == "2nd quarter"
+    assert quarter_name_with(pl, .Q1, true, .Format) == "I kw."
+    assert quarter_name_with(pl, .Q1, false, .Standalone) == "I kwartał"
+    assert quarter_name(ja, .Q4, false) == "第4四半期"
+    assert quarter_name(ar, .Q1, false) == "الربع الأول"
+
+    // Eras (short & long).
+    assert era_name(en, .Bce, true) == "BC" && era_name(en, .Ce, true) == "AD"
+    assert era_name(en, .Bce, false) == "Before Christ" && era_name(en, .Ce, false) == "Anno Domini"
+    assert era_name(pl, .Bce, true) == "p.n.e." && era_name(pl, .Ce, true) == "n.e."
+    assert era_name(ar, .Bce, true) == "ق.م" && era_name(ar, .Ce, true) == "م"
+    assert era_name(ja, .Bce, true) == "紀元前" && era_name(ja, .Ce, true) == "西暦"
+
+    // Day periods.
+    assert day_period_name(en, .Am) == "AM" && day_period_name(en, .Pm) == "PM"
+    assert day_period_name(ar, .Am) == "ص" && day_period_name(ar, .Pm) == "م"
+    assert day_period_name(ja, .Am) == "午前" && day_period_name(ja, .Pm) == "午後"
+
+    // Intl.DisplayNames script_name across display locales.
+    assert script_name(en, "Latn") == .Some("Latin")
+    assert script_name(en, "Arab") == .Some("Arabic")
+    assert script_name(en, "Deva") == .Some("Devanagari")
+    assert script_name(en, "Beng") == .Some("Bangla")
+    assert script_name(de, "Latn") == .Some("Lateinisch")
+    assert script_name(fr, "Arab") == .Some("arabe")
+    assert script_name(ja, "Cyrl") == .Some("キリル文字")
+    assert script_name(ar, "Latn") == .Some("اللاتينية")
+    assert script_name(en, "123").is_none()
+    assert script_name(en, "").is_none()
+}
+
+test "service DataProvider works with BakedProvider and zero-copy BlobProvider plus corrupt rejections" {
+    let baked = BakedProvider.new()
+    assert baked.cldr_version() == CLDR_VERSION
+
+    let en = Locale.parse("en-US")?
+    let de = Locale.parse("de-DE")?
+    let ar = Locale.parse("ar")?
+    let pl = Locale.parse("pl-PL")?
+
+    provide { DataProvider.Baked } {
+        assert DataProvider.cldr_version() == CLDR_VERSION
+        assert DataProvider.plural_cardinal(ar, PluralOperands.from_i64(5i64)) == .Few
+        assert DataProvider.plural_ordinal(en, PluralOperands.from_i64(23i64)) == .Few
+        assert DataProvider.plural_range(ar, .Zero, .One) == .Zero
+        assert DataProvider.format_compact(ar, 3_000i64) == "3\u{00A0}آلاف"
+        assert DataProvider.default_currency(de) == .EUR
+        assert DataProvider.currency_meta(.KWD).minor_units == 3u8
+        assert DataProvider.month_name(pl, 1u8, false, .Standalone) == "styczeń"
+        assert DataProvider.weekday_name(de, .Mon, true, .Standalone) == "Mo"
+        assert DataProvider.quarter_name(en, .Q3, true, .Standalone) == "Q3"
+        assert DataProvider.era_name(en, .Ce, true) == "AD"
+        assert DataProvider.day_period_name(ar, .Pm) == "م"
+        assert DataProvider.language_name(de, Locale.parse("ja")?) == "Japanisch"
+        assert DataProvider.script_name(en, "Arab") == .Some("Arabic")
+        assert DataProvider.region_name(de, "US") == .Some("Vereinigte Staaten")
+        assert DataProvider.currency_name(ja_loc(), .USD) == "米ドル"
+    }
+
+    // Valid BDAT v1 pack loaded via BlobProvider.from_bytes serves out-of-band data & falls back cleanly.
+    let raw = make_test_bdat_pack()
+    let expected_len = raw.len()
+    let blob = BlobProvider.from_bytes(move raw)?
+    assert blob.cldr_version() == "48.2.3"
+    assert blob.len_bytes() == expected_len
+    assert blob.profile_flags() == 4u16
+    assert blob.section_count(2u32) == 1u64
+    assert blob.section_count(99u32) == 0u64
+
+    let haw = Locale.parse("haw")?
+    let chr = Locale.parse("chr")?
+    provide { DataProvider.Blob(blob) } {
+        assert DataProvider.cldr_version() == "48.2.3"
+        let ls = DataProvider.likely_subtags(chr.language, .None, .None)
+        assert ls.0 == .Some(Script.parse("Cher")?) && ls.1 == .Some(REG_US)
+        assert DataProvider.plural_cardinal(haw, PluralOperands.from_i64(1i64)) == .Other
+        assert DataProvider.number_symbols(haw).minus_sign == "−"
+        assert DataProvider.format_compact(haw, 2_500i64) == "2,5K-haw"
+        assert DataProvider.month_name(haw, 1u8, false, .Format) == "Ianuali"
+        assert DataProvider.language_name(en, haw) == "Hawaiian"
+        assert DataProvider.script_name(en, "Cher") == .Some("Cherokee")
+        assert DataProvider.region_name(haw, "NZ") == .Some("Aotearoa")
+        assert DataProvider.currency_name(haw, .NZD) == "Kiwi Dollar"
+        // Fallback to baked tables for locales/currencies not in subset pack.
+        assert DataProvider.default_currency(de) == .EUR
+        assert DataProvider.month_name(pl, 1u8, false, .Standalone) == "styczeń"
+    }
+
+    // Corrupt / hostile BDAT pack rejection tests.
+    let empty = std.bytes.Bytes.new()
+    assert (try BlobProvider.from_bytes(move empty)).is_err()
+
+    let bad_magic = make_test_bdat_pack()
+    bad_magic.set(0u64, 88u8)
+    assert (try BlobProvider.from_bytes(move bad_magic)).is_err()
+
+    let bad_ver = make_test_bdat_pack()
+    bad_ver.set(4u64, 99u8)
+    assert (try BlobProvider.from_bytes(move bad_ver)).is_err()
+
+    let bad_crc = make_test_bdat_pack()
+    bad_crc.set(bad_crc.len() - 1u64, bad_crc.byte(bad_crc.len() - 1u64) ^ 0xFFu8)
+    assert (try BlobProvider.from_bytes(move bad_crc)).is_err()
+
+    let truncated = make_test_bdat_pack()
+    truncated.truncate(truncated.len() - 4u64)
+    assert (try BlobProvider.from_bytes(move truncated)).is_err()
+}
+
+priv fn ja_loc() -> Locale {
+    (try Locale.parse("ja-JP")).ok() ?? Locale { language: LANG_JA }
+}
+
+priv fn verify_data_provider_defaults(
+    en: Locale,
+    de: Locale,
+    pl: Locale,
+    fi: Locale,
+) needs { DataProvider } {
+    assert DataProvider.likely_subtags(LANG_ZH)
+        == DataProvider.likely_subtags(LANG_ZH, .None)
+    assert DataProvider.likely_subtags(LANG_ZH)
+        == DataProvider.likely_subtags(LANG_ZH, .None, .None)
+    assert DataProvider.likely_subtags(LANG_ZH, .Some(SCR_HANT))
+        == DataProvider.likely_subtags(LANG_ZH, .Some(SCR_HANT), .None)
+
+    assert DataProvider.month_name(pl, 1u8) == "styczeń"
+    assert DataProvider.month_name(pl, 1u8) == DataProvider.month_name(pl, 1u8, false)
+    assert DataProvider.month_name(pl, 1u8) == DataProvider.month_name(pl, 1u8, false, .Standalone)
+    assert DataProvider.month_name(pl, 1u8, true) == DataProvider.month_name(pl, 1u8, true, .Standalone)
+
+    assert DataProvider.weekday_name(fi, .Mon) == "maanantai"
+    assert DataProvider.weekday_name(fi, .Mon) == DataProvider.weekday_name(fi, .Mon, false)
+    assert DataProvider.weekday_name(fi, .Mon) == DataProvider.weekday_name(fi, .Mon, false, .Standalone)
+    assert DataProvider.weekday_name(de, .Mon, true) == "Mo"
+    assert DataProvider.weekday_name(de, .Mon, true) == DataProvider.weekday_name(de, .Mon, true, .Standalone)
+
+    assert DataProvider.quarter_name(pl, .Q1) == "I kwartał"
+    assert DataProvider.quarter_name(pl, .Q1) == DataProvider.quarter_name(pl, .Q1, false)
+    assert DataProvider.quarter_name(pl, .Q1) == DataProvider.quarter_name(pl, .Q1, false, .Standalone)
+    assert DataProvider.quarter_name(en, .Q3, true) == "Q3"
+    assert DataProvider.quarter_name(en, .Q3, true) == DataProvider.quarter_name(en, .Q3, true, .Standalone)
+
+    assert DataProvider.era_name(en, .Ce) == "Anno Domini"
+    assert DataProvider.era_name(en, .Ce) == DataProvider.era_name(en, .Ce, false)
+
+    assert DataProvider.unit_pattern(en, .Length(.Kilometer))
+        == DataProvider.unit_pattern(en, .Length(.Kilometer), .Short)
+    assert DataProvider.unit_pattern(en, .Length(.Kilometer))
+        == DataProvider.unit_pattern(en, .Length(.Kilometer), .Short, .Other)
+    assert DataProvider.unit_pattern(en, .Length(.Kilometer), .Long)
+        == DataProvider.unit_pattern(en, .Length(.Kilometer), .Long, .Other)
+    assert DataProvider.unit_per_pattern(en) == DataProvider.unit_per_pattern(en, .Short)
+}
+
+test "service DataProvider trailing defaults match explicit calls on Baked and Blob" {
+    let en = Locale.parse("en-US")?
+    let de = Locale.parse("de-DE")?
+    let pl = Locale.parse("pl-PL")?
+    let fi = Locale.parse("fi-FI")?
+
+    provide { DataProvider.Baked } {
+        verify_data_provider_defaults(en, de, pl, fi)
+    }
+
+    let raw = make_test_bdat_pack()
+    let blob = BlobProvider.from_bytes(move raw)?
+    let chr = Locale.parse("chr")?
+    let haw = Locale.parse("haw")?
+    provide { DataProvider.Blob(blob) } {
+        verify_data_provider_defaults(en, de, pl, fi)
+        let ls = DataProvider.likely_subtags(chr.language)
+        assert ls == DataProvider.likely_subtags(chr.language, .None, .None)
+        assert ls.0 == .Some(Script.parse("Cher")?) && ls.1 == .Some(REG_US)
+        assert DataProvider.month_name(haw, 1u8) == "Ianuali"
+        assert DataProvider.month_name(haw, 1u8) == DataProvider.month_name(haw, 1u8, false, .Standalone)
+    }
+}

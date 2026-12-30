@@ -1,0 +1,388 @@
+/// MF2 expression, format-spec, pattern, and inline-markup IR compilation helpers.
+namespace i18n
+
+priv fn compile_mf2_expr_with_opts_ir(mut b: IrBuilder, decl_options: [Vec<Mf2Option>], expr: Mf2Expr) -> (u32, Vec<Mf2Option>) {
+    let operand: CompiledOperand = match expr.operand {
+        .Empty => .Empty
+        .Var(vn) => ir_resolve_var(mut b, vn)
+        .Literal(lit) => {
+            let (s, l) = ir_intern_str(mut b, lit)
+            .Literal { start: s, len: l }
+        }
+    }
+    let (fb_s, fb_l) = match expr.operand {
+        .Var(vn) => ir_intern_wrapped(mut b, "{$", vn, "}")
+        .Literal(lit) => ir_intern_str(mut b, escape_mf2_fallback_literal(lit))
+        .Empty => match expr.func {
+            .Some(f) => ir_intern_wrapped(mut b, "{:", f, "}")
+            .None => (0u32, 0u32)
+        }
+    }
+    let eff_opts: Vec<Mf2Option> = match operand {
+        .Decl(prev_id) => {
+            if expr.func.is_some() {
+                merge_mf2_options(decl_options[prev_id.to_u64()].view_of(), expr.options.view_of())
+            } else {
+                decl_options[prev_id.to_u64()].clone()
+            }
+        }
+        _ => expr.options.clone()
+    }
+    let spec = compile_mf2_spec(mut b, expr.func, eff_opts.view_of(), expr.attrs.view_of())
+    let idx = b.exprs.len().to_u32()
+    b.exprs.push(CompiledExpr { operand, spec, fallback_start: fb_s, fallback_len: fb_l })
+    (idx, eff_opts)
+}
+
+priv fn compile_mf2_expr_ir(mut b: IrBuilder, decl_options: [Vec<Mf2Option>], expr: Mf2Expr) -> u32 {
+    compile_mf2_expr_with_opts_ir(mut b, decl_options, expr).0
+}
+
+priv fn compile_mf2_spec(
+    mut b: IrBuilder,
+    func: Option<str>,
+    options: [Mf2Option],
+    attrs: [TagAttr],
+) -> CompiledFormatSpec {
+    let kind: BuiltinKind = match func {
+        .None => .None
+        .Some("string") => .String
+        .Some("number") | .Some("decimal") => .Number
+        .Some("integer") => .Integer
+        .Some("ordinal") => .Ordinal
+        .Some("compact") => .Compact
+        .Some("percent") => .Percent
+        .Some("currency") => .Currency
+        .Some("bytes") => .Bytes
+        .Some("date") => .Date
+        .Some("time") => .Time
+        .Some("datetime") => .DateTime
+        .Some("unit") => .Unit
+        .Some("list") => .List
+        .Some("offset") => .Offset
+        .Some(_) => .Custom
+    }
+    let orig_kind = kind
+    let spec = CompiledFormatSpec { kind }
+    for attr in attrs {
+        if attr.name == "u:dir" && !attr.value.is_empty() {
+            if parse_bidi_dir_str(attr.value) is .Some(dcode) { spec.bidi_dir = dcode }
+        }
+    }
+
+    if kind == .Custom {
+        if func is .Some(fn_name) {
+            let (fs, fl) = ir_intern_str(mut b, fn_name)
+            spec.str_opt_start = fs
+            spec.str_opt_len = fl.to_u16()
+        }
+        let co_start = b.tag_attrs.len().to_u16()
+        let dyn_start = b.dyn_opts.len().to_u16()
+        for opt in options {
+            let (ns, nl) = ir_intern_str(mut b, opt.name)
+            let val_op: CompiledOperand = if opt.is_var {
+                ir_resolve_var(mut b, opt.value)
+            } else {
+                let (vs, vl) = ir_intern_str(mut b, opt.value)
+                .Literal { start: vs, len: vl }
+            }
+            if opt.name == "u:dir" {
+                if opt.is_var {
+                    b.dyn_opts.push(CompiledDynOpt { key: .BidiDir, target: val_op })
+                } else if parse_bidi_dir_str(opt.value) is .Some(dcode) {
+                    spec.bidi_dir = dcode
+                }
+            }
+            b.tag_attrs.push(CompiledTagAttr { name_start: ns, name_len: nl, kind: .Other, val_operand: val_op })
+        }
+        spec.custom_opt_start = co_start
+        spec.custom_opt_len = b.tag_attrs.len().to_u16() - co_start
+        spec.dyn_opt_start = dyn_start
+        spec.dyn_opt_len = b.dyn_opts.len().to_u16() - dyn_start
+
+        let ca_start = b.tag_attrs.len().to_u16()
+        for attr in attrs {
+            let (ns, nl) = ir_intern_str(mut b, attr.name)
+            let (vs, vl) = ir_intern_str(mut b, attr.value)
+            b.tag_attrs.push(CompiledTagAttr { name_start: ns, name_len: nl, kind: .Other, val_operand: .Literal { start: vs, len: vl } })
+        }
+        spec.custom_attr_start = ca_start
+        spec.custom_attr_len = b.tag_attrs.len().to_u16() - ca_start
+        return spec
+    }
+
+    // 1-pass presence bitmask: 1=minFrac, 2=maxFrac, 4=code, 8=decimals, 16=curFrac, 32=unitWidth, 64=unitDisplay
+    let mask = 0u8
+    for opt in options {
+        match opt.name {
+            "minFractionDigits" => mask = mask | 1u8
+            "maxFractionDigits" => mask = mask | 2u8
+            "code" => mask = mask | 4u8
+            "decimals" => mask = mask | 8u8
+            "fractionDigits" => if orig_kind == .Currency { mask = mask | 16u8 }
+            "width" => if orig_kind == .Unit { mask = mask | 32u8 }
+            "unitDisplay" => if orig_kind == .Unit { mask = mask | 64u8 }
+            _ => ()
+        }
+    }
+    let has_cur_frac = (mask & 16u8) != 0u8
+
+    let dyn_start = b.dyn_opts.len().to_u16()
+    let i = 0u64
+    while i < options.len() {
+        let opt = options[i]
+        let dyn_target: Option<CompiledOperand> = if opt.is_var { .Some(ir_resolve_var(mut b, opt.value)) } else { .None }
+        let shadowed = (opt.name == "minimumFractionDigits" && ((mask & 1u8) != 0u8 || orig_kind == .Bytes || has_cur_frac))
+            || (opt.name == "maximumFractionDigits" && ((mask & 2u8) != 0u8 || has_cur_frac))
+            || ((opt.name == "minFractionDigits" || opt.name == "maxFractionDigits") && has_cur_frac)
+            || (opt.name == "currency" && (mask & 4u8) != 0u8)
+            || (opt.name == "minFractionDigits" && orig_kind == .Bytes && (mask & 8u8) != 0u8)
+            || (opt.name == "unitDisplay" && (mask & 32u8) != 0u8)
+            || (opt.name == "style" && (mask & 96u8) != 0u8)
+        if !shadowed {
+            match dyn_target {
+                .Some(target) => {
+                    if classify_dyn_opt_key(opt.name, orig_kind) is .Some(dk) {
+                        b.dyn_opts.push(CompiledDynOpt { key: dk, target })
+                    }
+                }
+                .None => apply_static_mf2_opt(mut b, mut spec, opt.name, opt.value, orig_kind)
+            }
+        }
+        i = i + 1u64
+    }
+    spec.dyn_opt_start = dyn_start
+    spec.dyn_opt_len = b.dyn_opts.len().to_u16() - dyn_start
+    spec
+}
+
+priv fn classify_dyn_opt_key(name: str, orig_kind: BuiltinKind) -> Option<DynOptKey> {
+    match name {
+        "minFractionDigits" | "minimumFractionDigits" => .Some(.MinFractionDigits)
+        "maxFractionDigits" | "maximumFractionDigits" => .Some(.MaxFractionDigits)
+        "decimals" => .Some(.Decimals)
+        "useGrouping" => .Some(.UseGrouping)
+        "style" => {
+            if orig_kind == .Date { .Some(.DateStyle) }
+            else if orig_kind == .Time { .Some(.TimeStyle) }
+            else if orig_kind == .List { .Some(.ListType) }
+            else if orig_kind == .Unit { .Some(.UnitWidth) }
+            else { .Some(.Style) }
+        }
+        "width" | "unitDisplay" => if orig_kind == .Unit { .Some(.UnitWidth) } else { .None }
+        "fractionDigits" => if orig_kind == .Currency { .Some(.CurrencyFractionDigits) } else { .None }
+        "add" => if orig_kind == .Offset { .Some(.OffsetAdd) } else { .None }
+        "subtract" => if orig_kind == .Offset { .Some(.OffsetSubtract) } else { .None }
+        "select" => .Some(.Select)
+        "input" => .Some(.Input)
+        "code" | "currency" => .Some(.CurrencyCode)
+        "display" => .Some(.CurrencyDisplay)
+        "base" => .Some(.ByteBase)
+        "dateStyle" | "dateLength" | "length" => .Some(.DateStyle)
+        "timeStyle" | "timePrecision" | "precision" => .Some(.TimeStyle)
+        "hourCycle" => .Some(.HourCycle)
+        "type" => .Some(.ListType)
+        "signDisplay" => .Some(.SignDisplay)
+        "u:dir" => .Some(.BidiDir)
+        _ => .None
+    }
+}
+
+priv fn apply_compiled_opt_by_key(mut spec: CompiledFormatSpec, key: DynOptKey, val: str) {
+    match key {
+        .MinFractionDigits => {
+            let p: Option<u64> = try std.text.parse_u64(val)
+            if p is .Some(v) && v <= 28u64 { spec.min_dp = v.to_u8() }
+        }
+        .MaxFractionDigits => {
+            let p: Option<u64> = try std.text.parse_u64(val)
+            if p is .Some(v) && v <= 28u64 { spec.max_dp = v.to_u8() }
+        }
+        .Decimals => {
+            let p: Option<u64> = try std.text.parse_u64(val)
+            if p is .Some(v) && v <= 28u64 { spec.decimals = v.to_u8() }
+        }
+        .CurrencyFractionDigits => {
+            if val == "auto" {
+                spec.min_dp = 255u8
+                spec.max_dp = 255u8
+            } else {
+                let p: Option<u64> = try std.text.parse_u64(val)
+                if p is .Some(v) && v <= 28u64 {
+                    spec.min_dp = v.to_u8()
+                    spec.max_dp = v.to_u8()
+                }
+            }
+        }
+        .UseGrouping => { spec.use_grouping = val != "false" && val != "never" }
+        .Style => {
+            if val == "compact" && spec.kind != .String && spec.kind != .None { spec.kind = .Compact }
+            else if val == "accounting" { spec.currency_style = .Accounting }
+        }
+        .Select => { if val == "ordinal" { spec.select_mode = 1u8 } else if val == "exact" { spec.select_mode = 2u8 } }
+        .Input => { if val == "ratio" { spec.percent_ratio = true } }
+        .CurrencyCode => { if (try CurrencyCode.parse(val)).ok() is .Some(c) { spec.has_currency = true; spec.currency_code = c } }
+        .CurrencyDisplay => { spec.currency_display = match val { "symbol" => .Symbol, "code" => .Code, _ => .NarrowSymbol } }
+        .ByteBase => { spec.byte_base = if val == "binary" { .Binary } else { .Decimal } }
+        .DateStyle => { if parse_date_style_opt(val) is .Some(ds) { spec.date_style = ds } }
+        .TimeStyle => { if parse_time_style_opt(val) is .Some(ts) { spec.time_style = ts } }
+        .HourCycle => {
+            spec.hour_cycle_code = match val { "h11" => 0u8, "h12" => 1u8, "h23" => 2u8, "h24" => 3u8, _ => spec.hour_cycle_code }
+        }
+        .ListType => { spec.list_type = match val { "disjunction" => .Disjunction, "unit" => .Unit, _ => .Conjunction } }
+        .UnitWidth => {
+            spec.unit_width_code = match val { "short" => 0u8, "narrow" => 1u8, "long" => 2u8, _ => 255u8 }
+        }
+        .OffsetAdd => {
+            if spec.offset_mode == 2u8 {
+                spec.offset_bad = true
+            } else {
+                let p: Option<u64> = try std.text.parse_u64(val)
+                if p is .Some(v) && v <= std.u32.MAX.to_u64() {
+                    spec.offset_mode = 1u8
+                    spec.offset_delta = v.to_u32()
+                } else {
+                    spec.offset_bad = true
+                }
+            }
+        }
+        .OffsetSubtract => {
+            if spec.offset_mode == 1u8 {
+                spec.offset_bad = true
+            } else {
+                let p: Option<u64> = try std.text.parse_u64(val)
+                if p is .Some(v) && v <= std.u32.MAX.to_u64() {
+                    spec.offset_mode = 2u8
+                    spec.offset_delta = v.to_u32()
+                } else {
+                    spec.offset_bad = true
+                }
+            }
+        }
+        .SignDisplay => { spec.sign_display = match val { "always" => 1u8, "exceptZero" => 2u8, "never" => 3u8, _ => 0u8 } }
+        .BidiDir => { if parse_bidi_dir_str(val) is .Some(dc) { spec.bidi_dir = dc } }
+    }
+}
+
+priv fn apply_static_mf2_opt(mut b: IrBuilder, mut spec: CompiledFormatSpec, name: str, val: str, orig_kind: BuiltinKind) {
+    if classify_dyn_opt_key(name, orig_kind) is .Some(dk) {
+        apply_compiled_opt_by_key(mut spec, dk, val)
+        return
+    }
+    if name == "fields" || name == "unit" {
+        let (ss, sl) = ir_intern_str(mut b, val)
+        spec.str_opt_start = ss
+        spec.str_opt_len = sl.to_u16()
+    }
+}
+
+priv fn compile_mf2_pattern_ir(
+    mut b: IrBuilder,
+    decl_options: [Vec<Mf2Option>],
+    src: str,
+    raw: [u8],
+    start: u64,
+    end: u64,
+) -> Result<(), Mf2ParseError> {
+    let i = start
+    let lit_start = start
+    let tag_stack: Vec<(str, u32)> = []
+
+    while i < end {
+        let ch = raw[i]
+        if ch == 92u8 {
+            if i + 1u64 >= end { return .Err(mf2_err(.SyntaxError, i, 7u8)) }
+            let next = raw[i + 1u64]
+            if next != 92u8 && next != 123u8 && next != 125u8 && next != 124u8 {
+                return .Err(mf2_err(.SyntaxError, i, 8u8))
+            }
+            if i > lit_start { ir_push_literal_op(mut b, src[lit_start..i].clone()) }
+            let (bs, bl) = ir_intern_byte(mut b, next)
+            b.ops.push(.Literal { start: bs, len: bl, needs_html_escape: false })
+            i = i + 2u64
+            lit_start = i
+            continue
+        }
+        if ch == 125u8 { return .Err(mf2_err(.SyntaxError, i, 38u8)) }
+        if ch == 123u8 {
+            if i > lit_start { ir_push_literal_op(mut b, src[lit_start..i].clone()) }
+            let after_ws = mf2_skip_o(raw, i + 1u64, end)
+            if after_ws >= end { return .Err(mf2_err(.SyntaxError, i, 16u8)) }
+            if raw[after_ws] == 35u8 {
+                let (tag_name, tag_idx, standalone, after_tag) = compile_mf2_open_markup_ir(mut b, src, raw, after_ws, end)?
+                if standalone {
+                    b.ops.push(.StandaloneTag { tag_idx })
+                } else {
+                    if tag_stack.len() >= MAX_TEMPLATE_DEPTH { return .Err(mf2_err(.SyntaxError, i, 42u8)) }
+                    tag_stack.push((move tag_name, tag_idx))
+                    b.ops.push(.OpenTag { tag_idx })
+                }
+                i = after_tag; lit_start = i; continue
+            }
+            if raw[after_ws] == 47u8 {
+                let (cname, _co, _ca, _, after_tag) = parse_mf2_markup_inner(src, raw, after_ws, end, false)?
+                if tag_stack.is_empty() || tag_stack[tag_stack.len() - 1u64].0 != cname {
+                    return .Err(mf2_err(.SyntaxError, i, 43u8))
+                }
+                if (try tag_stack.pop()).ok() is .Some((_, open_idx)) { b.ops.push(.CloseTag { tag_idx: open_idx }) }
+                i = after_tag; lit_start = i; continue
+            }
+            let (expr, after_expr) = parse_mf2_expr_inner(src, raw, i, end, true)?
+            let expr_idx = compile_mf2_expr_ir(mut b, decl_options, expr)
+            b.ops.push(.Expr { expr_idx })
+            i = after_expr; lit_start = i; continue
+        }
+        i = i + 1u64
+    }
+
+    if !tag_stack.is_empty() { return .Err(mf2_err(.SyntaxError, end, 44u8)) }
+    if end > lit_start { ir_push_literal_op(mut b, src[lit_start..end].clone()) }
+    .Ok(())
+}
+
+priv fn compile_mf2_open_markup_ir(
+    mut b: IrBuilder,
+    src: str,
+    raw: [u8],
+    hash_pos: u64,
+    limit: u64,
+) -> Result<(str, u32, bool, u64), Mf2ParseError> {
+    let (name, mopts, _mattrs, standalone, after_tag) = parse_mf2_markup_inner(src, raw, hash_pos, limit, true)?
+    let attr_start = b.tag_attrs.len().to_u32()
+    for opt in mopts {
+        let (an_s, an_l) = ir_intern_str(mut b, opt.name)
+        let ak = classify_html_attr(opt.name)
+        let val_op: CompiledOperand = if opt.is_var {
+            ir_resolve_var(mut b, opt.value)
+        } else {
+            let (vs, vl) = ir_intern_str(mut b, opt.value)
+            .Literal { start: vs, len: vl }
+        }
+        b.tag_attrs.push(CompiledTagAttr { name_start: an_s, name_len: an_l, kind: ak, val_operand: val_op })
+    }
+    let attr_len = (b.tag_attrs.len().to_u32() - attr_start).to_u16()
+    let (tn_s, tn_l) = ir_intern_str(mut b, name)
+    let html_tag = classify_html_tag(name, standalone)
+    let tag_idx = b.tags.len().to_u32()
+    b.tags.push(CompiledTag { name_start: tn_s, name_len: tn_l, html_tag, attr_start, attr_len })
+    .Ok((move name, tag_idx, standalone, after_tag))
+}
+
+priv fn classify_html_tag(name: str, standalone: bool) -> HtmlTagKind {
+    let low = ascii_lower_compact(name)
+    if standalone { return match low { "br" => .Br, "wbr" => .Wbr, _ => .None } }
+    match low {
+        "b" => .B, "bold" | "strong" => .Strong, "i" => .I, "italic" | "em" => .Em
+        "u" | "underline" => .U, "s" | "del" | "strike" => .Del, "code" => .Code, "kbd" => .Kbd
+        "mark" => .Mark, "small" => .Small, "sub" => .Sub, "sup" => .Sup
+        "span" => .Span, "bdi" => .Bdi, "a" | "link" => .A, _ => .None
+    }
+}
+
+priv fn classify_html_attr(name: str) -> HtmlAttrKind {
+    match ascii_lower_compact(name) {
+        "href" => .Href, "target" => .Target, "rel" => .Rel
+        "class" => .Class, "title" => .Title, "lang" => .Lang, "dir" => .Dir
+        _ => .Other
+    }
+}

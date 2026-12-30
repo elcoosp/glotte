@@ -1,0 +1,259 @@
+/// CLDR v48 numbering systems (`latn`, `arab`, `arabext`, `deva`, `beng`),
+/// number symbols, grouping rules, percent placement, and compact scale helpers
+/// backed by `data/cldr_numbers.blood` with zero heap allocations.
+namespace i18n
+
+/// Unicode NO-BREAK SPACE (`U+00A0`) used for CLDR number/unit/currency glue.
+pub const NBSP: str = "\u{00A0}"
+
+/// Unicode NARROW NO-BREAK SPACE (`U+202F`) used for French grouping.
+pub const NNBSP: str = "\u{202F}"
+
+/// Supported Unicode CLDR decimal numbering systems (`latn`, `arab`, `arabext`, `deva`, `beng`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum NumberingSystem {
+    /// Western ASCII digits `0123456789` (`U+0030..U+0039`).
+    Latn
+    /// Eastern Arabic-Indic digits `٠١٢٣٤٥٦٧٨٩` (`U+0660..U+0669`).
+    Arab
+    /// Extended Arabic-Indic / Persian digits `۰۱۲۳۴۵۶۷۸۹` (`U+06F0..U+06F9`).
+    ArabExt
+    /// Devanagari digits `०१२३४५६७८९` (`U+0966..U+096F`).
+    Deva
+    /// Bengali digits `০১২৩৪৫৬৭৮৯` (`U+09E6..U+09EF`).
+    Beng
+}
+
+/// Returns the canonical lowercase CLDR numbering system identifier
+/// (`"latn"`, `"arab"`, `"arabext"`, `"deva"`, or `"beng"`).
+pub fn NumberingSystem.as_str(ns: NumberingSystem) -> str {
+    match ns {
+        .Latn => "latn"
+        .Arab => "arab"
+        .ArabExt => "arabext"
+        .Deva => "deva"
+        .Beng => "beng"
+    }
+}
+
+/// Parses a CLDR numbering system identifier (ASCII case-insensitive).
+pub fn NumberingSystem.parse(input: str) -> Option<NumberingSystem> {
+    match ascii_lower_compact(input) {
+        "latn" => .Some(.Latn)
+        "arab" => .Some(.Arab)
+        "arabext" => .Some(.ArabExt)
+        "deva" => .Some(.Deva)
+        "beng" => .Some(.Beng)
+        _ => .None
+    }
+}
+
+priv fn numbering_system_to_id(ns: NumberingSystem) -> u8 {
+    match ns {
+        .Latn => 0u8
+        .Arab => 1u8
+        .ArabExt => 2u8
+        .Deva => 3u8
+        .Beng => 4u8
+    }
+}
+
+priv fn numbering_system_from_id(id: u8) -> NumberingSystem {
+    match id {
+        1u8 => .Arab
+        2u8 => .ArabExt
+        3u8 => .Deva
+        4u8 => .Beng
+        _ => .Latn
+    }
+}
+
+priv fn numbering_system_from_tiny8(t: TinyAscii8) -> Option<NumberingSystem> {
+    match t.raw {
+        0x6C61746E00000000u64 => .Some(.Latn)    // "latn"
+        0x6172616200000000u64 => .Some(.Arab)    // "arab"
+        0x6172616265787400u64 => .Some(.ArabExt) // "arabext"
+        0x6465766100000000u64 => .Some(.Deva)    // "deva"
+        0x62656E6700000000u64 => .Some(.Beng)    // "beng"
+        _ => .None
+    }
+}
+
+/// Resolves the effective CLDR v48 `NumberingSystem` for `locale`, honoring any
+/// supported BCP 47 `-u-nu-*` extension before falling back to the locale's CLDR
+/// default numbering system. Zero heap allocations.
+pub fn effective_numbering_system(locale: Locale) -> NumberingSystem {
+    if locale.extensions.numbering_system() is .Some(nu) {
+        if numbering_system_from_tiny8(nu) is .Some(ns) {
+            return ns
+        }
+    }
+    if locale.r#region is .Some(r) {
+        if cldr_lookup_default_ns_key(locale.language, r.raw) is .Some(id) {
+            return numbering_system_from_id(id)
+        }
+    }
+    if locale.script is .Some(s) {
+        if cldr_lookup_default_ns_key(locale.language, s.raw) is .Some(id) {
+            return numbering_system_from_id(id)
+        }
+    }
+    if cldr_lookup_default_ns_key(locale.language, 0u32) is .Some(id) {
+        return numbering_system_from_id(id)
+    }
+    .Latn
+}
+
+/// Placement of the percent sign relative to the formatted number.
+@derive(Copy, Eq, Show)
+pub enum PercentPlacement {
+    /// Percent sign follows digits directly (`"78%"`).
+    Suffix
+    /// Percent sign follows digits after a separator (`"78\u{00A0}%"`).
+    SuffixSpaced
+    /// Percent sign precedes digits (`"%78"`).
+    Prefix
+}
+
+/// Primary and secondary digit grouping widths (`3, 3` Western; `3, 2` Indian).
+@derive(Copy, Eq, Show)
+pub struct GroupingSpec {
+    /// Width of the rightmost (least-significant) digit group (typically `3`).
+    pub primary: u8
+    /// Width of each subsequent higher-order digit group (`3` Western, `2` Indian).
+    pub secondary: u8
+    /// Minimum integer digits required before inserting group separators (`1` or `2` per CLDR).
+    pub min_digits: u8
+}
+
+/// Western 3-digit grouping (`1,234,567`).
+pub fn GroupingSpec.western() -> GroupingSpec
+    ensures { r => r.primary == 3u8 && r.secondary == 3u8 && r.min_digits >= 1u8 }
+{
+    GroupingSpec { primary: 3u8, secondary: 3u8, min_digits: 1u8 }
+}
+
+/// Indian lakh/crore grouping (`12,34,567`).
+pub fn GroupingSpec.indian() -> GroupingSpec
+    ensures { r => r.primary == 3u8 && r.secondary == 2u8 && r.min_digits >= 1u8 }
+{
+    GroupingSpec { primary: 3u8, secondary: 2u8, min_digits: 1u8 }
+}
+
+/// CLDR v48 number formatting symbols, grouping specification, and numbering system for a locale.
+@derive(Eq, Show)
+pub struct NumberSymbols {
+    /// Fractional decimal separator (e.g. `"."`, `","`, `"٫"`).
+    pub decimal_sep: str
+    /// Thousands/lakh digit grouping separator (e.g. `","`, `"."`, `"\u{202F}"`, `"٬"`).
+    pub group_sep: str
+    /// Localized negative sign (e.g. `"-"`, `"\u{2212}"`).
+    pub minus_sign: str
+    /// Localized percent sign (e.g. `"%"`, `"٪"`).
+    pub percent_sign: str
+    /// Placement of `percent_sign` relative to digits (`Suffix`, `SuffixSpaced`, or `Prefix`).
+    pub percent_placement: PercentPlacement
+    /// Separator inserted between digits and `percent_sign` when `percent_placement == .SuffixSpaced`.
+    pub percent_sep: str
+    /// Primary/secondary digit grouping widths and minimum grouping digits.
+    pub grouping: GroupingSpec
+    /// Active CLDR numbering system (`Latn`, `Arab`, `ArabExt`, `Deva`, or `Beng`).
+    pub numbering_system: NumberingSystem = .Latn
+}
+
+priv fn lookup_baked_num_sym(locale: Locale, ns: NumberingSystem) -> Option<NumberSymbols> {
+    let ns_id = numbering_system_to_id(ns)
+    let off_opt: Option<u64> = .None
+    if locale.r#region is .Some(r) {
+        off_opt = cldr_lookup_num_sym_key(locale.language, r.raw, ns_id)
+    }
+    if off_opt.is_none() {
+        if locale.script is .Some(s) {
+            off_opt = cldr_lookup_num_sym_key(locale.language, s.raw, ns_id)
+        }
+    }
+    if off_opt.is_none() {
+        off_opt = cldr_lookup_num_sym_key(locale.language, 0u32, ns_id)
+    }
+    match off_opt {
+        .Some(off) => .Some(cldr_decode_num_sym(off, ns))
+        .None => .None
+    }
+}
+
+/// Returns CLDR v48 number formatting symbols for `locale`, honoring BCP 47 `-u-nu-*`
+/// numbering systems, locale defaults (`arab`, `arabext`, `deva`, `beng`, `latn`),
+/// locale-specific minus signs (e.g. `U+2212` `−` for `fa`/`sv`/`fi`/`nb`), and regional
+/// grouping overrides (`hi-IN`, `en-IN`, `de-CH`, `es-MX`, `ar-MA`). Zero heap allocs.
+pub fn number_symbols(locale: Locale) -> NumberSymbols {
+    if locale.extensions.numbering_system().is_none() {
+        if cldr_fast_num_sym(locale) is .Some(fast) {
+            return fast
+        }
+    }
+    let ns = effective_numbering_system(locale)
+    if lookup_baked_num_sym(locale, ns) is .Some(syms) {
+        return syms
+    }
+    // If a caller requested a non-latn -u-nu-* override not explicitly listed for `locale`,
+    // derive from the locale's latn entry while applying standard Arab/ArabExt separators.
+    let base = lookup_baked_num_sym(locale, .Latn) ?? NumberSymbols {
+        decimal_sep: "."
+        group_sep: ","
+        minus_sign: "-"
+        percent_sign: "%"
+        percent_placement: .Suffix
+        percent_sep: ""
+        grouping: GroupingSpec.western()
+        numbering_system: .Latn
+    }
+    if ns == .Arab || ns == .ArabExt {
+        return NumberSymbols {
+            decimal_sep: "٫"
+            group_sep: "٬"
+            minus_sign: base.minus_sign
+            percent_sign: if base.percent_sign == "%" { "٪" } else { base.percent_sign }
+            percent_placement: base.percent_placement
+            percent_sep: base.percent_sep
+            grouping: base.grouping
+            numbering_system: ns
+        }
+    }
+    NumberSymbols { numbering_system: ns, ..base }
+}
+
+/// Compact scale step (`divisor` and localized suffix, e.g. `(1000, "K")` or `(10000, "万")`).
+@derive(Eq, Show)
+pub struct CompactStep {
+    /// Power-of-10 scale threshold and divisor (e.g. `1000`, `10000`, `1000000`).
+    pub divisor: u64
+    /// Localized compact scale suffix attached to the scaled value (e.g. `"K"`, `"M"`, `"万"`).
+    pub suffix: str
+}
+
+priv fn exp10_u64(exp: u8) -> u64 {
+    let v = 1u64
+    let i = 0u8
+    while i < exp {
+        v = v * 10u64
+        i = i + 1u8
+    }
+    v
+}
+
+priv fn compact_range_for_locale(locale: Locale) -> (u64, u64) {
+    if locale.r#region is .Some(r) {
+        let (s, e) = cldr_compact_range_for(locale.language, r.raw)
+        if s < e { return (s, e) }
+    }
+    if locale.script is .Some(s_tag) {
+        let (s, e) = cldr_compact_range_for(locale.language, s_tag.raw)
+        if s < e { return (s, e) }
+    } else if effective_script_subtag(locale) is .Some(es) {
+        let (s, e) = cldr_compact_range_for(locale.language, es.raw)
+        if s < e { return (s, e) }
+    }
+    let (s, e) = cldr_compact_range_for(locale.language, 0u32)
+    if s < e { return (s, e) }
+    cldr_compact_range_for(LANG_EN, 0u32)
+}

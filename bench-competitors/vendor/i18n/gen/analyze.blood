@@ -1,0 +1,340 @@
+/// Schema extraction, placeholder type resolution, and collision checking for `i18n.gen`.
+namespace i18n.gen
+
+priv struct GenParam {
+    raw_name: str
+    field_ident: str
+    value_type: i18n.PlaceholderType
+    example: Option<str>
+    description: Option<str>
+}
+
+priv struct GenLocale {
+    bcp47: str
+    variant_ident: str
+    locale: i18n.Locale
+}
+
+priv struct GenKey {
+    raw_key: str
+    fn_ident: str
+    struct_ident: str
+    description: Option<str>
+    params: Vec<GenParam>
+    params_is_copy: bool
+    has_markup: bool
+    templates: Vec<str>
+}
+
+priv struct GenSchema {
+    locales: Vec<GenLocale>
+    base_index: u64
+    keys: Vec<GenKey>
+}
+
+priv fn collect_gen_locales(
+    catalog: i18n.Catalog,
+    mut diags: Vec<Diagnostic>,
+) -> Option<Vec<GenLocale>> {
+    let raw_locales = catalog.locales()
+    if raw_locales.len() > i18n.MAX_GEN_LOCALES {
+        diags.push(Diagnostic {
+            code: .LimitExceeded
+            file: "<catalog>"
+            message: "catalog locale count ${raw_locales.len()} exceeds MAX_GEN_LOCALES (${i18n.MAX_GEN_LOCALES})"
+        })
+        return .None
+    }
+
+    let base = catalog.base()
+    let base_tag = base.to_bcp47()
+    let others: Vec<(str, i18n.Locale)> = []
+    let li = 0u64
+    while li < raw_locales.len() {
+        let loc = raw_locales[li]
+        let tag = loc.to_bcp47()
+        if tag != base_tag {
+            others.push((move tag, loc.clone()))
+        }
+        li = li + 1u64
+    }
+    others.sort_by({ (a: (str, i18n.Locale), b: (str, i18n.Locale)) -> std.Ordering => a.0.cmp(b.0) })
+
+    let locales: Vec<GenLocale> = Vec.with_capacity<GenLocale>(others.len() + 1u64)
+    let seen_loc_variants: Vec<str> = []
+    let base_var = to_upper_camel_ident(base_tag)
+    seen_loc_variants.push(base_var.clone())
+    locales.push(GenLocale { bcp47: base_tag, variant_ident: move base_var, locale: base })
+
+    let oi = 0u64
+    while oi < others.len() {
+        let tag = others[oi].0
+        let var_ident = to_upper_camel_ident(tag)
+        if seen_loc_variants.contains(var_ident) {
+            diags.push(Diagnostic {
+                code: .NameCollision
+                file: "<catalog>"
+                locale: tag.clone()
+                message: "locale '$tag' collides with existing variant '$var_ident'"
+            })
+            return .None
+        }
+        seen_loc_variants.push(var_ident.clone())
+        locales.push(GenLocale { bcp47: tag.clone(), variant_ident: move var_ident, locale: others[oi].1.clone() })
+        oi = oi + 1u64
+    }
+    .Some(move locales)
+}
+
+priv fn register_emitted_fn(
+    mut seen_fns: Map<str, str>,
+    sym_name: str,
+    raw_key: str,
+    mut diags: Vec<Diagnostic>,
+) -> bool {
+    if seen_fns.get_view(sym_name) is .Some(prev_k) {
+        diags.push(Diagnostic {
+            code: .NameCollision
+            file: "<catalog>"
+            key: raw_key.clone()
+            message: "catalog key '$raw_key' emits symbol '$sym_name', colliding with '$prev_k'"
+        })
+        return false
+    }
+    seen_fns.insert(sym_name.clone(), raw_key.clone())
+    true
+}
+
+priv fn reserve_key_symbols(
+    fn_ident: str,
+    raw_key: str,
+    has_markup: bool,
+    options: CodegenOptions,
+    mut seen_fns: Map<str, str>,
+    mut diags: Vec<Diagnostic>,
+) -> bool {
+    let want_text = match options.emit_mode {
+        .Smart => !has_markup
+        .TextAndMarkupHtml | .TextAndAllHtml | .TextOnly => true
+    }
+    let want_html = match options.emit_mode {
+        .Smart | .TextAndMarkupHtml => has_markup
+        .TextAndAllHtml => true
+        .TextOnly => false
+    }
+    let ok = true
+    if want_text {
+        if !register_emitted_fn(mut seen_fns, fn_ident, raw_key, mut diags) { ok = false }
+        if options.emit_into {
+            if !register_emitted_fn(mut seen_fns, "${fn_ident}_into", raw_key, mut diags) { ok = false }
+        }
+    }
+    if want_html {
+        if !register_emitted_fn(mut seen_fns, "${fn_ident}_html", raw_key, mut diags) { ok = false }
+        if options.emit_into {
+            if !register_emitted_fn(mut seen_fns, "${fn_ident}_html_into", raw_key, mut diags) { ok = false }
+        }
+    }
+    ok
+}
+
+priv fn resolve_gen_params(
+    raw_key: str,
+    base_tag: str,
+    templates: [str],
+    meta_opt: Option<i18n.KeyMetadata>,
+    mut diags: Vec<Diagnostic>,
+) -> Option<(Vec<GenParam>, bool)> {
+    let inferred = match (try i18n.infer_placeholder_types(templates[0u64])) {
+        .Ok(v) => v
+        .Err(e) => {
+            diags.push(Diagnostic {
+                code: .Syntax
+                file: "<catalog>"
+                locale: base_tag.clone()
+                key: raw_key.clone()
+                message: "$e"
+            })
+            return .None
+        }
+    }
+    let params: Vec<GenParam> = Vec.with_capacity<GenParam>(inferred.len())
+    let seen_fields: Map<str, str> = Map.new<str, str>()
+    let params_is_copy = true
+
+    let pi = 0u64
+    while pi < inferred.len() {
+        let spec = inferred[pi]
+        let vtype = spec.value_type
+        let ex: Option<str> = .None
+        let pdesc: Option<str> = .None
+
+        let ti = 1u64
+        while ti < templates.len() {
+            if (try i18n.infer_placeholder_types(templates[ti])).ok() is .Some(t_inf) {
+                let tpi = 0u64
+                while tpi < t_inf.len() {
+                    if t_inf[tpi].name == spec.name && vtype == .Text && t_inf[tpi].value_type != .Text {
+                        vtype = t_inf[tpi].value_type
+                    }
+                    tpi = tpi + 1u64
+                }
+            }
+            ti = ti + 1u64
+        }
+
+        // ARB metadata is authoritative for `value_type` ONLY when `"type"` was explicitly declared.
+        if meta_opt is .Some(m) {
+            let mi = 0u64
+            while mi < m.placeholders.len() {
+                if m.placeholders[mi].name == spec.name {
+                    if m.placeholders[mi].type_declared {
+                        vtype = m.placeholders[mi].value_type
+                    }
+                    ex = m.placeholders[mi].example.clone()
+                    pdesc = m.placeholders[mi].description.clone()
+                    break
+                }
+                mi = mi + 1u64
+            }
+        }
+
+        let fident = to_snake_ident(spec.name)
+        if seen_fields.get_view(fident) is .Some(prev_p) {
+            diags.push(Diagnostic {
+                code: .NameCollision
+                file: "<catalog>"
+                key: raw_key.clone()
+                message: "placeholder '${spec.name}' normalizes to '$fident', colliding with '$prev_p'"
+            })
+            pi = pi + 1u64
+            continue
+        }
+        seen_fields.insert(fident.clone(), spec.name.clone())
+        if !vtype.is_copy() { params_is_copy = false }
+        params.push(GenParam {
+            raw_name: spec.name.clone()
+            field_ident: move fident
+            value_type: vtype
+            example: ex
+            description: pdesc
+        })
+        pi = pi + 1u64
+    }
+    .Some((move params, params_is_copy))
+}
+
+priv fn analyze_gen_key(
+    catalog: i18n.Catalog,
+    base: i18n.Locale,
+    base_tag: str,
+    locales: [GenLocale],
+    raw_key: str,
+    options: CodegenOptions,
+    mut seen_fns: Map<str, str>,
+    mut seen_structs: Map<str, str>,
+    mut diags: Vec<Diagnostic>,
+) -> Option<GenKey> {
+    let fn_ident = to_snake_ident(raw_key)
+    let struct_base = to_upper_camel_ident(raw_key)
+    let struct_ident = "${struct_base}Args"
+
+    let templates: Vec<str> = Vec.with_capacity<str>(locales.len())
+    let has_markup = false
+    let base_tpl = catalog.locale_template(base, raw_key) ?? ""
+    let lidx = 0u64
+    while lidx < locales.len() {
+        let tpl = catalog.locale_template(locales[lidx].locale, raw_key) ?? base_tpl.clone()
+        if i18n.template_has_markup(tpl) { has_markup = true }
+        templates.push(move tpl)
+        lidx = lidx + 1u64
+    }
+
+    if !reserve_key_symbols(fn_ident, raw_key, has_markup, options, mut seen_fns, mut diags) {
+        return .None
+    }
+
+    let meta_opt = catalog.metadata(raw_key)
+    let .Some((params, params_is_copy)) = resolve_gen_params(raw_key, base_tag, templates.view_of(), meta_opt, mut diags) else {
+        return .None
+    }
+
+    if !params.is_empty() {
+        if seen_structs.get_view(struct_ident) is .Some(prev_s) {
+            diags.push(Diagnostic {
+                code: .NameCollision
+                file: "<catalog>"
+                key: raw_key.clone()
+                message: "parameter struct '$struct_ident' collides with '$prev_s'"
+            })
+            return .None
+        }
+        seen_structs.insert(struct_ident.clone(), raw_key.clone())
+    }
+
+    let desc_opt: Option<str> = match meta_opt {
+        .Some(m) => m.description.clone()
+        .None => .None
+    }
+    .Some(GenKey {
+        raw_key: raw_key.clone()
+        fn_ident: move fn_ident
+        struct_ident: move struct_ident
+        description: desc_opt
+        params: move params
+        params_is_copy
+        has_markup
+        templates: move templates
+    })
+}
+
+priv fn analyze_catalog(
+    catalog: i18n.Catalog,
+    options: CodegenOptions,
+    mut diags: Vec<Diagnostic>,
+) -> Option<GenSchema> {
+    if !is_valid_namespace(options.target_namespace) {
+        diags.push(Diagnostic {
+            code: .Syntax
+            file: "<options>"
+            message: "invalid target_namespace '${options.target_namespace}'"
+        })
+        return .None
+    }
+
+    let .Some(locales) = collect_gen_locales(catalog, mut diags) else { return .None }
+    let base = catalog.base()
+    let base_tag = base.to_bcp47()
+
+    let base_keys = catalog.keys()
+    if base_keys.len() > i18n.MAX_GEN_KEYS {
+        diags.push(Diagnostic {
+            code: .LimitExceeded
+            file: "<catalog>"
+            message: "catalog key count ${base_keys.len()} exceeds MAX_GEN_KEYS (${i18n.MAX_GEN_KEYS})"
+        })
+        return .None
+    }
+
+    let keys: Vec<GenKey> = Vec.with_capacity<GenKey>(base_keys.len())
+    let seen_fns: Map<str, str> = Map.new<str, str>()
+    let seen_structs: Map<str, str> = Map.new<str, str>()
+    // Reserve generated module-internal helpers so user keys never shadow them.
+    seen_fns.insert("resolve_locale", "<generated internal>")
+    seen_fns.insert("LOCALE_TAGS", "<generated internal>")
+    seen_fns.insert("CatalogLocale", "<generated internal>")
+    seen_structs.insert("CatalogLocale", "<generated internal>")
+
+    let ki = 0u64
+    while ki < base_keys.len() {
+        if analyze_gen_key(catalog, base, base_tag, locales.view_of(), base_keys[ki], options, mut seen_fns, mut seen_structs, mut diags) is .Some(gk) {
+            keys.push(move gk)
+        }
+        ki = ki + 1u64
+    }
+
+    if !diags.is_empty() {
+        return .None
+    }
+    .Some(GenSchema { locales: move locales, base_index: 0u64, keys: move keys })
+}

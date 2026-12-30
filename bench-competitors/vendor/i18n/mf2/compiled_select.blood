@@ -1,0 +1,389 @@
+/// Selector matching, operand extraction, ICU1 branching, and allowlisted XSS-safe
+/// HTML tag emission (shared with `message_parts.blood`) for pre-compiled `CompiledMessage` IR.
+namespace i18n
+
+priv fn operand_to_decimal(msg: CompiledMessage, op: CompiledOperand, args: [ArgEntry]) -> Option<decimal.Decimal> {
+    match op {
+        .Empty => .None
+        .Literal { start, len } => {
+            let p: Option<decimal.Decimal> = try decimal.Decimal.parse(pool_slice(msg, start, len))
+            p
+        }
+        .Arg(ai) => {
+            let .Some(idx) = find_arg_idx(msg, ai, args) else { return .None }
+            match args[idx].value {
+                .Int(v) => .Some(decimal.Decimal.from_i64(v))
+                .UInt(v) => .Some(decimal.Decimal.from_u64(v))
+                .Decimal(d) => .Some(d)
+                .Unit { value, unit: _ } => .Some(value)
+                .Text(s) => { let p: Option<decimal.Decimal> = try decimal.Decimal.parse(s); p }
+                _ => .None
+            }
+        }
+        .Decl(di) => operand_to_decimal(msg, msg.decls[di.to_u64()].eff_raw_source, args)
+    }
+}
+
+/// Evaluates `op` into a `Decimal`, propagating chained `.local` `:offset` shifts.
+priv fn operand_to_decimal_resolved(
+    msg: CompiledMessage,
+    locale: Locale,
+    op: CompiledOperand,
+    args: [ArgEntry],
+    depth: u64,
+) -> Option<decimal.Decimal> needs { DataProvider, Mf2Functions } {
+    if depth > MAX_MF2_DECLS { return .None }
+    if op is .Decl(di) {
+        let d_expr = msg.exprs[msg.decls[di.to_u64()].expr_idx.to_u64()]
+        let .Some(base) = operand_to_decimal_resolved(msg, locale, d_expr.operand, args, depth + 1u64) else { return .None }
+        if d_expr.spec.kind == .Offset {
+            let d_spec = resolve_dynamic_spec(msg, locale, d_expr.spec, args)
+            return apply_compiled_offset(base, d_spec)
+        }
+        return .Some(base)
+    }
+    operand_to_decimal(msg, op, args)
+}
+
+priv fn operand_to_operands(msg: CompiledMessage, op: CompiledOperand, args: [ArgEntry]) -> Option<PluralOperands> {
+    match op {
+        .Empty => .None
+        .Literal { start, len } => (try PluralOperands.parse(pool_slice(msg, start, len))).ok()
+        .Arg(ai) => {
+            let .Some(idx) = find_arg_idx(msg, ai, args) else { return .None }
+            match args[idx].value {
+                .Int(v) => .Some(PluralOperands.from_i64(v))
+                .UInt(v) => .Some(PluralOperands.from_u64(v))
+                .Decimal(d) => .Some(PluralOperands.from_decimal(d))
+                .Unit { value, unit: _ } => .Some(PluralOperands.from_decimal(value))
+                .Text(s) => (try PluralOperands.parse(s)).ok()
+                _ => .None
+            }
+        }
+        .Decl(di) => operand_to_operands(msg, msg.decls[di.to_u64()].eff_raw_source, args)
+    }
+}
+
+priv fn operand_to_byte_u64(msg: CompiledMessage, op: CompiledOperand, dec: decimal.Decimal, args: [ArgEntry]) -> u64 {
+    if op is .Arg(ai) {
+        if find_arg_idx(msg, ai, args) is .Some(idx) {
+            match args[idx].value {
+                .UInt(u) => return u
+                .Int(v) => return v.unsigned_abs()
+                _ => ()
+            }
+        }
+    }
+    (try dec.abs().to_u64_trunc()).ok() ?? 0u64
+}
+
+priv fn operand_is_present(msg: CompiledMessage, op: CompiledOperand, args: [ArgEntry]) -> bool {
+    match op {
+        .Empty => false
+        .Literal { .. } => true
+        .Arg(ai) => find_arg_idx(msg, ai, args).is_some()
+        .Decl(di) => operand_is_present(msg, msg.decls[di.to_u64()].eff_raw_source, args)
+    }
+}
+
+priv fn operand_to_message_arg(msg: CompiledMessage, op: CompiledOperand, args: [ArgEntry]) -> Option<MessageArg> {
+    match op {
+        .Empty => .None
+        .Literal { start, len } => .Some(.Text(pool_slice(msg, start, len).to_owned()))
+        .Arg(ai) => match find_arg_idx(msg, ai, args) {
+            .Some(idx) => .Some(args[idx].value.clone())
+            .None => .None
+        }
+        .Decl(di) => operand_to_message_arg(msg, msg.decls[di.to_u64()].eff_raw_source, args)
+    }
+}
+
+priv fn build_compiled_custom_ctx(msg: CompiledMessage, locale: Locale, fn_name: str, raw_src: CompiledOperand, spec: CompiledFormatSpec, args: [ArgEntry]) -> Mf2FunctionContext needs { DataProvider, Mf2Functions } {
+    let opts: Vec<TagAttr> = Vec.with_capacity<TagAttr>(spec.custom_opt_len.to_u64())
+    let os = spec.custom_opt_start.to_u64()
+    let oe = os + spec.custom_opt_len.to_u64()
+    let i = os
+    while i < oe {
+        let a = msg.tag_attrs[i]
+        opts.push(TagAttr { name: pool_slice(msg, a.name_start, a.name_len).to_owned(), value: resolve_operand_str_val(msg, locale, a.val_operand, args) })
+        i = i + 1u64
+    }
+    let attrs: Vec<TagAttr> = Vec.with_capacity<TagAttr>(spec.custom_attr_len.to_u64())
+    let as0 = spec.custom_attr_start.to_u64()
+    let ae = as0 + spec.custom_attr_len.to_u64()
+    let j = as0
+    while j < ae {
+        let a = msg.tag_attrs[j]
+        attrs.push(TagAttr { name: pool_slice(msg, a.name_start, a.name_len).to_owned(), value: resolve_operand_str_val(msg, locale, a.val_operand, args) })
+        j = j + 1u64
+    }
+    Mf2FunctionContext { locale: locale.clone(), name: fn_name.clone(), operand: operand_to_message_arg(msg, raw_src, args), options: move opts, attributes: move attrs }
+}
+
+priv fn operand_is_numeric_arg(msg: CompiledMessage, op: CompiledOperand, args: [ArgEntry]) -> bool {
+    if op is .Arg(ai) {
+        if find_arg_idx(msg, ai, args) is .Some(idx) {
+            return match args[idx].value { .Int(_) | .UInt(_) | .Decimal(_) | .Unit { .. } => true, _ => false }
+        }
+    }
+    false
+}
+
+priv fn emit_operand_raw_str_into(
+    msg: CompiledMessage,
+    op: CompiledOperand,
+    args: [ArgEntry],
+    fallback: str,
+    escape_html: bool,
+    mut out: std.bytes.Bytes,
+) {
+    match op {
+        .Empty => emit_compiled_text_into(fallback, escape_html, mut out)
+        .Literal { start, len } => emit_compiled_text_into(pool_slice(msg, start, len), escape_html, mut out)
+        .Arg(ai) => {
+            let .Some(idx) = find_arg_idx(msg, ai, args) else {
+                emit_compiled_text_into(fallback, escape_html, mut out)
+                return
+            }
+            match args[idx].value {
+                .Text(s) => emit_compiled_text_into(s, escape_html, mut out)
+                .Int(v) => {
+                    if v < 0i64 { out.push_byte(45u8) }
+                    out.push_u64(v.unsigned_abs())
+                }
+                .UInt(v) => out.push_u64(v)
+                .Decimal(d) => {
+                    let buf = [0u8; 64]
+                    let n = (try d.format_into(mut buf)).ok() ?? 0u64
+                    out.push_bytes(buf[0u64..n])
+                }
+                other => emit_compiled_text_into(arg_to_raw_str(.Some(other.clone())), escape_html, mut out)
+            }
+        }
+        .Decl(di) => emit_operand_raw_str_into(msg, msg.decls[di.to_u64()].eff_raw_source, args, fallback, escape_html, mut out)
+    }
+}
+
+priv fn resolve_operand_str_val(msg: CompiledMessage, locale: Locale, op: CompiledOperand, args: [ArgEntry]) -> str needs { DataProvider, Mf2Functions } {
+    match op {
+        .Empty => ""
+        .Literal { start, len } => pool_slice(msg, start, len).to_owned()
+        .Arg(ai) => {
+            let .Some(idx) = find_arg_idx(msg, ai, args) else { return "" }
+            arg_to_raw_str(.Some(args[idx].value.clone()))
+        }
+        .Decl(di) => {
+            let out = std.bytes.Bytes.with_capacity(32u64)
+            let d_expr = msg.exprs[msg.decls[di.to_u64()].expr_idx.to_u64()]
+            let d_spec = resolve_dynamic_spec(msg, locale, d_expr.spec, args)
+            eval_compiled_expr_into(msg, locale, d_expr, d_spec, args, false, mut out)
+            (try out.into_str()).ok() ?? ""
+        }
+    }
+}
+
+priv fn select_compiled_variant(msg: CompiledMessage, locale: Locale, args: [ArgEntry]) -> u64 needs { DataProvider, Mf2Functions } {
+    let best_idx = 0u64
+    let best_ranks = [0u8; 8]
+    let found_any = false
+    let sel_count = msg.selectors.len()
+    let vi = 0u64
+    while vi < msg.variants.len() {
+        let v = msg.variants[vi]
+        let cur_ranks = [0u8; 8]
+        let matched = true
+        let si = 0u64
+        while si < sel_count {
+            let key = msg.match_keys[v.key_start.to_u64() + si]
+            let r = score_compiled_key(msg, locale, msg.selectors[si], key, args)
+            if r == 0u8 { matched = false; break }
+            cur_ranks[si] = r
+            si = si + 1u64
+        }
+        if matched && (!found_any || ranks_array_greater(cur_ranks, best_ranks, sel_count)) {
+            found_any = true
+            best_idx = vi
+            best_ranks = cur_ranks
+        }
+        vi = vi + 1u64
+    }
+    best_idx
+}
+
+priv fn ranks_array_greater(a: [u8; 8], b: [u8; 8], n: u64) -> bool {
+    let i = 0u64
+    while i < n {
+        if a[i] > b[i] { return true }
+        if a[i] < b[i] { return false }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn is_numeric_builtin(kind: BuiltinKind) -> bool {
+    match kind {
+        .Number | .Integer | .Ordinal | .Compact | .Percent | .Currency | .Bytes | .Unit | .Offset => true
+        _ => false
+    }
+}
+
+priv fn score_compiled_key(
+    msg: CompiledMessage,
+    locale: Locale,
+    sel: CompiledOperand,
+    key: CompiledMatchKey,
+    args: [ArgEntry],
+) -> u8 needs { DataProvider, Mf2Functions } {
+    if key.is_wildcard { return 1u8 }
+    let (raw_src, base_spec, is_local_decl, decl_id_opt): (CompiledOperand, CompiledFormatSpec, bool, Option<u16>) = match sel {
+        .Decl(di) => {
+            let d = msg.decls[di.to_u64()]
+            (d.eff_raw_source, d.eff_spec, d.is_local, .Some(di))
+        }
+        other => (other, CompiledFormatSpec {}, false, .None)
+    }
+    if base_spec.kind == .Custom {
+        let fn_name = pool_slice(msg, base_spec.str_opt_start, base_spec.str_opt_len.to_u32()).to_owned()
+        let ctx = build_compiled_custom_ctx(msg, locale, fn_name, raw_src, base_spec, args)
+        let key_s = pool_slice(msg, key.text_start, key.text_len).to_owned()
+        return match Mf2Functions.match_selector(ctx, key_s) {
+            .Ok(r) => r
+            .Err(_) => 0u8
+        }
+    }
+    if !operand_is_present(msg, raw_src, args) { return 0u8 }
+    let spec = resolve_dynamic_spec(msg, locale, base_spec, args)
+    let is_ord = spec.kind == .Ordinal || spec.select_mode == 1u8
+    let is_num = if is_numeric_builtin(spec.kind) {
+        true
+    } else if spec.kind == .String {
+        false
+    } else {
+        operand_is_numeric_arg(msg, raw_src, args)
+    }
+
+    if is_num {
+        let .Some((dec, op)) = compiled_selector_dec_op(msg, locale, sel, raw_src, spec, args) else { return 0u8 }
+        if key.has_exact && key.exact_dec == dec { return 3u8 }
+        if spec.select_mode != 2u8 && key.has_plural {
+            let got = if is_ord { DataProvider.plural_ordinal(locale, op) } else { DataProvider.plural_cardinal(locale, op) }
+            if got == key.plural_cat { return 2u8 }
+        }
+        return 0u8
+    }
+
+    let key_s = pool_slice(msg, key.text_start, key.text_len)
+    if is_local_decl {
+        if decl_id_opt is .Some(di) {
+            let val = resolve_operand_str_val(msg, locale, .Decl(di), args)
+            return if nfc_eq(val, key_s) { 3u8 } else { 0u8 }
+        }
+    }
+    if operand_raw_eq_str(msg, raw_src, args, key_s) { 3u8 } else { 0u8 }
+}
+
+priv fn operand_raw_eq_str(msg: CompiledMessage, op: CompiledOperand, args: [ArgEntry], want: str) -> bool {
+    match op {
+        .Empty => want.is_empty()
+        .Literal { start, len } => nfc_eq(pool_slice(msg, start, len), want)
+        .Arg(ai) => {
+            let .Some(idx) = find_arg_idx(msg, ai, args) else { return want.is_empty() }
+            match args[idx].value {
+                .Text(s) => nfc_eq(s, want)
+                .Int(v) => u64_eq_str(v.unsigned_abs(), v < 0i64, want)
+                .UInt(v) => u64_eq_str(v, false, want)
+                .Decimal(d) => d.to_str() == want
+                other => nfc_eq(arg_to_raw_str(.Some(other.clone())), want)
+            }
+        }
+        .Decl(di) => operand_raw_eq_str(msg, msg.decls[di.to_u64()].eff_raw_source, args, want)
+    }
+}
+
+priv fn compiled_selector_dec_op(
+    msg: CompiledMessage,
+    locale: Locale,
+    sel: CompiledOperand,
+    raw_src: CompiledOperand,
+    spec: CompiledFormatSpec,
+    args: [ArgEntry],
+) -> Option<(decimal.Decimal, PluralOperands)> needs { DataProvider, Mf2Functions } {
+    if spec.kind == .Offset {
+        let .Some(shifted) = operand_to_decimal_resolved(msg, locale, sel, args, 0u64) else { return .None }
+        return .Some((shifted, PluralOperands.from_decimal(shifted)))
+    }
+    let .Some(dec) = operand_to_decimal_resolved(msg, locale, sel, args, 0u64) else { return .None }
+    match spec.kind {
+        .Compact => {
+            let c = resolve_compact_decimal(locale, dec)
+            return .Some((c.exact, PluralOperands.from_decimal_compact(c.scaled, c.exp_c)))
+        }
+        .Integer | .Ordinal => {
+            let rounded = (try dec.round_dp_with(0u8, .HalfEven)).ok() ?? dec
+            return .Some((rounded, PluralOperands.from_decimal(rounded)))
+        }
+        .Percent => {
+            let (pct_val, min_dp, max_dp) = resolve_compiled_percent(dec, spec)
+            if format_selector_range_operands(pct_val, min_dp, max_dp) is .Some(res) { return .Some(res) }
+            return .Some((pct_val, PluralOperands.from_decimal(pct_val)))
+        }
+        .Currency => {
+            let (_, min_dp, max_dp) = resolve_compiled_currency(locale, spec)
+            if format_selector_range_operands(dec, min_dp, max_dp) is .Some(res) { return .Some(res) }
+            return .Some((dec, PluralOperands.from_decimal(dec)))
+        }
+        .Bytes => {
+            let mag = operand_to_byte_u64(msg, raw_src, dec, args)
+            let b = resolve_bytes(mag, spec.byte_base, compiled_bytes_dp(spec))
+            if format_selector_range_operands(b.scaled, b.min_dp, b.max_dp) is .Some((_, op)) { return .Some((b.exact, op)) }
+            return .Some((b.exact, PluralOperands.from_decimal(b.scaled)))
+        }
+        .Number | .Unit => {
+            let min_dp = if spec.decimals != 255u8 { spec.decimals } else if spec.min_dp != 255u8 { spec.min_dp } else { 0u8 }
+            if dec.scale() == 0u8 && min_dp == 0u8 { return .Some((dec, PluralOperands.from_decimal(dec))) }
+            let raw_max = if spec.decimals != 255u8 { spec.decimals } else if spec.max_dp != 255u8 { spec.max_dp } else { std.num.max<u8>(min_dp, 3u8) }
+            let max_dp = std.num.max<u8>(raw_max, min_dp)
+            if format_selector_range_operands(dec, min_dp, max_dp) is .Some(res) { return .Some(res) }
+        }
+        _ => ()
+    }
+    let .Some(op) = operand_to_operands(msg, raw_src, args) else { return .None }
+    .Some((dec, op))
+}
+
+priv fn select_compiled_icu_branch(
+    msg: CompiledMessage,
+    locale: Locale,
+    node: CompiledIcuNode,
+    args: [ArgEntry],
+) -> u64 needs { DataProvider } {
+    let start = node.branch_start.to_u64()
+    let end = start + node.branch_len.to_u64()
+    if node.kind == .Select {
+        let i = start
+        while i < end {
+            let br = msg.icu_branches[i]
+            if operand_raw_eq_str(msg, .Arg(node.arg_idx), args, pool_slice(msg, br.text_start, br.text_len)) { return i }
+            i = i + 1u64
+        }
+        return node.other_branch_idx.to_u64()
+    }
+    let op_arg = CompiledOperand.Arg(node.arg_idx)
+    let .Some(op) = operand_to_operands(msg, op_arg, args) else { return node.other_branch_idx.to_u64() }
+    if operand_to_decimal(msg, op_arg, args) is .Some(dec) {
+        let i = start
+        while i < end {
+            let br = msg.icu_branches[i]
+            if br.has_exact && br.exact_dec == dec { return i }
+            i = i + 1u64
+        }
+    }
+    let cat = if node.kind == .SelectOrdinal { DataProvider.plural_ordinal(locale, op) } else { DataProvider.plural_cardinal(locale, op) }
+    let i = start
+    while i < end {
+        let br = msg.icu_branches[i]
+        if br.has_plural && br.plural_cat == cat { return i }
+        i = i + 1u64
+    }
+    node.other_branch_idx.to_u64()
+}

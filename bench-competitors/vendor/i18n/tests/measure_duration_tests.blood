@@ -1,0 +1,295 @@
+/// Comprehensive tests for CLDR v48 `MeasureUnit` formatting (all 8 domains + compound `Per`
+/// + Slavic/Arabic pluralization + `Long`/`Short`/`Narrow`), `DurationFormat`, MF2 `:unit`
+/// integration, and 15-section `BlobProvider` (`DataProvider.Blob`) E2E verification.
+namespace i18n
+
+priv fn make_test_bdat_pack_v15() -> std.bytes.Bytes {
+    // Builds a valid 15-section BDAT v1 pack in memory matching tools/cldrgen/emit_bdat.py layout.
+    let pool = std.bytes.Bytes.with_capacity(256u64)
+    let ver_off = 0u32; pool.push_str("48.2.3"); let ver_len = 6u32
+    let u_one_off = pool.len().to_u32(); pool.push_str("kilomita"); let u_one_len = 8u16
+    let u_oth_off = pool.len().to_u32(); pool.push_str("kilomitas"); let u_oth_len = 9u16
+    let per_off = pool.len().to_u32(); pool.push_str("{0} i ka {1}"); let per_len = 12u16
+    let rng_off = pool.len().to_u32(); pool.push_str("{0}..{1}"); let rng_len = 8u16
+    let tsep_off = pool.len().to_u32(); pool.push_str(";"); let tsep_len = 1u16
+    let sk_off = pool.len().to_u32(); pool.push_str("d MMM y 'HAW'"); let sk_len = 13u16
+    let iv_off = pool.len().to_u32(); pool.push_str("d..d MMM y"); let iv_len = 10u16
+
+    let haw = Language.parse("haw") ?? LANG_EN
+    // Section 12 (24 B/rec): haw kilometer Long (one, other) + per Long (uid=254)
+    let sec12 = std.bytes.Bytes.with_capacity(72u64)
+    // uid=3 (Kilometer), wid=2 (Long), cid=1 (One), pfx=1 ("{0} " + body)
+    sec12.push_u64_le(haw.raw); sec12.push_u32_le(0u32)
+    sec12.push_byte(3u8); sec12.push_byte(2u8); sec12.push_byte(1u8); sec12.push_byte(1u8)
+    sec12.push_u16_le(u_one_len); sec12.push_u16_le(0u16); sec12.push_u32_le(u_one_off)
+    // uid=3 (Kilometer), wid=2 (Long), cid=5 (Other), pfx=1
+    sec12.push_u64_le(haw.raw); sec12.push_u32_le(0u32)
+    sec12.push_byte(3u8); sec12.push_byte(2u8); sec12.push_byte(5u8); sec12.push_byte(1u8)
+    sec12.push_u16_le(u_oth_len); sec12.push_u16_le(0u16); sec12.push_u32_le(u_oth_off)
+    // uid=254 (per), wid=2 (Long), cid=0xFF, pfx=0 (raw)
+    sec12.push_u64_le(haw.raw); sec12.push_u32_le(0u32)
+    sec12.push_byte(254u8); sec12.push_byte(2u8); sec12.push_byte(0xFFu8); sec12.push_byte(0u8)
+    sec12.push_u16_le(per_len); sec12.push_u16_le(0u16); sec12.push_u32_le(per_off)
+
+    // Section 13 (24 B/rec): haw range "{0}..{1}" + timeSeparator ";"
+    let sec13 = std.bytes.Bytes.with_capacity(24u64)
+    sec13.push_u64_le(haw.raw); sec13.push_u32_le(0u32)
+    sec13.push_u32_le(rng_off); sec13.push_u16_le(rng_len)
+    sec13.push_u16_le(tsep_len); sec13.push_u32_le(tsep_off)
+
+    // Section 14 (24 B/rec): haw skeleton yMMMd (kind=0, sub=1) + interval yMMMd/Day (kind=1, sub=2)
+    let sec14 = std.bytes.Bytes.with_capacity(48u64)
+    sec14.push_u64_le(haw.raw); sec14.push_u32_le(0u32)
+    sec14.push_byte(0u8); sec14.push_byte(1u8); sec14.push_u16_le(sk_len)
+    sec14.push_u32_le(sk_off); sec14.push_u32_le(0u32)
+    sec14.push_u64_le(haw.raw); sec14.push_u32_le(0u32)
+    sec14.push_byte(1u8); sec14.push_byte(2u8); sec14.push_u16_le(iv_len)
+    sec14.push_u32_le(iv_off); sec14.push_u32_le(0u32)
+
+    let sec_lens: [u32; 15] = [
+        pool.len().to_u32(), 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        sec12.len().to_u32(), sec13.len().to_u32(), sec14.len().to_u32(),
+    ]
+    let sec_counts: [u32; 15] = [
+        pool.len().to_u32(), 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        3u32, 1u32, 2u32,
+    ]
+
+    let body = std.bytes.Bytes.with_capacity(512u64)
+    body.push_u32_le(ver_off); body.push_u32_le(ver_len)
+    let zi = 0u64
+    while zi < 32u64 { body.push_byte(0u8); zi = zi + 1u64 }
+
+    let cur_off = 304u32 // 64 + 15 * 16
+    let si = 0u64
+    while si < 15u64 {
+        body.push_u32_le(si.to_u32())
+        body.push_u32_le(cur_off)
+        body.push_u32_le(sec_lens[si])
+        body.push_u32_le(sec_counts[si])
+        cur_off = cur_off + sec_lens[si]
+        si = si + 1u64
+    }
+    body.push_bytes(pool.view_of())
+    body.push_bytes(sec12.view_of())
+    body.push_bytes(sec13.view_of())
+    body.push_bytes(sec14.view_of())
+
+    let checksum = blob_fnv1a_64(body.view_of())
+    let out = std.bytes.Bytes.with_capacity(24u64 + body.len())
+    out.push_str("BDAT")
+    out.push_u16_le(1u16)
+    out.push_u16_le(4u16)
+    out.push_u32_le(cur_off)
+    out.push_u32_le(15u32)
+    out.push_u64_le(checksum)
+    out.push_bytes(body.view_of())
+    out
+}
+
+test "CLDR MeasureUnit covers all 8 domains, 48 base units, parse roundtrip, and widths" {
+    let en = Locale.parse("en-US")?
+    let fr = Locale.parse("fr-FR")?
+    let de = Locale.parse("de-DE")?
+    let ru = Locale.parse("ru-RU")?
+
+    // All 48 simple unit IDs round-trip cleanly through as_cldr_id() and MeasureUnit.parse().
+    let i = 0u8
+    while i < 48u8 {
+        let su = simple_unit_from_id(i)
+        let id = su.as_cldr_id()
+        assert !id.is_empty()
+        assert MeasureUnit.parse(id) == .Some(simple_to_measure(su))
+        let formatted = format_measure_i64(en, 3i64, simple_to_measure(su), .Short)
+        assert !formatted.is_empty()
+        i = i + 1u8
+    }
+    // Prefixed CLDR IDs and compound IDs parse cleanly; invalid/oversized IDs return .None.
+    assert MeasureUnit.parse("length-kilometer") == .Some(.Length(.Kilometer))
+    assert MeasureUnit.parse("temperature-celsius") == .Some(.Temperature(.Celsius))
+    assert MeasureUnit.parse("digital-kibibyte") == .Some(.Digital(.Kibibyte))
+    assert MeasureUnit.parse("liter-per-kilometer") == .Some(.Per(.Volume(.Liter), .Length(.Kilometer)))
+    assert MeasureUnit.parse("volume-liter-per-length-kilometer") == .Some(.Per(.Volume(.Liter), .Length(.Kilometer)))
+    assert MeasureUnit.parse("").is_none()
+    assert MeasureUnit.parse("unknown-unit").is_none()
+    assert MeasureUnit.parse("meter-per-unknown").is_none()
+
+    // Spot-check all 8 measurement domains across Long, Short, Narrow.
+    assert format_measure_i64(en, 1i64, .Length(.Kilometer), .Long) == "1 kilometer"
+    assert format_measure_i64(en, 5i64, .Length(.Kilometer), .Long) == "5 kilometers"
+    assert format_measure_i64(en, 5i64, .Length(.Kilometer), .Short) == "5 km"
+    assert format_measure_i64(en, 5i64, .Length(.Kilometer), .Narrow) == "5km"
+    assert format_measure_i64(en, 2i64, .Mass(.Kilogram), .Long) == "2 kilograms"
+    assert format_measure_i64(en, 22i64, .Temperature(.Celsius), .Short) == "22°C"
+    assert format_measure_i64(en, 300i64, .Temperature(.Kelvin), .Short) == "300 K"
+    assert format_measure_i64(en, 45i64, .Duration(.Minute), .Long) == "45 minutes"
+    assert format_measure_i64(en, 16i64, .Digital(.Gigabyte), .Short) == "16 GB"
+    assert format_measure_i64(en, 4i64, .Digital(.Kibibyte), .Short) == "4 KiB"
+    assert format_measure_i64(en, 1i64, .Digital(.Kibibyte), .Long) == "1 kibibyte"
+    assert format_measure_i64(en, 4i64, .Digital(.Kibibyte), .Long) == "4 kibibytes"
+    assert format_measure_i64(fr, 4i64, .Digital(.Mebibyte), .Short) == "4\u{202F}Mio"
+    assert format_measure_i64(ru, 4i64, .Digital(.Kibibyte), .Short) == "4 КиБ"
+    assert format_measure_i64(en, 100i64, .Speed(.KilometerPerHour), .Short) == "100 km/h"
+    assert format_measure_i64(en, 60i64, .Speed(.MilePerHour), .Short) == "60 mph"
+    assert format_measure_i64(en, 2i64, .Volume(.Liter), .Long) == "2 liters"
+    assert format_measure_i64(en, 50i64, .Area(.SquareMeter), .Short) == "50 m²"
+    assert format_measure_i64(en, 10i64, .Area(.Acre), .Long) == "10 acres"
+
+    // Visible trailing zeros alter CLDR plural category (`1.0` -> v=1 -> `.Other` in English).
+    let one_dec = decimal.Decimal.from_i64(1i64)
+    let opts_1dp = MeasureOptions.default().with_width(.Long).with_number(NumberOptions.fixed(1u8))
+    assert format_measure(en, one_dec, .Length(.Kilometer), opts_1dp) == "1.0 kilometers"
+    assert format_measure(de, decimal.Decimal.parse("1.5")?, .Mass(.Kilogram), MeasureOptions.default().with_width(.Short)) == "1,5 kg"
+}
+
+test "CLDR MeasureUnit honors Slavic, Arabic, and French pluralization plus compound Per" {
+    let en = Locale.parse("en-US")?
+    let pl = Locale.parse("pl-PL")?
+    let ru = Locale.parse("ru-RU")?
+    let ar = Locale.parse("ar")?
+    let de = Locale.parse("de-DE")?
+    let fr = Locale.parse("fr-FR")?
+    let zh = Locale.parse("zh-Hans")?
+    let ko = Locale.parse("ko-KR")?
+
+    // Polish 4-category pluralization (One / Few / Many / Other).
+    assert format_measure_i64(pl, 1i64, .Length(.Kilometer), .Long) == "1 kilometr"
+    assert format_measure_i64(pl, 2i64, .Length(.Kilometer), .Long) == "2 kilometry"
+    assert format_measure_i64(pl, 5i64, .Length(.Kilometer), .Long) == "5 kilometrów"
+    assert format_measure(pl, decimal.Decimal.parse("1.5")?, .Length(.Kilometer), MeasureOptions.default().with_width(.Long)) == "1,5 kilometra"
+
+    // Russian multi-category pluralization.
+    assert format_measure_i64(ru, 1i64, .Length(.Kilometer), .Long) == "1 километр"
+    assert format_measure_i64(ru, 2i64, .Length(.Kilometer), .Long) == "2 километра"
+    assert format_measure_i64(ru, 5i64, .Length(.Kilometer), .Long) == "5 километров"
+
+    // Arabic 6-category pluralization (One / Few / Many / Other).
+    assert format_measure_i64(ar, 1i64, .Length(.Kilometer), .Long) == "1 كيلومتر"
+    assert format_measure_i64(ar, 3i64, .Length(.Kilometer), .Long) == "3 كيلومترات"
+    assert format_measure_i64(ar, 15i64, .Length(.Kilometer), .Long) == "15 كيلومترًا"
+
+    // Arabic & Hebrew CLDR no-{0} morphological singular/dual patterns emit directly without redundant digits.
+    let he = Locale.parse("he-IL")?
+    assert format_measure_i64(ar, 1i64, .Duration(.Day), .Long) == "يوم"
+    assert format_measure_i64(ar, 2i64, .Duration(.Day), .Long) == "يومان"
+    assert format_measure_i64(ar, 1i64, .Duration(.Year), .Short) == "سنة واحدة"
+    assert format_measure_i64(ar, 2i64, .Duration(.Year), .Short) == "سنتان"
+    assert format_measure_i64(he, 2i64, .Duration(.Day), .Long) == "יומיים"
+    let ar_day2_parts = format_measure_to_parts(ar, decimal.Decimal.from_i64(2i64), .Duration(.Day), MeasureOptions.default().with_width(.Long).with_number(NumberOptions.fixed(0u8)))
+    assert ar_day2_parts.len() == 1u64 && ar_day2_parts[0u64] == NumberPart { kind: .Unit, value: "يومان" }
+
+    // French NNBSP / NBSP unit spacing.
+    assert format_measure_i64(fr, 5i64, .Length(.Kilometer), .Short) == "5\u{202F}km"
+    assert format_measure_i64(fr, 5i64, .Length(.Kilometer), .Long) == "5\u{00A0}kilomètres"
+
+    // Compound Per: canonical built-in speeds + arbitrary ratios + CJK reversed order!
+    assert format_measure_i64(en, 60i64, MeasureUnit.per(.Length(.Mile), .Duration(.Hour)), .Short) == "60 mph"
+    assert format_measure_i64(en, 100i64, .Per(.Length(.Kilometer), .Duration(.Hour)), .Long) == "100 kilometers per hour"
+    assert format_measure_i64(en, 6i64, .Per(.Volume(.Liter), .Length(.Kilometer)), .Short) == "6 L/km"
+    assert format_measure_i64(en, 6i64, .Per(.Volume(.Liter), .Length(.Kilometer)), .Long) == "6 liters per kilometer"
+    assert format_measure_i64(de, 6i64, .Per(.Volume(.Liter), .Length(.Kilometer)), .Long) == "6 Liter pro Kilometer"
+    assert format_measure_i64(fr, 6i64, .Per(.Volume(.Liter), .Length(.Kilometer)), .Long) == "6\u{00A0}litres par kilomètre"
+    assert format_measure_i64(pl, 5i64, .Per(.Volume(.Liter), .Length(.Kilometer)), .Long) == "5 litrów na kilometr"
+    assert format_measure_i64(zh, 5i64, .Per(.Volume(.Liter), .Length(.Kilometer)), .Long) == "每公里5升"
+    assert format_measure_i64(ko, 5i64, .Per(.Volume(.Liter), .Length(.Kilometer)), .Long) == "킬로미터당 5리터"
+}
+
+test "MF2 :unit leverages MeasureUnit while preserving media shorthands" {
+    let en = Locale.parse("en-US")?
+    let pl = Locale.parse("pl-PL")?
+    let ru = Locale.parse("ru-RU")?
+
+    // Standard CLDR MeasureUnit in interpreted MF2 (with Long/Short/Narrow and compound Per).
+    assert format_mf2(pl, r#"{$d :unit unit=kilometer width=long}"#, [arg_i64("d", 5i64)])? == "5 kilometrów"
+    assert format_mf2(en, r#"{$d :unit unit=kilometer width=narrow}"#, [arg_i64("d", 5i64)])? == "5km"
+    assert format_mf2(en, r#"{$r :unit unit=liter-per-kilometer}"#, [arg_decimal("r", decimal.Decimal.parse("6.5")?)])? == "6.5 L/km"
+    assert format_mf2(en, r#"{$t :unit}"#, [arg_unit("t", decimal.Decimal.from_i64(22i64), "celsius")])? == "22°C"
+
+    // CompiledMessage :unit also resolves CLDR units, keeps media shorthands compatible,
+    // escapes hostile custom unit labels in HTML, matches bare MessageArg.Unit, and rejects invalid width.
+    let c_km = CompiledMessage.compile(r#"{$d :unit unit=kilometer}"#)?
+    assert c_km.format(en, [arg_i64("d", 12i64)]) == "12 km"
+    let c_ms = CompiledMessage.compile(r#"{$t :unit decimals=1}"#)?
+    assert c_ms.format(ru, [arg_unit("t", decimal.Decimal.parse("14.2")?, "ms")]) == "14,2\u{00A0}мс"
+    let c_bare = CompiledMessage.compile(r#"{$t}"#)?
+    assert c_bare.format(en, [arg_unit("t", decimal.Decimal.from_i64(22i64), "celsius")]) == "22°C"
+    let xss_u = [arg_unit("x", decimal.Decimal.from_i64(5i64), "<script>alert(1)</script>")]
+    let c_u_xss = CompiledMessage.compile(r#"{$x :unit}"#)?
+    assert c_u_xss.format_html(en, xss_u).as_str() == "5\u{00A0}&lt;script&gt;alert(1)&lt;/script&gt;"
+    let c_b_xss = CompiledMessage.compile(r#"{$x}"#)?
+    assert c_b_xss.format_html(en, xss_u).as_str() == "5\u{00A0}&lt;script&gt;alert(1)&lt;/script&gt;"
+    assert (try CompiledMessage.compile(r#"{$d :unit unit=kilometer width=bogus}"#)).is_err()
+}
+
+test "DurationFormat handles Long, Short, Narrow, Digital, zero, negatives, subseconds, and locales" {
+    let en = Locale.parse("en-US")?
+    let fi = Locale.parse("fi-FI")?
+    let pl = Locale.parse("pl-PL")?
+    let ar_sa = Locale.parse("ar-SA")?
+    let ja = Locale.parse("ja-JP")?
+
+    let dur = DurationFields { hours: 2i64, minutes: 15i64, seconds: 30i64 }
+    assert format_duration(en, dur, .Long) == "2 hours, 15 minutes, 30 seconds"
+    assert format_duration(en, dur, .Short) == "2 hr, 15 min, 30 sec"
+    assert format_duration(en, dur, .Narrow) == "2h 15m 30s"
+    assert format_duration(en, dur, .Digital) == "2:15:30"
+    assert format_duration(fi, dur, .Digital) == "2.15.30"
+    assert format_duration(ar_sa, dur, .Digital) == "٢:١٥:٣٠"
+    assert format_duration(pl, dur, .Long) == "2 godziny, 15 minut, 30 sekund"
+    assert format_duration(ja, dur, .Narrow) == "2h15m30s"
+
+    // Zero duration & subseconds & calendar+digital combination.
+    assert format_duration(en, DurationFields.zero(), .Long) == "0 seconds"
+    assert format_duration(en, DurationFields.zero(), .Digital) == "0:00:00"
+    let sub = DurationFields { hours: 1i64, minutes: 2i64, seconds: 3i64, milliseconds: 45i64 }
+    assert format_duration(en, sub, .Digital) == "1:02:03.045"
+    let with_days = DurationFields { days: 3i64, hours: 4i64, minutes: 5i64, seconds: 6i64 }
+    assert format_duration(en, with_days, .Digital) == "3 days, 4:05:06"
+
+    // Negative durations & from_seconds (overflow-safe for std.i64.MIN).
+    let neg = DurationFields.from_seconds(-3661i64)
+    assert neg.hours == -1i64 && neg.minutes == -1i64 && neg.seconds == -1i64
+    assert format_duration(en, neg, .Digital) == "-1:01:01"
+    assert format_duration(en, neg, .Long) == "-1 hour, 1 minute, 1 second"
+    let min_dur = DurationFields.from_seconds(std.i64.MIN)
+    assert format_duration(en, min_dur, .Digital).starts_with("-")
+
+    // Overflow-safe digital subsecond carry (ns -> us -> ms -> s), mixed signs, and Arabic dual durations.
+    assert format_duration(en, DurationFields { milliseconds: 1000i64 }, .Digital) == "0:00:01"
+    assert format_duration(en, DurationFields { milliseconds: 1500i64 }, .Digital) == "0:00:01.500"
+    assert format_duration(en, DurationFields { microseconds: 1500i64 }, .Digital) == "0:00:00.001500"
+    assert format_duration(en, DurationFields { nanoseconds: 1500i64 }, .Digital) == "0:00:00.000001500"
+    assert format_duration(en, DurationFields { hours: 1i64, minutes: -30i64 }, .Long) == "1 hour, -30 minutes"
+    assert format_duration(en, DurationFields { days: 1i64, hours: -2i64 }, .Digital) == "1 day, -2:00:00"
+    let extreme_sub = DurationFields {
+        hours: std.i64.MIN, seconds: std.i64.MIN,
+        milliseconds: std.i64.MIN, microseconds: std.i64.MIN, nanoseconds: std.i64.MIN,
+    }
+    assert format_duration(en, extreme_sub, .Digital).starts_with("-")
+    let ar = Locale.parse("ar")?
+    assert format_duration(ar, DurationFields { days: 2i64, hours: 1i64 }, .Long) == "يومان وساعة"
+}
+
+test "15-section BDAT BlobProvider serves out-of-band units, per, ranges, timeSeparator, skeletons, and intervals" {
+    let raw = make_test_bdat_pack_v15()
+    let blob = BlobProvider.from_bytes(move raw)?
+    assert blob.section_count(12u32) == 3u64
+    assert blob.section_count(13u32) == 1u64
+    assert blob.section_count(14u32) == 2u64
+
+    let haw = Locale.parse("haw")?
+    let d1 = std.time.date(2026i32, 12u8, 26u8)?
+    let d2 = std.time.date(2026i32, 12u8, 28u8)?
+    provide { DataProvider.Blob(blob) } {
+        let opts = MeasureOptions.default().with_width(.Long).with_number(NumberOptions.fixed(0u8))
+        assert format_measure_with_provider(haw, decimal.Decimal.from_i64(1i64), .Length(.Kilometer), opts) == "1 kilomita"
+        assert format_measure_with_provider(haw, decimal.Decimal.from_i64(5i64), .Length(.Kilometer), opts) == "5 kilomitas"
+        assert DataProvider.unit_per_pattern(haw, .Long) == "{0} i ka {1}"
+        assert DataProvider.range_pattern(haw) == "{0}..{1}"
+        assert DataProvider.time_separator(haw) == ";"
+        assert format_duration_with_provider(haw, DurationFields { hours: 2i64, minutes: 5i64, seconds: 9i64 }, .Digital) == "2;05;09"
+        assert format_number_range_with_provider(haw, decimal.Decimal.from_i64(10i64), decimal.Decimal.from_i64(20i64), NumberOptions.fixed(0u8)) == "10..20"
+        assert format_date_skeleton_with_provider(haw, d1, .YMMMd) == "26 Dec 2026 HAW"
+        assert format_date_range_with_provider(haw, d1, d2, .YMMMd) == "26..28 Dec 2026"
+    }
+}

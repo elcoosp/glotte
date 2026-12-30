@@ -1,0 +1,301 @@
+/// Official Unicode CLDR cardinal and ordinal plural test vectors across 23+ languages.
+namespace i18n
+
+test "CLDR cardinal plurals for English, German, Dutch, Swedish, Finnish, Danish, Turkish" {
+    let en = Locale.parse("en")?
+    assert plural_cardinal_i64(en, 0i64) == .Other
+    assert plural_cardinal_i64(en, 1i64) == .One
+    assert plural_cardinal_i64(en, -1i64) == .One
+    assert plural_cardinal_i64(en, 2i64) == .Other
+    // 1.0 has v = 1 != 0 -> Other in English ("1.0 items").
+    assert plural_cardinal_decimal(en, decimal.Decimal.parse("1.0")?) == .Other
+    assert plural_cardinal_decimal(en, decimal.Decimal.parse("1")?) == .One
+    // Compact 1c3 (1K = 1000) -> Other in English!
+    assert plural_cardinal(en, PluralOperands.parse("1c3")?) == .Other
+
+    for tag in ["de", "nl", "sv", "fi"] {
+        let loc = Locale.parse(tag)?
+        assert plural_cardinal_i64(loc, 0i64) == .Other
+        assert plural_cardinal_i64(loc, 1i64) == .One
+        assert plural_cardinal_i64(loc, 2i64) == .Other
+    }
+
+    // Danish: 0.1, 1, 1.5 -> One; 0, 2, 2.5 -> Other.
+    let da = Locale.parse("da")?
+    assert plural_cardinal_i64(da, 0i64) == .Other
+    assert plural_cardinal_i64(da, 1i64) == .One
+    assert plural_cardinal_decimal(da, decimal.Decimal.parse("0.1")?) == .One
+    assert plural_cardinal_decimal(da, decimal.Decimal.parse("1.5")?) == .One
+    assert plural_cardinal_decimal(da, decimal.Decimal.parse("2.5")?) == .Other
+
+    // Turkish: n = 1 (including 1.0) -> One.
+    let tr = Locale.parse("tr")?
+    assert plural_cardinal_i64(tr, 0i64) == .Other
+    assert plural_cardinal_i64(tr, 1i64) == .One
+    assert plural_cardinal_decimal(tr, decimal.Decimal.parse("1.0")?) == .One
+    assert plural_cardinal_i64(tr, 2i64) == .Other
+}
+
+test "CLDR cardinal plurals for French, Spanish, Italian, Portuguese, and Hindi" {
+    // French: 0 -> One, 1 -> One, 2 -> Other, 1_000_000 -> Many, 1.2c6 -> Many.
+    let fr = Locale.parse("fr")?
+    assert plural_cardinal_i64(fr, 0i64) == .One
+    assert plural_cardinal_i64(fr, 1i64) == .One
+    assert plural_cardinal_decimal(fr, decimal.Decimal.parse("1.5")?) == .One
+    assert plural_cardinal_i64(fr, 2i64) == .Other
+    assert plural_cardinal_i64(fr, 1_000_000i64) == .Many
+    assert plural_cardinal_i64(fr, 2_000_000i64) == .Many
+    assert plural_cardinal(fr, PluralOperands.from_decimal_compact(decimal.Decimal.parse("1.2")?, 6u32)) == .Many
+
+    // Spanish: 1 & 1.0 -> One, 1_000_000 -> Many.
+    let es = Locale.parse("es")?
+    assert plural_cardinal_i64(es, 0i64) == .Other
+    assert plural_cardinal_i64(es, 1i64) == .One
+    assert plural_cardinal_decimal(es, decimal.Decimal.parse("1.0")?) == .One
+    assert plural_cardinal_i64(es, 2i64) == .Other
+    assert plural_cardinal_i64(es, 1_000_000i64) == .Many
+
+    // Italian: 1 -> One, 1.0 -> Other, 1_000_000 -> Many.
+    let it = Locale.parse("it")?
+    assert plural_cardinal_i64(it, 1i64) == .One
+    assert plural_cardinal_decimal(it, decimal.Decimal.parse("1.0")?) == .Other
+    assert plural_cardinal_i64(it, 1_000_000i64) == .Many
+
+    // Portuguese (pt-BR vs pt-PT).
+    let pt_br = Locale.parse("pt-BR")?
+    assert plural_cardinal_i64(pt_br, 0i64) == .One
+    assert plural_cardinal_i64(pt_br, 1i64) == .One
+    assert plural_cardinal_i64(pt_br, 2i64) == .Other
+    assert plural_cardinal_i64(pt_br, 1_000_000i64) == .Many
+
+    let pt_pt = Locale.parse("pt-PT")?
+    assert plural_cardinal_i64(pt_pt, 0i64) == .Other
+    assert plural_cardinal_i64(pt_pt, 1i64) == .One
+    assert plural_cardinal_i64(pt_pt, 2i64) == .Other
+
+    // Hindi: 0, 0.5, 1, 1.0 -> One; 1.5, 2 -> Other.
+    let hi = Locale.parse("hi")?
+    assert plural_cardinal_i64(hi, 0i64) == .One
+    assert plural_cardinal_decimal(hi, decimal.Decimal.parse("0.5")?) == .One
+    assert plural_cardinal_i64(hi, 1i64) == .One
+    assert plural_cardinal_decimal(hi, decimal.Decimal.parse("1.0")?) == .One
+    assert plural_cardinal_decimal(hi, decimal.Decimal.parse("1.5")?) == .Other
+    assert plural_cardinal_i64(hi, 2i64) == .Other
+}
+
+test "CLDR cardinal plurals for Polish, Russian, Ukrainian, Czech, Romanian, and East Asian" {
+    // Polish: 1 -> One; 2..4, 22..24 -> Few; 0, 5..21, 101, 112 -> Many; 1.5 -> Other.
+    let pl = Locale.parse("pl")?
+    assert plural_cardinal_i64(pl, 0i64) == .Many
+    assert plural_cardinal_i64(pl, 1i64) == .One
+    for n in [2i64, 3i64, 4i64, 22i64, 23i64, 24i64, 122i64] {
+        assert plural_cardinal_i64(pl, n) == .Few
+    }
+    for n in [5i64, 11i64, 12i64, 13i64, 14i64, 20i64, 21i64, 101i64, 112i64] {
+        assert plural_cardinal_i64(pl, n) == .Many
+    }
+    assert plural_cardinal_decimal(pl, decimal.Decimal.parse("1.5")?) == .Other
+
+    // Russian & Ukrainian: 1, 21, 101 -> One; 2..4, 22..24 -> Few; 0, 5..20, 111, 112 -> Many; 1.5 -> Other.
+    for tag in ["ru", "uk"] {
+        let loc = Locale.parse(tag)?
+        assert plural_cardinal_i64(loc, 0i64) == .Many
+        for n in [1i64, 21i64, 31i64, 101i64] {
+            assert plural_cardinal_i64(loc, n) == .One
+        }
+        for n in [2i64, 3i64, 4i64, 22i64, 23i64, 24i64] {
+            assert plural_cardinal_i64(loc, n) == .Few
+        }
+        for n in [5i64, 11i64, 12i64, 14i64, 20i64, 111i64, 112i64] {
+            assert plural_cardinal_i64(loc, n) == .Many
+        }
+        assert plural_cardinal_decimal(loc, decimal.Decimal.parse("1.5")?) == .Other
+    }
+
+    // Czech: 1 -> One; 2..4 -> Few; decimals -> Many; 0, 5 -> Other.
+    let cs = Locale.parse("cs")?
+    assert plural_cardinal_i64(cs, 0i64) == .Other
+    assert plural_cardinal_i64(cs, 1i64) == .One
+    assert plural_cardinal_i64(cs, 3i64) == .Few
+    assert plural_cardinal_i64(cs, 5i64) == .Other
+    assert plural_cardinal_decimal(cs, decimal.Decimal.parse("1.5")?) == .Many
+
+    // Romanian: 1 -> One; 0, 2..19, 101..119, decimals -> Few; 20, 100, 120 -> Other.
+    let ro = Locale.parse("ro")?
+    assert plural_cardinal_i64(ro, 0i64) == .Few
+    assert plural_cardinal_i64(ro, 1i64) == .One
+    assert plural_cardinal_i64(ro, 19i64) == .Few
+    assert plural_cardinal_i64(ro, 20i64) == .Other
+    assert plural_cardinal_i64(ro, 101i64) == .Few
+    assert plural_cardinal_i64(ro, 120i64) == .Other
+    assert plural_cardinal_decimal(ro, decimal.Decimal.parse("1.5")?) == .Few
+
+    // Invariant Asian locales always return Other.
+    for tag in ["zh-Hans", "ja", "ko", "id", "vi", "th"] {
+        let loc = Locale.parse(tag)?
+        assert plural_cardinal_i64(loc, 0i64) == .Other
+        assert plural_cardinal_i64(loc, 1i64) == .Other
+        assert plural_cardinal_i64(loc, 2i64) == .Other
+    }
+}
+
+test "CLDR ordinal plurals and PluralOperands edge cases" {
+    let en = Locale.parse("en")?
+    assert plural_ordinal_i64(en, 1i64) == .One
+    assert plural_ordinal_i64(en, 2i64) == .Two
+    assert plural_ordinal_i64(en, 3i64) == .Few
+    assert plural_ordinal_i64(en, 4i64) == .Other
+    assert plural_ordinal_i64(en, 11i64) == .Other
+    assert plural_ordinal_i64(en, 12i64) == .Other
+    assert plural_ordinal_i64(en, 13i64) == .Other
+    assert plural_ordinal_i64(en, 21i64) == .One
+    assert plural_ordinal_i64(en, 22i64) == .Two
+    assert plural_ordinal_i64(en, 23i64) == .Few
+    assert plural_ordinal_decimal(en, decimal.Decimal.parse("1.5")?) == .Other
+
+    assert plural_ordinal_i64(Locale.parse("fr")?, 1i64) == .One
+    assert plural_ordinal_i64(Locale.parse("fr")?, 2i64) == .Other
+    assert plural_ordinal_i64(Locale.parse("it")?, 8i64) == .Many
+    assert plural_ordinal_i64(Locale.parse("it")?, 11i64) == .Many
+    assert plural_ordinal_i64(Locale.parse("it")?, 80i64) == .Many
+    assert plural_ordinal_i64(Locale.parse("it")?, 800i64) == .Many
+    assert plural_ordinal_i64(Locale.parse("it")?, 9i64) == .Other
+
+    let hi = Locale.parse("hi")?
+    assert plural_ordinal_i64(hi, 1i64) == .One
+    assert plural_ordinal_i64(hi, 2i64) == .Two
+    assert plural_ordinal_i64(hi, 3i64) == .Two
+    assert plural_ordinal_i64(hi, 4i64) == .Few
+    assert plural_ordinal_i64(hi, 5i64) == .Other
+    assert plural_ordinal_i64(hi, 6i64) == .Many
+
+    let sv = Locale.parse("sv")?
+    assert plural_ordinal_i64(sv, 1i64) == .One
+    assert plural_ordinal_i64(sv, 2i64) == .One
+    assert plural_ordinal_i64(sv, 11i64) == .Other
+    assert plural_ordinal_i64(sv, 12i64) == .Other
+    assert plural_ordinal_i64(sv, 21i64) == .One
+
+    let uk = Locale.parse("uk")?
+    assert plural_ordinal_i64(uk, 3i64) == .Few
+    assert plural_ordinal_i64(uk, 13i64) == .Other
+    assert plural_ordinal_i64(uk, 23i64) == .Few
+
+    // Category keyword roundtrip & i64.MIN / Decimal.MAX overflow safety.
+    assert PluralCategory.parse("ONE") == .Some(.One)
+    assert PluralCategory.parse("zero") == .Some(.Zero)
+    assert PluralCategory.parse("unknown").is_none()
+    assert PluralCategory.Few.as_str() == "few"
+
+    let op_min = PluralOperands.from_i64(std.i64.MIN)
+    assert op_min.neg && op_min.i == 9223372036854775808u64
+    let op_max = PluralOperands.from_decimal(decimal.Decimal.MAX)
+    assert plural_cardinal(Locale.parse("ru")?, op_max) == .Many
+    let op_frac = PluralOperands.parse("1.50")?
+    assert op_frac.i == 1u64 && op_frac.v == 2u32 && op_frac.w == 1u32 && op_frac.f == 50u64 && op_frac.t == 5u64
+    // Extreme compact exponents must complete in O(1) without looping or trapping.
+    let op_huge_c = PluralOperands.from_decimal_compact(decimal.Decimal.ONE, std.u32.MAX)
+    assert op_huge_c.c == std.u32.MAX
+    assert plural_cardinal(Locale.parse("fr")?, op_huge_c) == .Many
+    let op_zero_c = PluralOperands.from_decimal_compact(decimal.Decimal.ZERO, 1_000_000_000u32)
+    assert op_zero_c.i == 0u64
+    // Danish high-precision nonzero fraction (< 10^-20) still satisfies t != 0.
+    assert plural_cardinal_decimal(Locale.parse("da")?, decimal.Decimal.parse("0.000000000000000000001")?) == .One
+}
+
+test "CLDR v48 6-category plurals for Arabic, Hebrew, Welsh, Slovenian, and Lithuanian" {
+    // Arabic (ar): all 6 categories (Zero, One, Two, Few, Many, Other).
+    let ar = Locale.parse("ar")?
+    assert plural_cardinal_i64(ar, 0i64) == .Zero
+    assert plural_cardinal_decimal(ar, decimal.Decimal.parse("0.0")?) == .Zero
+    assert plural_cardinal_i64(ar, 1i64) == .One
+    assert plural_cardinal_decimal(ar, decimal.Decimal.parse("1.0")?) == .One
+    assert plural_cardinal_i64(ar, 2i64) == .Two
+    assert plural_cardinal_decimal(ar, decimal.Decimal.parse("2.0")?) == .Two
+    for n in [3i64, 4i64, 10i64, 103i64, 107i64, 110i64, 1003i64] {
+        assert plural_cardinal_i64(ar, n) == .Few
+    }
+    assert plural_cardinal_decimal(ar, decimal.Decimal.parse("3.0")?) == .Few
+    for n in [11i64, 12i64, 25i64, 99i64, 111i64, 199i64, 1011i64] {
+        assert plural_cardinal_i64(ar, n) == .Many
+    }
+    assert plural_cardinal_decimal(ar, decimal.Decimal.parse("11.0")?) == .Many
+    for n in [100i64, 101i64, 102i64, 200i64, 201i64, 202i64, 1000i64] {
+        assert plural_cardinal_i64(ar, n) == .Other
+    }
+    for s in ["0.1", "0.5", "1.5", "2.5", "3.5", "11.5"] {
+        assert plural_cardinal_decimal(ar, decimal.Decimal.parse(s)?) == .Other
+    }
+    assert plural_ordinal_i64(ar, 1i64) == .Other
+
+    // Hebrew (he): One (i=1,v=0 or i=0,v!=0), Two (i=2,v=0), Other.
+    let he = Locale.parse("he")?
+    assert plural_cardinal_i64(he, 1i64) == .One
+    assert plural_cardinal_decimal(he, decimal.Decimal.parse("0.0")?) == .One
+    assert plural_cardinal_decimal(he, decimal.Decimal.parse("0.5")?) == .One
+    assert plural_cardinal_i64(he, 2i64) == .Two
+    for n in [0i64, 3i64, 10i64, 20i64, 30i64, 100i64] {
+        assert plural_cardinal_i64(he, n) == .Other
+    }
+    assert plural_cardinal_decimal(he, decimal.Decimal.parse("1.0")?) == .Other
+    assert plural_cardinal_decimal(he, decimal.Decimal.parse("2.0")?) == .Other
+    assert plural_ordinal_i64(he, 2i64) == .Other
+
+    // Welsh (cy): all 6 categories for BOTH cardinal and ordinal!
+    let cy = Locale.parse("cy")?
+    assert plural_cardinal_i64(cy, 0i64) == .Zero
+    assert plural_cardinal_i64(cy, 1i64) == .One
+    assert plural_cardinal_i64(cy, 2i64) == .Two
+    assert plural_cardinal_i64(cy, 3i64) == .Few
+    assert plural_cardinal_i64(cy, 6i64) == .Many
+    for n in [4i64, 5i64, 7i64, 10i64, 100i64] {
+        assert plural_cardinal_i64(cy, n) == .Other
+    }
+    assert plural_cardinal_decimal(cy, decimal.Decimal.parse("1.5")?) == .Other
+    for n in [0i64, 7i64, 8i64, 9i64] { assert plural_ordinal_i64(cy, n) == .Zero }
+    assert plural_ordinal_i64(cy, 1i64) == .One
+    assert plural_ordinal_i64(cy, 2i64) == .Two
+    assert plural_ordinal_i64(cy, 3i64) == .Few
+    assert plural_ordinal_i64(cy, 4i64) == .Few
+    assert plural_ordinal_i64(cy, 5i64) == .Many
+    assert plural_ordinal_i64(cy, 6i64) == .Many
+    assert plural_ordinal_i64(cy, 10i64) == .Other
+
+    // Slovenian (sl): One (%100=1), Two (%100=2), Few (%100=3..4 or v!=0), Other.
+    let sl = Locale.parse("sl")?
+    for n in [1i64, 101i64, 201i64, 1001i64] { assert plural_cardinal_i64(sl, n) == .One }
+    for n in [2i64, 102i64, 202i64, 1002i64] { assert plural_cardinal_i64(sl, n) == .Two }
+    for n in [3i64, 4i64, 103i64, 104i64, 203i64] { assert plural_cardinal_i64(sl, n) == .Few }
+    for s in ["0.0", "1.0", "1.5", "2.0", "10.5"] {
+        assert plural_cardinal_decimal(sl, decimal.Decimal.parse(s)?) == .Few
+    }
+    for n in [0i64, 5i64, 11i64, 100i64, 105i64] { assert plural_cardinal_i64(sl, n) == .Other }
+    assert plural_ordinal_i64(sl, 1i64) == .Other
+
+    // Lithuanian (lt): One, Few, Many (f!=0), Other.
+    let lt = Locale.parse("lt")?
+    for n in [1i64, 21i64, 31i64, 101i64, 121i64] { assert plural_cardinal_i64(lt, n) == .One }
+    assert plural_cardinal_decimal(lt, decimal.Decimal.parse("1.0")?) == .One
+    for n in [2i64, 3i64, 9i64, 22i64, 29i64, 102i64] { assert plural_cardinal_i64(lt, n) == .Few }
+    assert plural_cardinal_decimal(lt, decimal.Decimal.parse("2.0")?) == .Few
+    for s in ["0.1", "0.5", "1.5", "10.5"] {
+        assert plural_cardinal_decimal(lt, decimal.Decimal.parse(s)?) == .Many
+    }
+    for n in [0i64, 10i64, 11i64, 12i64, 19i64, 20i64, 30i64, 100i64, 111i64, 119i64] {
+        assert plural_cardinal_i64(lt, n) == .Other
+    }
+    assert plural_cardinal_decimal(lt, decimal.Decimal.parse("0.0")?) == .Other
+    assert plural_ordinal_i64(lt, 1i64) == .Other
+
+    // required_plural_categories matches CLDR v48 categories.
+    assert required_plural_categories(ar, false) == [.Zero, .One, .Two, .Few, .Many, .Other]
+    assert required_plural_categories(cy, false) == [.Zero, .One, .Two, .Few, .Many, .Other]
+    assert required_plural_categories(cy, true) == [.Zero, .One, .Two, .Few, .Many, .Other]
+    assert required_plural_categories(he, false) == [.One, .Two, .Other]
+    assert required_plural_categories(sl, false) == [.One, .Two, .Few, .Other]
+    assert required_plural_categories(lt, false) == [.One, .Few, .Many, .Other]
+    assert required_plural_categories(Locale.parse("pl")?, false) == [.One, .Few, .Many, .Other]
+    assert required_plural_categories(Locale.parse("en")?, false) == [.One, .Other]
+    assert required_plural_categories(Locale.parse("en")?, true) == [.One, .Two, .Few, .Other]
+    assert required_plural_categories(Locale.parse("ja")?, false) == [.Other]
+}

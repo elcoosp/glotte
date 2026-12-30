@@ -1,0 +1,133 @@
+/// Unicode MessageFormat 2.0 `:unit`, `:list`, `:offset`, and `signDisplay` formatters.
+namespace i18n
+
+/// Resolves a localized unit label for common media/technical shorthands, passing custom labels through.
+priv fn localized_unit_label(locale: Locale, unit: str) -> str {
+    let raw = locale.language.raw
+    let is_ru = raw == 0x7275000000000000u64
+    let is_uk = raw == 0x756B000000000000u64
+    let is_fr_pl = raw == 0x6672000000000000u64 || raw == 0x706C000000000000u64
+    if unit == "px" { return if is_ru { "пикс." } else if is_uk { "пікс." } else { "px" } }
+    if unit == "ms" { return if is_ru || is_uk { "мс" } else { "ms" } }
+    if unit == "dB" || unit == "db" { return if is_ru || is_uk { "дБ" } else { "dB" } }
+    if unit == "MP" || unit == "mp" { return if is_fr_pl { "Mpx" } else if is_ru || is_uk { "МП" } else { "MP" } }
+    if unit == "MP/s" || unit == "mp/s" { return if is_fr_pl { "Mpx/s" } else if is_ru || is_uk { "МП/с" } else { "MP/s" } }
+    unit.clone()
+}
+
+/// Formats `:unit` into `out` from `MessageArg.Unit` or numeric operand + `unit` option.
+/// Preserves media shorthand compatibility (`px`, `ms`, `dB`, `MP`, `MP/s`) and leverages
+/// CLDR `MeasureUnit` formatting for standard CLDR unit identifiers (with optional `width`).
+priv fn format_mf2_unit_into(
+    locale: Locale,
+    raw_arg: Option<MessageArg>,
+    unit_opt: Option<str>,
+    width_opt: Option<str>,
+    min_dp_opt: Option<u8>,
+    max_dp_opt: Option<u8>,
+    use_grouping: bool,
+    mut out: std.bytes.Bytes,
+) -> Result<(), FormatErrorKind> needs { DataProvider } {
+    let (dec, unit_raw): (decimal.Decimal, str) = match raw_arg {
+        .Some(.Unit { value, unit }) => (value, match unit_opt { .Some(u) => u.clone(), .None => unit.clone() })
+        other => {
+            let .Some(d) = arg_to_decimal_strict(other, false) else { return .Err(.BadOperand) }
+            let .Some(u) = unit_opt else { return .Err(.BadOption) }
+            (d, u.clone())
+        }
+    }
+    if unit_raw.is_empty() { return .Err(.BadOption) }
+    let width: UnitWidth = match width_opt {
+        .None | .Some("short") => .Short, .Some("narrow") => .Narrow, .Some("long") => .Long
+        _ => return .Err(.BadOption)
+    }
+    let min_dp = min_dp_opt ?? 0u8
+    let max_dp = max_dp_opt ?? std.num.max<u8>(min_dp, 3u8)
+    let num_opts = NumberOptions { min_fraction_digits: min_dp, max_fraction_digits: max_dp, use_grouping, rounding: .HalfEven }
+    if MeasureUnit.parse(unit_raw) is .Some(mu) {
+        format_measure_with_provider_into(locale, dec, mu, MeasureOptions { width, number: num_opts }, mut out)
+        return .Ok(())
+    }
+    format_decimal_with_provider_into(locale, dec, num_opts, mut out)
+    out.push_str(NBSP)
+    out.push_str(localized_unit_label(locale, unit_raw))
+    .Ok(())
+}
+
+/// Formats `:list` into `out` from `MessageArg.List` (or single scalar fallback).
+priv fn format_mf2_list_into(
+    locale: Locale,
+    raw_arg: Option<MessageArg>,
+    list_type_opt: Option<str>,
+    mut out: std.bytes.Bytes,
+) -> Result<(), FormatErrorKind> {
+    let lt: ListType = match list_type_opt {
+        .None | .Some("conjunction") => .Conjunction
+        .Some("disjunction") => .Disjunction
+        .Some("unit") => .Unit
+        _ => return .Err(.BadOption)
+    }
+    match raw_arg {
+        .Some(.List(items)) => {
+            format_list_into(locale, items.view_of(), lt, mut out)
+            .Ok(())
+        }
+        .Some(.Text(s)) => {
+            out.push_str(s)
+            .Ok(())
+        }
+        .None => .Err(.BadOperand)
+        other => {
+            out.push_str(arg_to_raw_str(other))
+            .Ok(())
+        }
+    }
+}
+
+/// Resolves `:offset` delta (`add` XOR `subtract`, non-negative integer) and returns adjusted decimal.
+priv fn resolve_mf2_offset(
+    dec: decimal.Decimal,
+    add_opt: Option<str>,
+    sub_opt: Option<str>,
+) -> Result<decimal.Decimal, FormatErrorKind> {
+    let has_add = add_opt.is_some()
+    let has_sub = sub_opt.is_some()
+    if has_add == has_sub {
+        return .Err(.BadOption)
+    }
+    let delta_str = add_opt ?? (sub_opt ?? "")
+    let parsed: Option<u64> = try std.text.parse_u64(delta_str)
+    let .Some(delta_u) = parsed else { return .Err(.BadOption) }
+    let delta = decimal.Decimal.from_u64(delta_u)
+    if has_add {
+        match (try dec.checked_add(delta)) {
+            .Ok(v) => .Ok(v)
+            .Err(_) => .Err(.BadOperand)
+        }
+    } else {
+        match (try dec.checked_sub(delta)) {
+            .Ok(v) => .Ok(v)
+            .Err(_) => .Err(.BadOperand)
+        }
+    }
+}
+
+/// Formats a decimal with optional `signDisplay` (`auto`, `always`, `exceptZero`, `never`).
+priv fn format_decimal_with_sign_into(
+    locale: Locale,
+    dec: decimal.Decimal,
+    options: NumberOptions,
+    sign_display: str,
+    mut out: std.bytes.Bytes,
+) needs { DataProvider } {
+    if sign_display == "never" {
+        format_decimal_with_provider_into(locale, dec.abs(), options, mut out)
+        return
+    }
+    let is_neg = dec.is_negative()
+    let is_zero = dec.is_zero()
+    if !is_neg && (sign_display == "always" || (sign_display == "exceptZero" && !is_zero)) {
+        out.push_byte(43u8) // '+'
+    }
+    format_decimal_with_provider_into(locale, dec, options, mut out)
+}

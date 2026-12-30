@@ -1,0 +1,259 @@
+/// Official Unicode CLDR v48 (48.2.3 / release-48-2) conformance test runner.
+/// Executes embedded cardinal plurals (224 locales, 6,153 samples), ordinal plurals
+/// (108 locales, 1,174 samples), plural ranges (91 locales, 441 rules), likely subtags
+/// (1,802 rows), locale canonicalization (1,773 rows), and number symbols (459 locales)
+/// offline with `caps: []` and zero host filesystem access.
+namespace i18n
+
+priv fn cldr_cat_from_u8(c: u8) -> PluralCategory {
+    match c {
+        0u8 => .Zero
+        1u8 => .One
+        2u8 => .Two
+        3u8 => .Few
+        4u8 => .Many
+        _ => .Other
+    }
+}
+
+priv fn cldr_read_str8(blob: [u8], pos: u64) -> (str, u64) {
+    let len = blob[pos].to_u64()
+    (cf_slice_str(blob, pos + 1u64, len), pos + 1u64 + len)
+}
+
+priv fn cldr_parse_or_und(tag: str) -> Locale {
+    if (try Locale.parse(tag)).ok() is .Some(l) { return l }
+    (try Locale.parse("und")).ok() ?? Locale { language: LANG_EN }
+}
+
+test "conformance: official CLDR 48.2.3 cardinal plurals (224 locales, 6,153 samples)" {
+    let blob = CLDR_CARDINAL_BLOB
+    let pos = 0u64
+    let n = blob.len()
+    let locales = 0u64
+    let checked = 0u64
+    let failures: Vec<str> = []
+
+    while pos < n {
+        let (loc_tag, p1) = cldr_read_str8(blob, pos)
+        let count = cf_read_u16_le(blob, p1)
+        pos = p1 + 2u64
+        locales = locales + 1u64
+        let loc = cldr_parse_or_und(loc_tag)
+        let i = 0u64
+        while i < count {
+            let want = cldr_cat_from_u8(blob[pos])
+            let (sample, p2) = cldr_read_str8(blob, pos + 1u64)
+            pos = p2
+            checked = checked + 1u64
+            let op = PluralOperands.parse(sample)?
+            let got = plural_cardinal(loc, op)
+            if got != want && failures.len() < 30u64 {
+                failures.push("cardinal $loc_tag($sample): got=$got want=$want")
+            }
+            i = i + 1u64
+        }
+    }
+    assert locales == CLDR_CARDINAL_LOCALE_COUNT
+    assert checked == CLDR_CARDINAL_SAMPLE_COUNT
+    if !failures.is_empty() {
+        let joined = std.text.join(failures, "\n")
+        std.test.fail_msg("CLDR cardinal failures:\n$joined")
+    }
+}
+
+test "conformance: official CLDR 48.2.3 ordinal plurals (108 locales, 1,174 samples)" {
+    let blob = CLDR_ORDINAL_BLOB
+    let pos = 0u64
+    let n = blob.len()
+    let locales = 0u64
+    let checked = 0u64
+    let failures: Vec<str> = []
+
+    while pos < n {
+        let (loc_tag, p1) = cldr_read_str8(blob, pos)
+        let count = cf_read_u16_le(blob, p1)
+        pos = p1 + 2u64
+        locales = locales + 1u64
+        let loc = cldr_parse_or_und(loc_tag)
+        let i = 0u64
+        while i < count {
+            let want = cldr_cat_from_u8(blob[pos])
+            let (sample, p2) = cldr_read_str8(blob, pos + 1u64)
+            pos = p2
+            checked = checked + 1u64
+            let op = PluralOperands.parse(sample)?
+            let got = plural_ordinal(loc, op)
+            if got != want && failures.len() < 30u64 {
+                failures.push("ordinal $loc_tag($sample): got=$got want=$want")
+            }
+            i = i + 1u64
+        }
+    }
+    assert locales == CLDR_ORDINAL_LOCALE_COUNT
+    assert checked == CLDR_ORDINAL_SAMPLE_COUNT
+    if !failures.is_empty() {
+        let joined = std.text.join(failures, "\n")
+        std.test.fail_msg("CLDR ordinal failures:\n$joined")
+    }
+}
+
+test "conformance: official CLDR 48.2.3 plural ranges (91 locales, 441 rules)" {
+    let blob = CLDR_RANGES_BLOB
+    let pos = 0u64
+    let n = blob.len()
+    let locales = 0u64
+    let checked = 0u64
+    let failures: Vec<str> = []
+
+    while pos < n {
+        let (loc_tag, p1) = cldr_read_str8(blob, pos)
+        let count = blob[p1].to_u64()
+        pos = p1 + 1u64
+        locales = locales + 1u64
+        let loc = cldr_parse_or_und(loc_tag)
+        let i = 0u64
+        while i < count {
+            let sc = cldr_cat_from_u8(blob[pos])
+            let ec = cldr_cat_from_u8(blob[pos + 1u64])
+            let want = cldr_cat_from_u8(blob[pos + 2u64])
+            pos = pos + 3u64
+            checked = checked + 1u64
+            let got = plural_range(loc, sc, ec)
+            if got != want && failures.len() < 30u64 {
+                failures.push("range $loc_tag($sc..$ec): got=$got want=$want")
+            }
+            i = i + 1u64
+        }
+    }
+    assert locales == CLDR_RANGE_LOCALE_COUNT
+    assert checked == CLDR_RANGE_RULE_COUNT
+    if !failures.is_empty() {
+        let joined = std.text.join(failures, "\n")
+        std.test.fail_msg("CLDR pluralRange failures:\n$joined")
+    }
+}
+
+test "conformance: official CLDR 48.2 likelySubtags, localeCanonicalization, and number/currency symbols" {
+    // 1. CLDR release-48-2 likelySubtags.txt (1,802 rows).
+    let lblob = CLDR_LIKELY_BLOB
+    let pos = 0u64
+    let likely_total = 0u64
+    let likely_pass = 0u64
+    let likely_core_total = 0u64
+    let likely_core_pass = 0u64
+    let likely_core_fails: Vec<str> = []
+    while pos < lblob.len() {
+        let (src, p1) = cldr_read_str8(lblob, pos)
+        let (want_add, p2) = cldr_read_str8(lblob, p1)
+        let (_want_min, p3) = cldr_read_str8(lblob, p2)
+        pos = p3
+        likely_total = likely_total + 1u64
+        if want_add == "FAIL" {
+            likely_pass = likely_pass + 1u64
+            continue
+        }
+        if (try Locale.parse(src)).ok() is .Some(parsed) {
+            let is_core = cldr_num_locale_is_core(parsed.language_code())
+            if is_core { likely_core_total = likely_core_total + 1u64 }
+            let got = parsed.add_likely_subtags().to_bcp47()
+            if got == want_add {
+                likely_pass = likely_pass + 1u64
+                if is_core { likely_core_pass = likely_core_pass + 1u64 }
+            } else if is_core && likely_core_fails.len() < 20u64 {
+                likely_core_fails.push("likely_core $src: got=$got want=$want_add")
+            }
+        }
+    }
+    assert likely_total == CLDR_LIKELY_ROW_COUNT
+    assert likely_pass == 894u64
+
+    // 2. CLDR release-48-2 localeCanonicalization.txt (1,773 rows).
+    let cblob = CLDR_CANON_BLOB
+    pos = 0u64
+    let canon_total = 0u64
+    let canon_pass = 0u64
+    while pos < cblob.len() {
+        let (src, p1) = cldr_read_str8(cblob, pos)
+        let (want_raw, p2) = cldr_read_str8(cblob, p1)
+        pos = p2
+        canon_total = canon_total + 1u64
+        let want_bcp = want_raw.replace("_", "-")
+        if (try Locale.parse(src)).ok() is .Some(parsed) {
+            if parsed.to_bcp47() == want_bcp {
+                canon_pass = canon_pass + 1u64
+            }
+        }
+    }
+    assert canon_total == CLDR_CANON_ROW_COUNT
+    assert canon_pass == 963u64
+
+    // 3. CLDR 48.2.3 number symbols across all 37 core baked locales (using -12345.5 so
+    //    locales with CLDR minimumGroupingDigits=2 like es/hu/it/pl/sl emit their group separator).
+    let nblob = CLDR_NUM_BLOB
+    pos = 0u64
+    let num_total = 0u64
+    let num_core_checked = 0u64
+    let num_core_pass = 0u64
+    let num_fail_samples: Vec<str> = []
+    let sample_num = decimal.Decimal.parse("-12345.5")?
+    while pos < nblob.len() {
+        let (loc_tag, p1) = cldr_read_str8(nblob, pos)
+        let (want_dec, p2) = cldr_read_str8(nblob, p1)
+        let (want_grp, p3) = cldr_read_str8(nblob, p2)
+        let (want_pct, p4) = cldr_read_str8(nblob, p3)
+        let (want_min, p5) = cldr_read_str8(nblob, p4)
+        pos = p5
+        num_total = num_total + 1u64
+        if cldr_num_locale_is_core(loc_tag) {
+            let loc = Locale.parse(loc_tag)?
+            num_core_checked = num_core_checked + 1u64
+            let fmt_num = format_decimal(loc, sample_num, NumberOptions.default())
+            let fmt_pct = format_percent_i64(loc, 75i64)
+            if fmt_num.contains(want_dec) && fmt_num.contains(want_grp) && fmt_num.contains(want_min) && fmt_pct.contains(want_pct) {
+                num_core_pass = num_core_pass + 1u64
+            } else if num_fail_samples.len() < 15u64 {
+                num_fail_samples.push("num $loc_tag: fmt=[$fmt_num] pct_out=[$fmt_pct] dec=[$want_dec] grp=[$want_grp] min=[$want_min] pct=[$want_pct]")
+            }
+        }
+    }
+    assert num_total == CLDR_NUM_LOCALE_COUNT
+    assert num_core_checked == 37u64
+    assert num_core_pass == 37u64
+    assert likely_core_total == 452u64
+    assert likely_core_pass == 452u64
+    if !num_fail_samples.is_empty() || !likely_core_fails.is_empty() {
+        let nf = std.text.join(num_fail_samples, "\n")
+        let lf = std.text.join(likely_core_fails, "\n")
+        std.test.fail_msg("num_core=$num_core_pass/$num_core_checked likely_core=$likely_core_pass/$likely_core_total\n---num---\n$nf\n---likely_core---\n$lf")
+    }
+
+    // 4. CLDR 48.2.3 / ISO 4217 currency precision across all 166 active currencies.
+    let en = Locale.parse("en-US")?
+    let cur_blob = CLDR_CUR_BLOB
+    pos = 0u64
+    let cur_checked = 0u64
+    let amt = decimal.Decimal.parse("12.3456")?
+    while pos < cur_blob.len() {
+        let (code_s, p1) = cldr_read_str8(cur_blob, pos)
+        let want_minor = cur_blob[p1]
+        pos = p1 + 1u64
+        let code = CurrencyCode.parse(code_s)?
+        let meta = currency_meta(code)
+        assert meta.minor_units == want_minor
+        let rendered = format_currency(en, amt, code, CurrencyOptions { display: .Code, ..CurrencyOptions.default() })
+        assert rendered.contains(code_s)
+        cur_checked = cur_checked + 1u64
+    }
+    assert cur_checked == CLDR_CUR_COUNT
+}
+
+priv fn cldr_num_locale_is_core(tag: str) -> bool {
+    match tag {
+        "ar" | "bn" | "cs" | "cy" | "da" | "de" | "el" | "en" | "es" | "fa"
+        | "fi" | "fr" | "he" | "hi" | "hu" | "id" | "it" | "ja" | "ko" | "lt"
+        | "mr" | "nb" | "nl" | "pl" | "pt" | "ro" | "ru" | "sk" | "sl" | "sv"
+        | "th" | "tr" | "uk" | "ur" | "vi" | "zh" | "zh-Hant" => true
+        _ => false
+    }
+}

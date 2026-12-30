@@ -1,0 +1,499 @@
+/// Statistical microbenchmarks (`blood bench`) for hot `i18n` code paths.
+namespace i18n
+
+priv fn bench_loc(tag: str) -> Locale {
+    (try Locale.parse(tag)).ok() ?? Locale { language: LANG_EN }
+}
+
+priv const BENCH_EN_SAVE: str = r#".input {$count :number}
+.match $count
+one {{Saved {#bold}{$count} file{/bold}}}
+* {{Saved {#bold}{$count} files{/bold}}}"#
+
+priv const BENCH_ES_SAVE: str = r#".input {$count :number}
+.match $count
+one {{Guardado {#bold}{$count} archivo{/bold}}}
+* {{Guardados {#bold}{$count} archivos{/bold}}}"#
+
+/// Benchmark BCP 47 parsing and canonicalization (`zh-CN`, `pt_BR`, `en-US`).
+pub fn bench_locale_parse(mut b: std.perf.Bencher) -> u64 {
+    let acc = 0u64
+    while b.step() {
+        if (try Locale.parse("zh-CN")).ok() is .Some(l1) { acc = acc.wrapping_add(l1.language.len()) }
+        if (try Locale.parse("pt_BR")).ok() is .Some(l2) { acc = acc.wrapping_add(l2.language.len()) }
+        if (try Locale.parse("en-Latn-US")).ok() is .Some(l3) { acc = acc.wrapping_add(l3.language.len()) }
+    }
+    acc
+}
+
+/// Benchmark HTTP `Accept-Language` parsing + RFC 4647 lookup across 15 supported locales.
+pub fn bench_negotiate_lookup(mut b: std.perf.Bencher) -> u64 {
+    let tags = ["en", "es", "zh-Hans", "hi", "fr", "de", "ja", "pt-BR", "nl", "ko", "pl", "it", "ru", "tr", "id"]
+    let supported: Vec<Locale> = []
+    for tag in tags {
+        if (try Locale.parse(tag)).ok() is .Some(loc) { supported.push(move loc) }
+    }
+    let def_loc = bench_loc("en")
+    let header = "zh-CN,zh;q=0.9,es-MX;q=0.8,en-GB;q=0.7,en;q=0.5"
+    let acc = 0u64
+    while b.step() { acc = acc.wrapping_add(negotiate_lookup(header, supported.view_of(), def_loc).language.len()) }
+    acc
+}
+
+/// Benchmark zero-allocation CLDR cardinal plural evaluation across Polish, Russian, and French.
+pub fn bench_plural_cardinal(mut b: std.perf.Bencher) -> u64 {
+    let pl = bench_loc("pl"); let ru = bench_loc("ru"); let fr = bench_loc("fr")
+    let acc = 0u64; let n = 0i64
+    while b.step() {
+        let c1 = plural_cardinal_i64(pl, n); let c2 = plural_cardinal_i64(ru, n); let c3 = plural_cardinal_i64(fr, n)
+        acc = acc.wrapping_add((if c1 == .Few { 1u64 } else { 0u64 }) + (if c2 == .One { 2u64 } else { 0u64 }) + (if c3 == .Many { 4u64 } else { 0u64 }))
+        n = (n + 1i64) % 10000i64
+    }
+    acc
+}
+
+/// Benchmark buffer-backed zero-allocation decimal number formatting with Indian 3,2 grouping.
+pub fn bench_format_number_indian(mut b: std.perf.Bencher) -> u64 {
+    let hi = bench_loc("hi-IN")
+    let val = (try decimal.Decimal.parse("1234567.89")).ok() ?? decimal.Decimal.ZERO
+    let opts = NumberOptions.fixed(2u8)
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let acc = 0u64
+    while b.step() {
+        out.clear()
+        format_decimal_into(hi, val, opts, mut out)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
+
+/// Benchmark buffer-backed zero-allocation ISO 4217 currency formatting.
+pub fn bench_format_currency_decimal(mut b: std.perf.Bencher) -> u64 {
+    let de = bench_loc("de-DE")
+    let val = (try decimal.Decimal.parse("12345.67")).ok() ?? decimal.Decimal.ZERO
+    let opts = CurrencyOptions.default()
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let acc = 0u64
+    while b.step() {
+        out.clear()
+        format_currency_into(de, val, .EUR, opts, mut out)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
+
+/// Benchmark ICU1 plural + XSS-safe HTML message rendering.
+pub fn bench_format_message_plural_html(mut b: std.perf.Bencher) -> u64 {
+    let en = bench_loc("en-US")
+    let tpl = "Saved {count, plural, =0 {no items} one {# item} other {# items}} for {user}."
+    let args = [arg_i64("count", 42i64), arg_str("user", "Ada <admin>")]
+    let acc = 0u64
+    while b.step() {
+        if (try format_message_html(en, tpl, args)).ok() is .Some(h) { acc = acc.wrapping_add(h.as_str().len()) }
+    }
+    acc
+}
+
+/// Benchmark 6-category Arabic, Slovenian, and Lithuanian cardinal plural evaluation.
+pub fn bench_plural_arabic_slovenian(mut b: std.perf.Bencher) -> u64 {
+    let ar = bench_loc("ar")
+    let sl = bench_loc("sl")
+    let lt = bench_loc("lt")
+    let acc = 0u64
+    let n = 0i64
+    while b.step() {
+        let c1 = plural_cardinal_i64(ar, n)
+        let c2 = plural_cardinal_i64(sl, n)
+        let c3 = plural_cardinal_i64(lt, n)
+        acc = acc.wrapping_add(if c1 == .Many { 1u64 } else { 0u64 })
+        acc = acc.wrapping_add(if c2 == .Two { 2u64 } else { 0u64 })
+        acc = acc.wrapping_add(if c3 == .Few { 4u64 } else { 0u64 })
+        n = (n + 1i64) % 1000i64
+    }
+    acc
+}
+
+/// Benchmark zero-allocation locale-aware decimal parsing (`"1.234.567,89"` in `de-DE`).
+pub fn bench_parse_decimal_de(mut b: std.perf.Bencher) -> u64 {
+    let de = bench_loc("de-DE")
+    let acc = 0u64
+    while b.step() {
+        if (try parse_decimal(de, "1.234.567,89")).ok() is .Some(d) { acc = acc.wrapping_add(d.mantissa_lo()) }
+    }
+    acc
+}
+
+/// Benchmark Unicode MessageFormat 2.0 `.input` + `.match` + inline markup HTML rendering.
+pub fn bench_mf2_match_markup(mut b: std.perf.Bencher) -> u64 {
+    let en = bench_loc("en-US")
+    let tpl = r#".input {$count :number}
+.match $count
+0 {{No files}}
+one {{Saved {#bold}{$count} file{/bold}}}
+* {{Saved {#bold}{$count} files{/bold} ({$size :bytes})}}"#
+    let args = [arg_i64("count", 42i64), arg_u64("size", 12_400_000u64)]
+    let acc = 0u64
+    while b.step() {
+        if (try format_mf2_html(en, tpl, args)).ok() is .Some(h) { acc = acc.wrapping_add(h.as_str().len()) }
+    }
+    acc
+}
+
+/// Benchmark bounded nested-JSON catalog loading (`Catalog.from_json`).
+pub fn bench_catalog_from_json(mut b: std.perf.Bencher) -> u64 {
+    let en = bench_loc("en")
+    let payload = r#"{"nav":{"home":"Home","docs":"Docs","pricing":"Pricing"},"hero":{"title":"Compress images","cta":"Start now"},"status":{"saved":"{$count :number} files saved"}}"#
+    let acc = 0u64
+    while b.step() {
+        if (try Catalog.from_json(en, en, payload)).ok() is .Some(cat) { acc = acc.wrapping_add(cat.locales().len()) }
+    }
+    acc
+}
+
+/// Benchmark pre-compiled ICU1 plural + XSS-safe HTML zero-allocation rendering.
+pub fn bench_compiled_message_plural_html(mut b: std.perf.Bencher) -> u64 {
+    let en = bench_loc("en-US")
+    let tpl = "Saved {count, plural, =0 {no items} one {# item} other {# items}} for {user}."
+    let .Some(compiled) = (try CompiledMessage.compile(tpl)).ok() else { return 0u64 }
+    let args = [arg_i64("count", 42i64), arg_str("user", "Ada <admin>")]
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    let acc = 0u64
+    while b.step() {
+        out.clear()
+        compiled.format_html_into(en, args, mut out)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
+
+/// Benchmark pre-compiled MF2 `.input` + `.match` + inline markup zero-allocation HTML rendering.
+pub fn bench_compiled_mf2_match_markup(mut b: std.perf.Bencher) -> u64 {
+    let en = bench_loc("en-US")
+    let tpl = r#".input {$count :number}
+.match $count
+0 {{No files}}
+one {{Saved {#bold}{$count} file{/bold}}}
+* {{Saved {#bold}{$count} files{/bold} ({$size :bytes})}}"#
+    let .Some(compiled) = (try CompiledMessage.compile(tpl)).ok() else { return 0u64 }
+    let args = [arg_i64("count", 42i64), arg_u64("size", 12_400_000u64)]
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    let acc = 0u64
+    while b.step() {
+        out.clear()
+        compiled.format_html_into(en, args, mut out)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
+
+/// Benchmark `CompiledCatalog` fallback lookup + zero-allocation HTML rendering (`es-MX` -> `es`).
+pub fn bench_compiled_catalog_format_into(mut b: std.perf.Bencher) -> u64 {
+    let en = bench_loc("en")
+    let es = bench_loc("es")
+    let es_mx = bench_loc("es-MX")
+    let cat = Catalog.new(en)
+    cat.add_locale(en, [("save", BENCH_EN_SAVE)])
+    cat.add_locale(es, [("save", BENCH_ES_SAVE)])
+    let .Some(compiled) = (try cat.compile()).ok() else { return 0u64 }
+    let args = [arg_i64("count", 42i64)]
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    let acc = 0u64
+    while b.step() {
+        out.clear()
+        if (try compiled.format_html_into(es_mx, "save", args, mut out)).is_ok() { acc = acc.wrapping_add(out.len()) }
+    }
+    acc
+}
+
+/// Benchmark zero-clone `Translator.from_compiled` construction + `html_into` rendering.
+pub fn bench_translator_from_compiled(mut b: std.perf.Bencher) -> u64 {
+    let en = bench_loc("en-US")
+    let cat = Catalog.new(en)
+    cat.add_locale(en, [("save", BENCH_EN_SAVE)])
+    let .Some(compiled) = (try cat.compile()).ok() else { return 0u64 }
+    let args = [arg_i64("count", 42i64)]
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    let acc = 0u64
+    while b.step() {
+        let tr = Translator.from_compiled(en, compiled)
+        out.clear()
+        if (try tr.html_into("save", args, mut out)).is_ok() { acc = acc.wrapping_add(out.len()) }
+    }
+    acc
+}
+
+/// Benchmark `provide { Localizer.Catalog }` zero-allocation `Localizer.html_into` rendering.
+pub fn bench_localizer_catalog_html_into(mut b: std.perf.Bencher) -> u64 {
+    let en = bench_loc("en")
+    let es = bench_loc("es")
+    let es_mx = bench_loc("es-MX")
+    let cat = Catalog.new(en)
+    cat.add_locale(en, [("save", BENCH_EN_SAVE)])
+    cat.add_locale(es, [("save", BENCH_ES_SAVE)])
+    let .Some(compiled) = (try cat.compile()).ok() else { return 0u64 }
+    let args = [arg_i64("count", 42i64)]
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    let acc = 0u64
+    provide { Localizer.Catalog(es_mx, compiled) } {
+        while b.step() {
+            out.clear()
+            if (try Localizer.html_into("save", args, mut out)).is_ok() { acc = acc.wrapping_add(out.len()) }
+        }
+    }
+    acc
+}
+
+/// Benchmark localized Eastern Arabic (`ar-SA`) digit normalization + decimal parsing.
+pub fn bench_parse_decimal_arab(mut b: std.perf.Bencher) -> u64 {
+    let ar_sa = bench_loc("ar-SA")
+    let acc = 0u64
+    while b.step() {
+        if (try parse_decimal(ar_sa, "١٬٢٣٤٬٥٦٧٫٨٩")).ok() is .Some(d) { acc = acc.wrapping_add(d.mantissa_lo()) }
+    }
+    acc
+}
+
+/// Benchmark pure `provide { DataProvider.Baked }` CLDR v48 plural, range, currency, and date queries.
+pub fn bench_data_provider_baked(mut b: std.perf.Bencher) -> u64 {
+    let ar = bench_loc("ar")
+    let pl = bench_loc("pl-PL")
+    let acc = 0u64
+    let n = 0i64
+    provide { DataProvider.Baked } {
+        while b.step() {
+            let c = DataProvider.plural_cardinal(ar, PluralOperands.from_i64(n))
+            let r = DataProvider.plural_range(ar, c, .Other)
+            let m = DataProvider.currency_meta(.KWD)
+            let mon = DataProvider.month_name(pl, 1u8, false, .Format)
+            acc = acc.wrapping_add(if r == .Other { 1u64 } else { 2u64 })
+            acc = acc.wrapping_add(m.minor_units.to_u64() + mon.len())
+            n = (n + 1i64) % 1000i64
+        }
+    }
+    acc
+}
+
+/// Benchmark zero-allocation Unicode 18.0.0 UAX #9 P2/P3 first-strong `TextDirection.detect`.
+pub fn bench_text_direction_detect(mut b: std.perf.Bencher) -> u64 {
+    let acc = 0u64
+    while b.step() {
+        if TextDirection.detect("123 שלום עולם") == .Some(.Rtl) { acc = acc.wrapping_add(1u64) }
+        if TextDirection.detect("Hello world 2026") == .Some(.Ltr) { acc = acc.wrapping_add(2u64) }
+        if TextDirection.detect("${BIDI_FSI}مرحبا${BIDI_PDI} Ada") == .Some(.Ltr) { acc = acc.wrapping_add(4u64) }
+    }
+    acc
+}
+
+/// Benchmark pre-compiled MF2 `:datetime` + automatic BiDi `<bdi>` zero-allocation HTML rendering.
+pub fn bench_compiled_mf2_datetime_bidi(mut b: std.perf.Bencher) -> u64 {
+    let en = bench_loc("en-US")
+    let tpl = r#"User {$user} logged in at {$when :datetime dateStyle=medium timeStyle=short}"#
+    let .Some(compiled) = (try CompiledMessage.compile(tpl)).ok() else { return 0u64 }
+    let d = (try std.time.date(2026i32, 12u8, 28u8)).ok() ?? std.time.Date { year: 2026i32, month: 12u8, day: 28u8 }
+    let tod = std.time.TimeOfDay { hour: 15u8, minute: 30u8, second: 0u8, nano: 0u32 }
+    let dt = std.time.DateTime { date: d, time: tod }
+    let args = [arg_str("user", "יוסי"), arg_datetime("when", dt)]
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    let acc = 0u64
+    while b.step() {
+        out.clear()
+        compiled.format_html_into(en, args, mut out)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
+
+/// Benchmark zero-allocation CLDR `MeasureUnit` formatting (Slavic pluralized long + compound `Per`).
+pub fn bench_format_measure_into(mut b: std.perf.Bencher) -> u64 {
+    let pl = bench_loc("pl-PL")
+    let en = bench_loc("en-US")
+    let v5 = decimal.Decimal.from_i64(5i64)
+    let v8 = (try decimal.Decimal.parse("6.4")).ok() ?? decimal.Decimal.ZERO
+    let opts_long = MeasureOptions { width: .Long, number: NumberOptions.fixed(0u8) }
+    let opts_per = MeasureOptions { width: .Short, number: NumberOptions.fixed(1u8) }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let acc = 0u64
+    while b.step() {
+        out.clear()
+        format_measure_into(pl, v5, .Length(.Kilometer), opts_long, mut out)
+        acc = acc.wrapping_add(out.len())
+        out.clear()
+        format_measure_into(en, v8, .Per(.Volume(.Liter), .Length(.Kilometer)), opts_per, mut out)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
+
+/// Benchmark zero-allocation `DurationFormat` (`Short` unit list + `Digital` clock).
+pub fn bench_format_duration_into(mut b: std.perf.Bencher) -> u64 {
+    let en = bench_loc("en-US")
+    let fi = bench_loc("fi-FI")
+    let fields = DurationFields { hours: 2i64, minutes: 15i64, seconds: 30i64 }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let acc = 0u64
+    while b.step() {
+        out.clear()
+        format_duration_into(en, fields, .Short, mut out)
+        acc = acc.wrapping_add(out.len())
+        out.clear()
+        format_duration_into(fi, fields, .Digital, mut out)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
+
+/// Benchmark zero-allocation localized currency, pluralized measure, and CLDR date ranges.
+pub fn bench_format_ranges_into(mut b: std.perf.Bencher) -> u64 {
+    let en = bench_loc("en-US")
+    let pl = bench_loc("pl-PL")
+    let s10 = (try decimal.Decimal.parse("10.00")).ok() ?? decimal.Decimal.ZERO
+    let e25 = (try decimal.Decimal.parse("25.00")).ok() ?? decimal.Decimal.ZERO
+    let d1 = (try std.time.date(2026i32, 12u8, 26u8)).ok() ?? std.time.Date { year: 2026i32, month: 12u8, day: 26u8 }
+    let d2 = (try std.time.date(2026i32, 12u8, 28u8)).ok() ?? std.time.Date { year: 2026i32, month: 12u8, day: 28u8 }
+    let c_opts = CurrencyOptions.default()
+    let m_opts = MeasureOptions { width: .Long, number: NumberOptions.fixed(0u8) }
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    let acc = 0u64
+    while b.step() {
+        out.clear(); format_currency_range_into(en, s10, e25, .USD, c_opts, mut out); acc = acc.wrapping_add(out.len())
+        out.clear(); format_measure_range_into(pl, decimal.Decimal.from_i64(1i64), decimal.Decimal.from_i64(5i64), .Length(.Kilometer), m_opts, mut out); acc = acc.wrapping_add(out.len())
+        out.clear(); format_date_range_into(en, d1, d2, .YMMMd, mut out); acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
+
+/// Benchmark zero-allocation CLDR `DateSkeleton` (`yMMMdjm` + `yMMMM` standalone).
+pub fn bench_format_date_skeleton_into(mut b: std.perf.Bencher) -> u64 {
+    let en = bench_loc("en-US")
+    let pl = bench_loc("pl-PL")
+    let d = (try std.time.date(2026i32, 12u8, 26u8)).ok() ?? std.time.Date { year: 2026i32, month: 12u8, day: 26u8 }
+    let dt = std.time.DateTime { date: d, time: std.time.TimeOfDay { hour: 15u8, minute: 30u8, second: 0u8, nano: 0u32 } }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let acc = 0u64
+    while b.step() {
+        out.clear()
+        format_datetime_skeleton_into(en, dt, .YMMMdJm, mut out)
+        acc = acc.wrapping_add(out.len())
+        out.clear()
+        format_date_skeleton_into(pl, d, .YMMMM, mut out)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
+
+/// Benchmark SIMD-accelerated ASCII fast-path `Collator.compare`.
+pub fn bench_collator_ascii_simd(mut b: std.perf.Bencher) -> u64 {
+    let col = Collator.new(bench_loc("en-US"), CollatorOptions.default())
+    let a = "internationalization-service-alpha-01"
+    let c = "internationalization-service-alpha-02"
+    let acc = 0u64
+    while b.step() {
+        if col.compare(a, c) == .Less { acc = acc.wrapping_add(1u64) }
+    }
+    acc
+}
+
+/// Benchmark zero-allocation Unicode UCA/CLDR `Collator.sort_key_into` (Swedish + German phonebook).
+pub fn bench_collator_unicode_sort_key_into(mut b: std.perf.Bencher) -> u64 {
+    let sv = Collator.new(bench_loc("sv-SE"), CollatorOptions.default())
+    let de_pb = Collator.new(bench_loc("de-DE-u-co-phonebk"), CollatorOptions.default())
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    let acc = 0u64
+    while b.step() {
+        out.clear()
+        sv.sort_key_into("Åbo Ängelholm Örebro", mut out)
+        acc = acc.wrapping_add(out.len())
+        if de_pb.compare("Mäler", "Maeler") == .Greater { acc = acc.wrapping_add(1u64) }
+    }
+    acc
+}
+
+/// Benchmark zero-allocation locale-aware `to_upper_into`, `to_lower_into`, and `to_title_into`.
+pub fn bench_case_map_locale_into(mut b: std.perf.Bencher) -> u64 {
+    let tr = bench_loc("tr-TR")
+    let el = bench_loc("el-GR")
+    let nl = bench_loc("nl-NL")
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let acc = 0u64
+    while b.step() {
+        out.clear()
+        to_upper_into(tr, "istanbul", mut out)
+        acc = acc.wrapping_add(out.len())
+        out.clear()
+        to_lower_into(el, "ΟΔΥΣΣΕΥΣ", mut out)
+        acc = acc.wrapping_add(out.len())
+        out.clear()
+        to_title_into(nl, "ijsland", mut out)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
+
+/// Benchmark zero-copy UAX #29 `WordSegmenter` and CLDR-suppressed `SentenceSegmenter`.
+pub fn bench_segmenter_word_sentence(mut b: std.perf.Bencher) -> u64 {
+    let en = bench_loc("en-US")
+    let text = "Dr. Ada met Mr. Smith, e.g. Prof. Knuth in Berlin. Next sentence!"
+    let acc = 0u64
+    while b.step() {
+        let w = WordSegmenter.new(text)
+        while w.next() is .Some((s, e)) {
+            if WordSegmenter.is_word_like(text, (s, e)) { acc = acc.wrapping_add(e - s) }
+        }
+        let ss = SentenceSegmenter.for_locale(en, text)
+        while ss.next() is .Some((s, e)) { acc = acc.wrapping_add(e - s) }
+    }
+    acc
+}
+
+/// Benchmark bounded ARB JSON loading (`Catalog.from_arb`) with `@key` typed placeholder contracts.
+pub fn bench_catalog_from_arb(mut b: std.perf.Bencher) -> u64 {
+    let en = bench_loc("en-US")
+    let payload = r#"{"@@locale":"en-US","nav.home":"Home","@nav.home":{"description":"Home link"},"hero.welcome":"Welcome, {name}! {count, plural, one {# file} other {# files}}","@hero.welcome":{"placeholders":{"name":{"type":"str"},"count":{"type":"int"}}}}"#
+    let acc = 0u64
+    while b.step() {
+        if (try Catalog.from_arb(en, en, payload)).ok() is .Some(cat) { acc = acc.wrapping_add(cat.keys().len()) }
+    }
+    acc
+}
+
+/// Benchmark bounded XLIFF 2.0 and Gettext `.po` plural catalog loading.
+pub fn bench_catalog_from_xliff_po(mut b: std.perf.Bencher) -> u64 {
+    let pl = bench_loc("pl-PL")
+    let xliff = "<xliff version=\"2.0\" srcLang=\"en-US\" trgLang=\"de-DE\"><file id=\"f\"><unit id=\"nav.home\"><segment><source>Home</source><target>Startseite</target></segment></unit></file></xliff>"
+    let po = "msgctxt \"nav\"\nmsgid \"files\"\nmsgid_plural \"files_p\"\nmsgstr[0] \"{n} plik\"\nmsgstr[1] \"{n} pliki\"\nmsgstr[2] \"{n} plików\"\nmsgstr[3] \"{n} pliku\"\n"
+    let acc = 0u64
+    while b.step() {
+        if (try Catalog.from_xliff(xliff)).ok() is .Some(c1) { acc = acc.wrapping_add(c1.locales().len()) }
+        if (try Catalog.from_po(pl, pl, po)).ok() is .Some(c2) { acc = acc.wrapping_add(c2.keys().len()) }
+    }
+    acc
+}
+
+/// Benchmark `i18n.gen` compile-time audit + codegen and zero-alloc `resolve_static_locale`.
+pub fn bench_i18n_gen_codegen(mut b: std.perf.Bencher) -> u64 {
+    let en = bench_loc("en-US"); let de = bench_loc("de-DE"); let de_at = bench_loc("de-AT")
+    let cat = Catalog.new(en)
+    cat.add_locale(en, [("nav.home", "Home"), ("save", BENCH_EN_SAVE)])
+    cat.add_locale(de, [("nav.home", "Startseite"), ("save", BENCH_EN_SAVE)])
+    let opts = i18n.gen.CodegenOptions.default()
+    let tags = ["en-US", "de-DE", "pt-BR", "zh-Hans", "zh-Hant"]
+    let acc = 0u64
+    while b.step() {
+        let res = i18n.gen.generate_from_catalog(cat, opts)
+        if res.file is .Some(f) { acc = acc.wrapping_add(f.content.len()) }
+        acc = acc.wrapping_add(resolve_static_locale(de_at, tags, 0u64))
+    }
+    acc
+}
+
+/// Benchmark zero-allocation Unicode 18.0.0 NFC normalization (`is_nfc` fast path + `normalize_nfc_into`).
+pub fn bench_normalize_nfc_into(mut b: std.perf.Bencher) -> u64 {
+    let out = std.bytes.Bytes.with_capacity(64u64); let acc = 0u64
+    while b.step() {
+        if is_nfc("Hello, pure-Blood Unicode 18.0.0!") { acc = acc.wrapping_add(1u64) }
+        out.clear()
+        normalize_nfc_into("cafe\u{0301} na\u{0069}\u{0308}ve \u{1100}\u{1161}\u{11A8}", mut out)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}

@@ -5,7 +5,10 @@ pub fn g_loc(tag: str) -> glotte.locale.Locale {
 }
 
 pub fn i_loc(tag: str) -> i18n.Locale {
-    (try i18n.Locale.parse(tag)).ok() ?? i18n.Locale { language: "en", script: .None, r#region: .None, variants: [] }
+    let r = i18n.Locale.parse(tag) catch {
+        _ => return i_loc("en")
+    }
+    r
 }
 
 pub fn g_category_index(c: glotte.plural.Category) -> u64 {

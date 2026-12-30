@@ -1,0 +1,394 @@
+/// Unicode MessageFormat 2.0 (LDML Part 9 / 48.2 ABNF) compact lexer, identifier,
+/// literal, option, attribute, expression, and markup parsers.
+namespace i18n
+
+/// Lightweight `Copy` internal parse error (avoids string-drop code bloat in WASM).
+@derive(Copy, Eq)
+priv struct Mf2ParseError {
+    kind: FormatErrorKind
+    at: u64
+    code: u8
+}
+
+priv fn mf2_err(kind: FormatErrorKind, at: u64, code: u8) -> Mf2ParseError {
+    Mf2ParseError { kind, at, code }
+}
+
+priv const MF2_ERR_MSGS: str = "expected MF2 name\ninvalid MF2 name start\nMF2 name exceeds length limit\nexpected '$' variable name\nexpected MF2 unquoted literal\nNUL byte forbidden in MF2 template\ndangling escape sequence\ninvalid escape sequence\nunclosed '|' quoted literal\nexpected '=' after MF2 option name\nexpected MF2 option value\nexpected '@' attribute\nattribute value must be a literal\nexpected whitespace before MF2 element\ntoo many MF2 options or attributes\nunclosed MF2 expression\nexpression cannot contain only attributes\nunknown MF2 function\nduplicate MF2 option name\nempty MF2 expression\nexpected '}' closing MF2 expression\ninvalid MF2 function option value\ntoo many MF2 declarations\nexpected '{' in declaration\n.input expression must reference a variable\nduplicate, forward-referenced, or self-referential MF2 declaration\nexpected '=' in .local declaration\nexpected '{{' quoted pattern\nunexpected trailing content after MF2 pattern\ninvalid start character in simple MF2 message\ntoo many .match selectors\n.match requires at least one selector\ntoo many .match variants\nduplicate .match variant key tuple\nvariant key count does not match selector count\n.match requires a catch-all '*' variant\nselector requires a function annotation\nunmatched '}' inside MF2 pattern\nnested '{' inside MF2 expression\nunclosed '{{' MF2 quoted pattern\nMF2 template exceeds MAX_TEMPLATE_LEN\ntemplate nesting depth exceeded\nmismatched closing markup tag\nunclosed inline markup tag"
+
+priv fn nth_line_msg(tbl: str, one_based: u8, fallback: str) -> str {
+    if one_based == 0u8 { return fallback.clone() }
+    let raw: [u8] = tbl
+    let n = raw.len()
+    let cur = 1u8
+    let start = 0u64
+    let i = 0u64
+    while i <= n {
+        if i == n || raw[i] == 10u8 {
+            if cur == one_based { return tbl[start..i].clone() }
+            cur = cur + 1u8
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    fallback.clone()
+}
+
+priv fn mf2_err_to_format_error(e: Mf2ParseError) -> FormatError {
+    FormatError { kind: e.kind, at: e.at, detail: nth_line_msg(MF2_ERR_MSGS, e.code, "invalid MF2 syntax") }
+}
+
+priv fn has_ascii_byte(s: str, target: u8) -> bool {
+    let raw: [u8] = s
+    let i = 0u64
+    while i < raw.len() {
+        if raw[i] == target { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn mf2_decode_cp(raw: [u8], at: u64, limit: u64) -> Option<(u32, u64)> {
+    if at >= limit { return .None }
+    let b0 = raw[at]
+    if b0 < 0x80u8 { return .Some((b0.to_u32(), 1u64)) }
+    let clen: u64 = if b0 < 0xE0u8 { 2u64 } else if b0 < 0xF0u8 { 3u64 } else { 4u64 }
+    if clen > limit - at { return .None }
+    .Some(nfc_decode_utf8(raw, at))
+}
+
+priv fn mf2_is_ws_cp(cp: u32) -> bool {
+    cp == 0x20u32 || cp == 0x09u32 || cp == 0x0Au32 || cp == 0x0Du32 || cp == 0x3000u32
+}
+
+priv fn mf2_is_bidi_cp(cp: u32) -> bool {
+    cp == 0x061Cu32 || cp == 0x200Eu32 || cp == 0x200Fu32 || (cp >= 0x2066u32 && cp <= 0x2069u32)
+}
+
+/// Skips optional whitespace `o = *(ws / bidi)`.
+priv fn mf2_skip_o(raw: [u8], from: u64, limit: u64) -> u64 {
+    let i = from
+    while i < limit {
+        let .Some((cp, clen)) = mf2_decode_cp(raw, i, limit) else { break }
+        if mf2_is_ws_cp(cp) || mf2_is_bidi_cp(cp) { i = i + clen } else { break }
+    }
+    i
+}
+
+/// Skips required whitespace `s = *bidi ws o`, returning `(next_pos, matched_s)`.
+priv fn mf2_skip_s(raw: [u8], from: u64, limit: u64) -> (u64, bool) {
+    let i = from
+    let saw_ws = false
+    while i < limit {
+        let .Some((cp, clen)) = mf2_decode_cp(raw, i, limit) else { break }
+        if mf2_is_ws_cp(cp) { saw_ws = true; i = i + clen }
+        else if mf2_is_bidi_cp(cp) { i = i + clen }
+        else { break }
+    }
+    (i, saw_ws)
+}
+
+/// LDML 48.2 ABNF `name-start` predicate.
+priv fn mf2_is_name_start(cp: u32) -> bool {
+    if cp < 0x80u32 {
+        return (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32) || cp == 43u32 || cp == 95u32
+    }
+    if cp < 0xA1u32 { return false }
+    if cp <= 0x061Bu32 { return true }
+    if cp == 0x061Cu32 { return false }
+    if cp <= 0x167Fu32 { return true }
+    if cp == 0x1680u32 { return false }
+    if cp <= 0x1FFFu32 { return true }
+    if (cp >= 0x200Bu32 && cp <= 0x200Du32) || (cp >= 0x2010u32 && cp <= 0x2027u32)
+        || (cp >= 0x2030u32 && cp <= 0x205Eu32) || (cp >= 0x2060u32 && cp <= 0x2065u32)
+        || (cp >= 0x206Au32 && cp <= 0x2FFFu32) || (cp >= 0x3001u32 && cp <= 0xD7FFu32)
+        || (cp >= 0xE000u32 && cp <= 0xFDCFu32) || (cp >= 0xFDF0u32 && cp <= 0xFFFDu32)
+    {
+        return true
+    }
+    if cp >= 0x10000u32 && cp <= 0x10FFFDu32 {
+        let low = cp & 0xFFFFu32
+        return low != 0xFFFEu32 && low != 0xFFFFu32
+    }
+    false
+}
+
+/// LDML 48.2 ABNF `name-char = name-start / DIGIT / "-" / "."`.
+priv fn mf2_is_name_char(cp: u32) -> bool {
+    mf2_is_name_start(cp) || (cp >= 48u32 && cp <= 57u32) || cp == 45u32 || cp == 46u32
+}
+
+/// Parses LDML 48.2 `name = [bidi] name-start *name-char [bidi]`.
+priv fn parse_mf2_name(src: str, raw: [u8], pos: u64, limit: u64) -> Result<(str, u64), Mf2ParseError> {
+    let i = pos
+    if mf2_decode_cp(raw, i, limit) is .Some((cp0, clen0)) {
+        if mf2_is_bidi_cp(cp0) { i = i + clen0 }
+    }
+    let start = i
+    let .Some((cp1, clen1)) = mf2_decode_cp(raw, i, limit) else { return .Err(mf2_err(.SyntaxError, pos, 1u8)) }
+    if !mf2_is_name_start(cp1) { return .Err(mf2_err(.SyntaxError, pos, 2u8)) }
+    let has_non_ascii = cp1 >= 0x80u32
+    i = i + clen1
+    while i < limit {
+        let .Some((cp, clen)) = mf2_decode_cp(raw, i, limit) else { break }
+        if !mf2_is_name_char(cp) { break }
+        if cp >= 0x80u32 { has_non_ascii = true }
+        i = i + clen
+    }
+    let name_end = i
+    if name_end - start > 128u64 { return .Err(mf2_err(.SyntaxError, pos, 3u8)) }
+    if mf2_decode_cp(raw, i, limit) is .Some((cp_t, clen_t)) {
+        if mf2_is_bidi_cp(cp_t) { i = i + clen_t }
+    }
+    let raw_name = src[start..name_end].clone()
+    let canon = if has_non_ascii && !is_nfc(raw_name) { normalize_nfc(raw_name) } else { move raw_name }
+    .Ok((move canon, i))
+}
+
+/// Parses LDML 48.2 `identifier = [namespace ":"] name`.
+priv fn parse_mf2_identifier(src: str, raw: [u8], pos: u64, limit: u64) -> Result<(str, u64), Mf2ParseError> {
+    let (first, after_first) = parse_mf2_name(src, raw, pos, limit)?
+    if after_first < limit && raw[after_first] == 58u8 {
+        let (second, after_second) = parse_mf2_name(src, raw, after_first + 1u64, limit)?
+        let out = std.bytes.Bytes.with_capacity(first.len() + second.len() + 1u64)
+        out.push_str(first)
+        out.push_byte(58u8)
+        out.push_str(second)
+        return .Ok(((try out.into_str()).ok() ?? "", after_second))
+    }
+    .Ok((move first, after_first))
+}
+
+/// Parses LDML 48.2 `variable = "$" name`.
+priv fn parse_mf2_var_checked(src: str, raw: [u8], pos: u64, limit: u64) -> Result<(str, u64), Mf2ParseError> {
+    if pos >= limit || raw[pos] != 36u8 { return .Err(mf2_err(.SyntaxError, pos, 4u8)) }
+    parse_mf2_name(src, raw, pos + 1u64, limit)
+}
+
+/// Parses LDML 48.2 `unquoted-literal = 1*name-char`.
+priv fn parse_mf2_unquoted_checked(src: str, raw: [u8], pos: u64, limit: u64) -> Result<(str, u64), Mf2ParseError> {
+    let i = pos
+    while i < limit {
+        let .Some((cp, clen)) = mf2_decode_cp(raw, i, limit) else { break }
+        if !mf2_is_name_char(cp) { break }
+        i = i + clen
+    }
+    if i == pos || i - pos > 128u64 { return .Err(mf2_err(.SyntaxError, pos, 5u8)) }
+    .Ok((src[pos..i].clone(), i))
+}
+
+/// Parses LDML 48.2 `quoted-literal = "|" *(quoted-char / escaped-char) "|"`.
+priv fn parse_mf2_quoted_checked(src: str, raw: [u8], open_pipe: u64, limit: u64) -> Result<(str, u64), Mf2ParseError> {
+    let i = open_pipe + 1u64
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let seg_start = i
+    while i < limit {
+        let b = raw[i]
+        if b == 0u8 { return .Err(mf2_err(.SyntaxError, i, 6u8)) }
+        if b == 92u8 {
+            if i + 1u64 >= limit { return .Err(mf2_err(.SyntaxError, i, 7u8)) }
+            let next = raw[i + 1u64]
+            if next != 92u8 && next != 124u8 && next != 123u8 && next != 125u8 { return .Err(mf2_err(.SyntaxError, i, 8u8)) }
+            if i > seg_start { out.push_str(src[seg_start..i]) }
+            out.push_byte(next)
+            i = i + 2u64
+            seg_start = i
+            continue
+        }
+        if b == 124u8 {
+            if i > seg_start { out.push_str(src[seg_start..i]) }
+            return .Ok(((try out.into_str()).ok() ?? "", i + 1u64))
+        }
+        i = i + 1u64
+    }
+    .Err(mf2_err(.SyntaxError, open_pipe, 9u8))
+}
+
+priv fn parse_mf2_literal_checked(src: str, raw: [u8], pos: u64, limit: u64) -> Result<(str, u64), Mf2ParseError> {
+    if pos < limit && raw[pos] == 124u8 { return parse_mf2_quoted_checked(src, raw, pos, limit) }
+    parse_mf2_unquoted_checked(src, raw, pos, limit)
+}
+
+priv fn parse_mf2_option_checked(src: str, raw: [u8], pos: u64, limit: u64) -> Result<(Mf2Option, u64), Mf2ParseError> {
+    let (key, after_key) = parse_mf2_identifier(src, raw, pos, limit)?
+    let p = mf2_skip_o(raw, after_key, limit)
+    if p >= limit || raw[p] != 61u8 { return .Err(mf2_err(.SyntaxError, p, 10u8)) }
+    p = mf2_skip_o(raw, p + 1u64, limit)
+    if p >= limit { return .Err(mf2_err(.SyntaxError, p, 11u8)) }
+    if raw[p] == 36u8 {
+        let (vn, after_v) = parse_mf2_var_checked(src, raw, p, limit)?
+        return .Ok((Mf2Option { name: move key, is_var: true, value: move vn }, after_v))
+    }
+    let (lit, after_l) = parse_mf2_literal_checked(src, raw, p, limit)?
+    .Ok((Mf2Option { name: move key, is_var: false, value: move lit }, after_l))
+}
+
+priv fn parse_mf2_attr_checked(src: str, raw: [u8], pos: u64, limit: u64) -> Result<(TagAttr, u64), Mf2ParseError> {
+    if pos >= limit || raw[pos] != 64u8 { return .Err(mf2_err(.SyntaxError, pos, 12u8)) }
+    let (key, after_key) = parse_mf2_identifier(src, raw, pos + 1u64, limit)?
+    let p = mf2_skip_o(raw, after_key, limit)
+    if p < limit && raw[p] == 61u8 {
+        p = mf2_skip_o(raw, p + 1u64, limit)
+        if p >= limit || raw[p] == 36u8 || raw[p] == 64u8 { return .Err(mf2_err(.SyntaxError, p, 13u8)) }
+        let (val, after_v) = parse_mf2_literal_checked(src, raw, p, limit)?
+        return .Ok((TagAttr { name: move key, value: move val }, after_v))
+    }
+    .Ok((TagAttr { name: move key, value: "" }, after_key))
+}
+
+/// Shared parser for `*(s option) *(s attribute)` tails on functions and open/close markup.
+priv fn parse_mf2_opts_and_attrs(
+    src: str,
+    raw: [u8],
+    from: u64,
+    limit: u64,
+    allow_opts: bool,
+    allow_slash: bool,
+) -> Result<(Vec<Mf2Option>, Vec<TagAttr>, u64), Mf2ParseError> {
+    let opts: Vec<Mf2Option> = []
+    let attrs: Vec<TagAttr> = []
+    let tail_from = from
+    let (pos, saw_s) = mf2_skip_s(raw, from, limit)
+    if allow_opts {
+        while pos < limit && raw[pos] != 125u8 && raw[pos] != 64u8 {
+            if allow_slash && raw[pos] == 47u8 { break }
+            if !saw_s { return .Err(mf2_err(.SyntaxError, pos, 14u8)) }
+            if opts.len() >= 16u64 { return .Err(mf2_err(.SyntaxError, pos, 15u8)) }
+            let (opt, after_opt) = parse_mf2_option_checked(src, raw, pos, limit)?
+            if find_option(opts.view_of(), opt.name).is_some() { return .Err(mf2_err(.DuplicateOptionName, pos, 19u8)) }
+            opts.push(move opt)
+            tail_from = after_opt
+            let ns = mf2_skip_s(raw, after_opt, limit)
+            pos = ns.0
+            saw_s = ns.1
+        }
+    }
+    let (apos, asaw) = mf2_skip_s(raw, tail_from, limit)
+    pos = apos
+    saw_s = asaw
+    while pos < limit && raw[pos] != 125u8 {
+        if allow_slash && raw[pos] == 47u8 { break }
+        if raw[pos] != 64u8 { break }
+        if !saw_s { return .Err(mf2_err(.SyntaxError, pos, 14u8)) }
+        if attrs.len() >= 16u64 { return .Err(mf2_err(.SyntaxError, pos, 15u8)) }
+        let (attr, after_a) = parse_mf2_attr_checked(src, raw, pos, limit)?
+        attrs.push(move attr)
+        let ns = mf2_skip_s(raw, after_a, limit)
+        pos = ns.0
+        saw_s = ns.1
+    }
+    .Ok((move opts, move attrs, pos))
+}
+
+priv fn parse_mf2_expr_inner(
+    src: str,
+    raw: [u8],
+    open_brace: u64,
+    limit: u64,
+    strict_builtin_check: bool,
+) -> Result<(Mf2Expr, u64), Mf2ParseError> {
+    let pos = mf2_skip_o(raw, open_brace + 1u64, limit)
+    if pos >= limit { return .Err(mf2_err(.SyntaxError, open_brace, 16u8)) }
+
+    let operand: Mf2Operand = .Empty
+    if raw[pos] == 36u8 {
+        let (vn, after_v) = parse_mf2_var_checked(src, raw, pos, limit)?
+        operand = .Var(move vn)
+        pos = after_v
+    } else if raw[pos] == 124u8 {
+        let (lit, after_l) = parse_mf2_quoted_checked(src, raw, pos, limit)?
+        operand = .Literal(move lit)
+        pos = after_l
+    } else if raw[pos] != 58u8 && raw[pos] != 125u8 {
+        if raw[pos] == 64u8 { return .Err(mf2_err(.SyntaxError, pos, 17u8)) }
+        let (tok, after_t) = parse_mf2_unquoted_checked(src, raw, pos, limit)?
+        operand = .Literal(move tok)
+        pos = after_t
+    }
+
+    let after_operand = pos
+    let (next_pos, saw_s_after_op) = mf2_skip_s(raw, pos, limit)
+    pos = next_pos
+    let func: Option<str> = .None
+    let tail_from = after_operand
+    let has_func = false
+
+    if pos < limit && raw[pos] == 58u8 {
+        if !(operand is .Empty) && !saw_s_after_op { return .Err(mf2_err(.SyntaxError, pos, 14u8)) }
+        let (fn_name, after_fn) = parse_mf2_identifier(src, raw, pos + 1u64, limit)?
+        if strict_builtin_check && !is_known_mf2_func(fn_name) && !has_ascii_byte(fn_name, 58u8) {
+            return .Err(mf2_err(.UnknownFunction, pos, 18u8))
+        }
+        func = .Some(move fn_name)
+        has_func = true
+        tail_from = after_fn
+    }
+
+    if operand is .Empty && !has_func { return .Err(mf2_err(.SyntaxError, open_brace, 20u8)) }
+    let (options, attrs, after_tail) = parse_mf2_opts_and_attrs(src, raw, tail_from, limit, has_func, false)?
+    pos = mf2_skip_o(raw, after_tail, limit)
+    if pos >= limit || raw[pos] != 125u8 { return .Err(mf2_err(.SyntaxError, pos, 21u8)) }
+    let expr = Mf2Expr { operand: move operand, func: move func, options: move options, attrs: move attrs }
+    if strict_builtin_check {
+        if (try validate_mf2_expr_options(expr, open_brace)).is_err() {
+            return .Err(mf2_err(.BadOption, open_brace, 22u8))
+        }
+    }
+    .Ok((move expr, pos + 1u64))
+}
+
+priv fn parse_mf2_expr_checked(
+    src: str,
+    raw: [u8],
+    open_brace: u64,
+    limit: u64,
+    strict_builtin_check: bool,
+) -> Result<(Mf2Expr, u64), FormatError> {
+    match parse_mf2_expr_inner(src, raw, open_brace, limit, strict_builtin_check) {
+        .Ok(v) => .Ok(v)
+        .Err(e) => .Err(mf2_err_to_format_error(e))
+    }
+}
+
+priv fn parse_mf2_markup_inner(
+    src: str,
+    raw: [u8],
+    sigil_pos: u64,
+    limit: u64,
+    allow_slash: bool,
+) -> Result<(str, Vec<Mf2Option>, Vec<TagAttr>, bool, u64), Mf2ParseError> {
+    let (name, after_name) = parse_mf2_identifier(src, raw, sigil_pos + 1u64, limit)?
+    let (opts, attrs, after_tail) = parse_mf2_opts_and_attrs(src, raw, after_name, limit, true, allow_slash)?
+    let pos = mf2_skip_o(raw, after_tail, limit)
+    let standalone = false
+    if allow_slash && pos < limit && raw[pos] == 47u8 {
+        standalone = true
+        pos = pos + 1u64
+    }
+    if pos >= limit || raw[pos] != 125u8 { return .Err(mf2_err(.SyntaxError, pos, 21u8)) }
+    .Ok((move name, move opts, move attrs, standalone, pos + 1u64))
+}
+
+priv fn parse_mf2_open_markup_checked(
+    src: str,
+    raw: [u8],
+    hash_pos: u64,
+    limit: u64,
+) -> Result<(str, Vec<Mf2Option>, Vec<TagAttr>, bool, u64), FormatError> {
+    match parse_mf2_markup_inner(src, raw, hash_pos, limit, true) {
+        .Ok(v) => .Ok(v)
+        .Err(e) => .Err(mf2_err_to_format_error(e))
+    }
+}
+
+priv fn parse_mf2_close_markup_checked(
+    src: str,
+    raw: [u8],
+    slash_pos: u64,
+    limit: u64,
+) -> Result<(str, Vec<Mf2Option>, Vec<TagAttr>, u64), FormatError> {
+    match parse_mf2_markup_inner(src, raw, slash_pos, limit, false) {
+        .Ok((n, o, a, _, end_p)) => .Ok((move n, move o, move a, end_p))
+        .Err(e) => .Err(mf2_err_to_format_error(e))
+    }
+}

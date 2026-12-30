@@ -1,0 +1,280 @@
+/// Pure-Blood Unicode 18.0.0 locale-aware case mapping (`to_upper`, `to_lower`, `to_title`
+/// and zero-allocation `*_into` writers) honoring all 120 `SpecialCasing.txt` rules and
+/// locale tailorings for Turkish/Azerbaijani (`tr`/`az`), German (`de`), Greek (`el`),
+/// Dutch (`nl`), and Lithuanian (`lt`), built on `std.text` simple case tables and UAX #29.
+namespace i18n
+
+priv const CASE_MODE_LOWER: u8 = 0u8
+priv const CASE_MODE_TITLE: u8 = 1u8
+priv const CASE_MODE_UPPER: u8 = 2u8
+
+priv const LANG_TR: Language = Language { raw: 0x7472000000000000u64 }
+priv const LANG_AZ: Language = Language { raw: 0x617A000000000000u64 }
+priv const LANG_LT: Language = Language { raw: 0x6C74000000000000u64 }
+priv const LANG_NL: Language = Language { raw: 0x6E6C000000000000u64 }
+
+/// Returns the locale-aware full Unicode uppercase of `input` (e.g. `de` `"ß"` -> `"SS"`,
+/// `tr`/`az` `"i"` -> `"İ"`, `lt` drops soft-dotted `U+0307` above `i`/`j`).
+pub fn to_upper(locale: Locale, input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len() + 8u64)
+    to_upper_into(locale, input, mut out)
+    (try out.into_str()).ok() ?? ""
+}
+
+/// Appends the locale-aware full Unicode uppercase of `input` into `out` with zero heap
+/// allocations when `out` has sufficient capacity.
+pub fn to_upper_into(locale: Locale, input: str, mut out: std.bytes.Bytes) {
+    let is_tr = is_turkic_case_locale(locale)
+    let is_lt = locale.language == LANG_LT
+    let n = input.len()
+    let i = 0u64
+    while i < n {
+        let d = std.text.decode_char(input, i)
+        let cp: u32 = d.c
+        if is_tr && cp == 0x0069u32 {
+            out.push_str("\u{0130}")
+        } else if is_lt && cp == 0x0307u32 && case_after_soft_dotted(input, i) {
+            // Lithuanian: drop combining dot above after soft-dotted base when uppercasing.
+            let _ = cp
+        } else {
+            push_uncond_or_simple(cp, CASE_MODE_UPPER, mut out)
+        }
+        i = i + d.len
+    }
+}
+
+/// Returns the locale-aware full Unicode lowercase of `input` (e.g. `tr`/`az` `"İ"` -> `"i"`,
+/// `"I"` -> `"ı"`, Greek final sigma `"Σ"` -> `"ς"`, `lt` preserves dot above on `I`/`J`/`Į`).
+pub fn to_lower(locale: Locale, input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len() + 8u64)
+    to_lower_into(locale, input, mut out)
+    (try out.into_str()).ok() ?? ""
+}
+
+/// Appends the locale-aware full Unicode lowercase of `input` into `out` with zero heap
+/// allocations when `out` has sufficient capacity.
+pub fn to_lower_into(locale: Locale, input: str, mut out: std.bytes.Bytes) {
+    let is_tr = is_turkic_case_locale(locale)
+    let is_lt = locale.language == LANG_LT
+    let n = input.len()
+    let i = 0u64
+    while i < n {
+        let d = std.text.decode_char(input, i)
+        let next_i = i + d.len
+        push_lower_scalar(input, i, next_i, d.c, is_tr, is_lt, mut out)
+        i = next_i
+    }
+}
+
+/// Returns the locale-aware full Unicode titlecase of `input` using UAX #29 word boundaries
+/// (e.g. `nl` `"ijsland"` -> `"IJsland"`, `tr`/`az` `"istanbul"` -> `"İstanbul"`,
+/// `el` final sigma, `de` `"straße"` -> `"Straße"`, `lt` soft-dotted rules).
+pub fn to_title(locale: Locale, input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len() + 8u64)
+    to_title_into(locale, input, mut out)
+    (try out.into_str()).ok() ?? ""
+}
+
+/// Appends the locale-aware full Unicode titlecase of `input` into `out` with zero heap
+/// allocations when `out` has sufficient capacity.
+pub fn to_title_into(locale: Locale, input: str, mut out: std.bytes.Bytes) {
+    let is_tr = is_turkic_case_locale(locale)
+    let is_lt = locale.language == LANG_LT
+    let is_nl = locale.language == LANG_NL
+    let seg = WordSegmenter.new(input)
+    while seg.next() is .Some((w_start, w_end)) {
+        let titled = false
+        let titled_soft_dotted = false
+        let i = w_start
+        while i < w_end {
+            let d = std.text.decode_char(input, i)
+            let next_i = i + d.len
+            let cp: u32 = d.c
+            if !titled && unicode_is_cased(cp) {
+                titled = true
+                titled_soft_dotted = is_lt && unicode_is_soft_dotted(cp)
+                // Dutch digraph rule: initial `ij`/`IJ` in a word titlecases both letters (`IJ`).
+                if is_nl && (cp == 0x0069u32 || cp == 0x0049u32) && next_i < w_end {
+                    let d2 = std.text.decode_char(input, next_i)
+                    let cp2: u32 = d2.c
+                    if cp2 == 0x006Au32 || cp2 == 0x004Au32 {
+                        out.push_str("IJ")
+                        i = next_i + d2.len
+                        continue
+                    }
+                }
+                if is_tr && cp == 0x0069u32 {
+                    out.push_str("\u{0130}")
+                } else {
+                    push_uncond_or_simple(cp, CASE_MODE_TITLE, mut out)
+                }
+            } else if titled_soft_dotted {
+                if cp == 0x0307u32 {
+                    titled_soft_dotted = false
+                } else {
+                    let cc = std.text.combining_class(d.c)
+                    if cc == 0u8 || cc == 230u8 { titled_soft_dotted = false }
+                    push_lower_scalar(input, i, next_i, cp, is_tr, is_lt, mut out)
+                }
+            } else {
+                push_lower_scalar(input, i, next_i, cp, is_tr, is_lt, mut out)
+            }
+            i = next_i
+        }
+    }
+}
+
+priv fn is_turkic_case_locale(locale: Locale) -> bool {
+    locale.language == LANG_TR || locale.language == LANG_AZ
+}
+
+priv fn push_lower_scalar(
+    input: str,
+    at: u64,
+    next_at: u64,
+    cp: u32,
+    is_tr: bool,
+    is_lt: bool,
+    mut out: std.bytes.Bytes,
+) {
+    if is_tr {
+        if cp == 0x0130u32 {
+            out.push_byte(105u8)
+            return
+        }
+        if cp == 0x0307u32 && case_after_capital_i(input, at) {
+            return
+        }
+        if cp == 0x0049u32 && !case_before_dot_above(input, next_at) {
+            out.push_str("\u{0131}")
+            return
+        }
+    }
+    if is_lt {
+        if cp == 0x00CCu32 { out.push_str("i\u{0307}\u{0300}"); return }
+        if cp == 0x00CDu32 { out.push_str("i\u{0307}\u{0301}"); return }
+        if cp == 0x0128u32 { out.push_str("i\u{0307}\u{0303}"); return }
+        if (cp == 0x0049u32 || cp == 0x004Au32 || cp == 0x012Eu32) && case_more_above(input, next_at) {
+            if cp == 0x0049u32 { out.push_str("i\u{0307}") }
+            else if cp == 0x004Au32 { out.push_str("j\u{0307}") }
+            else { out.push_str("\u{012F}\u{0307}") }
+            return
+        }
+    }
+    if cp == 0x03A3u32 && case_is_final_sigma(input, at, next_at) {
+        out.push_str("\u{03C2}")
+        return
+    }
+    push_uncond_or_simple(cp, CASE_MODE_LOWER, mut out)
+}
+
+priv fn push_uncond_or_simple(cp: u32, mode: u8, mut out: std.bytes.Bytes) {
+    if unicode_special_casing_span(cp, mode) is .Some((off, len)) {
+        out.push_bytes(CASING_SPECIAL_POOL[off..(off + len)])
+        return
+    }
+    let mapped: u32 = match mode {
+        0u8 => std.text.lower_char(std.text.Char(cp))
+        1u8 => simple_title_scalar(cp)
+        _ => std.text.upper_char(std.text.Char(cp))
+    }
+    let _ = out.push_scalar(mapped)
+}
+
+/// Simple Unicode 18.0.0 titlecase mapping (matching `UnicodeData.txt` field 14, falling back to `upper_char`).
+priv fn simple_title_scalar(cp: u32) -> u32 {
+    if cp >= 0x01C4u32 && cp <= 0x01C6u32 { return 0x01C5u32 }
+    if cp >= 0x01C7u32 && cp <= 0x01C9u32 { return 0x01C8u32 }
+    if cp >= 0x01CAu32 && cp <= 0x01CCu32 { return 0x01CBu32 }
+    if cp >= 0x01F1u32 && cp <= 0x01F3u32 { return 0x01F2u32 }
+    if (cp >= 0x10D0u32 && cp <= 0x10FAu32) || (cp >= 0x10FDu32 && cp <= 0x10FFu32) { return cp }
+    std.text.upper_char(std.text.Char(cp))
+}
+
+/// Unicode Table 3-17 `Final_Sigma`: preceded by `Cased` (skipping `Case_Ignorable`)
+/// and NOT followed by `Cased` (skipping `Case_Ignorable`).
+priv fn case_is_final_sigma(input: str, at: u64, next_at: u64) -> bool {
+    let has_prev = false
+    let scan = at
+    while scan > 0u64 {
+        let p = std.text.char_start_before(input, scan)
+        let d = std.text.decode_char(input, p)
+        if unicode_is_case_ignorable(d.c) {
+            scan = p
+            continue
+        }
+        has_prev = unicode_is_cased(d.c)
+        break
+    }
+    if !has_prev { return false }
+    let n = input.len()
+    let fwd = next_at
+    while fwd < n {
+        let d = std.text.decode_char(input, fwd)
+        if unicode_is_case_ignorable(d.c) {
+            fwd = fwd + d.len
+            continue
+        }
+        if unicode_is_cased(d.c) { return false }
+        break
+    }
+    true
+}
+
+/// Unicode Table 3-17 `After_I`: preceded by `U+0049` (`I`) with only intervening `ccc != 0 && ccc != 230`.
+priv fn case_after_capital_i(input: str, at: u64) -> bool {
+    let scan = at
+    while scan > 0u64 {
+        let p = std.text.char_start_before(input, scan)
+        let d = std.text.decode_char(input, p)
+        let cp: u32 = d.c
+        if cp == 0x0049u32 { return true }
+        let cc = std.text.combining_class(d.c)
+        if cc == 0u8 || cc == 230u8 { return false }
+        scan = p
+    }
+    false
+}
+
+/// Unicode Table 3-17 `Before_Dot`: followed by `U+0307` with only intervening `ccc != 0 && ccc != 230`.
+priv fn case_before_dot_above(input: str, from: u64) -> bool {
+    let n = input.len()
+    let fwd = from
+    while fwd < n {
+        let d = std.text.decode_char(input, fwd)
+        let cp: u32 = d.c
+        if cp == 0x0307u32 { return true }
+        let cc = std.text.combining_class(d.c)
+        if cc == 0u8 || cc == 230u8 { return false }
+        fwd = fwd + d.len
+    }
+    false
+}
+
+/// Unicode Table 3-17 `More_Above`: followed by `ccc == 230` with only intervening `ccc != 0 && ccc != 230`.
+priv fn case_more_above(input: str, from: u64) -> bool {
+    let n = input.len()
+    let fwd = from
+    while fwd < n {
+        let d = std.text.decode_char(input, fwd)
+        let cc = std.text.combining_class(d.c)
+        if cc == 230u8 { return true }
+        if cc == 0u8 { return false }
+        fwd = fwd + d.len
+    }
+    false
+}
+
+/// Unicode Table 3-17 `After_Soft_Dotted`: preceded by `Soft_Dotted` with only intervening `ccc != 0 && ccc != 230`.
+priv fn case_after_soft_dotted(input: str, at: u64) -> bool {
+    let scan = at
+    while scan > 0u64 {
+        let p = std.text.char_start_before(input, scan)
+        let d = std.text.decode_char(input, p)
+        if unicode_is_soft_dotted(d.c) { return true }
+        let cc = std.text.combining_class(d.c)
+        if cc == 0u8 || cc == 230u8 { return false }
+        scan = p
+    }
+    false
+}

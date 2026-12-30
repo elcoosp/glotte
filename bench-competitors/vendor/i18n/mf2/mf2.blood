@@ -1,0 +1,397 @@
+/// Unicode MessageFormat 2.0 (LDML Part 9) AST types, message parser, validator,
+/// and strict `Error` / diagnostic `FormatError` bridge.
+namespace i18n
+
+/// Recorded plural selector branch coverage inside a message template for `CatalogAudit`.
+priv struct PluralSpec {
+    var_name: str
+    ordinal: bool
+    present: Vec<PluralCategory>
+}
+
+priv enum Mf2Operand {
+    Empty
+    Var(str)
+    Literal(str)
+}
+
+priv struct Mf2Option {
+    name: str
+    is_var: bool
+    value: str
+}
+
+priv struct Mf2Expr {
+    operand: Mf2Operand
+    func: Option<str>
+    options: Vec<Mf2Option>
+    attrs: Vec<TagAttr>
+}
+
+priv struct Mf2Decl {
+    is_local: bool
+    name: str
+    expr: Mf2Expr
+}
+
+priv struct Mf2Variant {
+    keys: Vec<str>
+    key_quoted: Vec<bool>
+    body_start: u64
+    body_end: u64
+}
+
+priv struct Mf2Message {
+    decls: Vec<Mf2Decl>
+    selectors: Vec<str>
+    variants: Vec<Mf2Variant>
+    pattern_start: u64
+    pattern_end: u64
+}
+
+/// Detects whether `template` uses Unicode MessageFormat 2.0 syntax (`.input`, `.local`,
+/// `.match`, or top-level `{$var}`, `{#tag}`, `{/tag}`, `{|lit|}`, `{:fn}`, `{lit :fn}`,
+/// `{lit @attr}`) rather than ICU1.
+pub fn is_mf2_template(template: str) -> bool {
+    let raw: [u8] = template
+    let n = raw.len()
+    let p = mf2_skip_o(raw, 0u64, n)
+    if p < n && raw[p] == 46u8 {
+        if mf2_keyword_at(raw, p, n, ".input")
+            || mf2_keyword_at(raw, p, n, ".local")
+            || mf2_keyword_at(raw, p, n, ".match")
+        {
+            return true
+        }
+    }
+    let i = p
+    let depth = 0u64
+    while i < n {
+        let b = raw[i]
+        if b == 92u8 && i + 1u64 < n { i = i + 2u64; continue }
+        if b == 123u8 {
+            if depth == 0u64 {
+                if i + 1u64 < n && raw[i + 1u64] == 123u8 { i = i + 2u64; continue }
+                let next = mf2_skip_o(raw, i + 1u64, n)
+                if next < n {
+                    let nb = raw[next]
+                    if nb == 36u8 || nb == 124u8 || nb == 58u8 { return true }
+                    if (nb == 35u8 || nb == 47u8) && next + 1u64 < n {
+                        if mf2_decode_cp(raw, next + 1u64, n) is .Some((cp, _)) {
+                            if mf2_is_name_start(cp) || mf2_is_bidi_cp(cp) { return true }
+                        }
+                    }
+                    if mf2_decode_cp(raw, next, n) is .Some((cp0, _)) {
+                        if mf2_is_name_char(cp0) {
+                            let k = next
+                            while k < n {
+                                let .Some((cpk, clen)) = mf2_decode_cp(raw, k, n) else { break }
+                                if !mf2_is_name_char(cpk) { break }
+                                k = k + clen
+                            }
+                            let after_lit = mf2_skip_o(raw, k, n)
+                            if after_lit < n && (raw[after_lit] == 58u8 || raw[after_lit] == 64u8) { return true }
+                        }
+                    }
+                }
+            }
+            depth = depth + 1u64
+            i = i + 1u64
+            continue
+        }
+        if b == 125u8 {
+            if depth == 0u64 && i + 1u64 < n && raw[i + 1u64] == 125u8 { i = i + 2u64; continue }
+            if depth > 0u64 { depth = depth - 1u64 }
+            i = i + 1u64
+            continue
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn mf2_keyword_at(raw: [u8], pos: u64, limit: u64, kw: str) -> bool {
+    let kb: [u8] = kw
+    let klen = kb.len()
+    if pos > limit || klen > limit - pos { return false }
+    let i = 0u64
+    while i < klen {
+        if raw[pos + i] != kb[i] { return false }
+        i = i + 1u64
+    }
+    if pos + klen == limit { return true }
+    let .Some((after_cp, _)) = mf2_decode_cp(raw, pos + klen, limit) else { return false }
+    mf2_is_ws_cp(after_cp) || mf2_is_bidi_cp(after_cp) || after_cp == 123u32 || after_cp == 36u32
+}
+
+priv fn parse_mf2_message(src: str) -> Mf2Message fails { Error } {
+    check_template_len(src)?
+    match parse_mf2_message_inner(src, true, false) {
+        .Ok(m) => m
+        .Err(e) => {
+            let fe = mf2_err_to_format_error(e)
+            fail Error.InvalidTemplate { at: fe.at, detail: move fe.detail }
+        }
+    }
+}
+
+priv fn parse_mf2_message_allow_custom(src: str) -> Mf2Message fails { Error } {
+    check_template_len(src)?
+    match parse_mf2_message_inner(src, false, false) {
+        .Ok(m) => m
+        .Err(e) => {
+            let fe = mf2_err_to_format_error(e)
+            fail Error.InvalidTemplate { at: fe.at, detail: move fe.detail }
+        }
+    }
+}
+
+priv fn parse_mf2_message_checked(
+    src: str,
+    strict_builtin_check: bool,
+    strict_selector_ann: bool,
+) -> Result<Mf2Message, FormatError> {
+    match parse_mf2_message_inner(src, strict_builtin_check, strict_selector_ann) {
+        .Ok(m) => .Ok(m)
+        .Err(e) => .Err(mf2_err_to_format_error(e))
+    }
+}
+
+priv fn parse_mf2_message_inner(
+    src: str,
+    strict_builtin_check: bool,
+    strict_selector_ann: bool,
+) -> Result<Mf2Message, Mf2ParseError> {
+    if src.len() > MAX_TEMPLATE_LEN { return .Err(mf2_err(.SyntaxError, 0u64, 41u8)) }
+    let raw: [u8] = src
+    let n = raw.len()
+    let pos = mf2_skip_o(raw, 0u64, n)
+    let decls: Vec<Mf2Decl> = []
+    let seen_vars: Vec<str> = []
+
+    while pos < n {
+        if mf2_keyword_at(raw, pos, n, ".input") {
+            if decls.len() >= MAX_MF2_DECLS { return .Err(mf2_err(.SyntaxError, pos, 23u8)) }
+            pos = mf2_skip_o(raw, pos + 6u64, n)
+            if pos >= n || raw[pos] != 123u8 { return .Err(mf2_err(.SyntaxError, pos, 24u8)) }
+            let (expr, after_expr) = parse_mf2_expr_inner(src, raw, pos, n, strict_builtin_check)?
+            let var_name = match expr.operand {
+                .Var(vn) => vn.clone()
+                _ => return .Err(mf2_err(.SyntaxError, pos, 25u8))
+            }
+            if seen_vars.contains(var_name) || mf2_options_ref_var(expr.options.view_of(), var_name) {
+                return .Err(mf2_err(.DuplicateDeclaration, pos, 26u8))
+            }
+            record_mf2_decl_vars(expr, var_name, mut seen_vars)
+            decls.push(Mf2Decl { is_local: false, name: move var_name, expr: move expr })
+            pos = mf2_skip_o(raw, after_expr, n)
+            continue
+        }
+        if mf2_keyword_at(raw, pos, n, ".local") {
+            if decls.len() >= MAX_MF2_DECLS { return .Err(mf2_err(.SyntaxError, pos, 23u8)) }
+            let (after_s, saw_s) = mf2_skip_s(raw, pos + 6u64, n)
+            if !saw_s { return .Err(mf2_err(.SyntaxError, after_s, 14u8)) }
+            let (var_name, after_var) = parse_mf2_var_checked(src, raw, after_s, n)?
+            let eq_pos = mf2_skip_o(raw, after_var, n)
+            if eq_pos >= n || raw[eq_pos] != 61u8 { return .Err(mf2_err(.SyntaxError, eq_pos, 27u8)) }
+            let expr_pos = mf2_skip_o(raw, eq_pos + 1u64, n)
+            if expr_pos >= n || raw[expr_pos] != 123u8 { return .Err(mf2_err(.SyntaxError, expr_pos, 24u8)) }
+            let (expr, after_expr) = parse_mf2_expr_inner(src, raw, expr_pos, n, strict_builtin_check)?
+            if seen_vars.contains(var_name) || mf2_expr_refs_var(expr, var_name) {
+                return .Err(mf2_err(.DuplicateDeclaration, pos, 26u8))
+            }
+            record_mf2_decl_vars(expr, var_name, mut seen_vars)
+            decls.push(Mf2Decl { is_local: true, name: move var_name, expr: move expr })
+            pos = mf2_skip_o(raw, after_expr, n)
+            continue
+        }
+        break
+    }
+
+    if pos < n && mf2_keyword_at(raw, pos, n, ".match") {
+        return parse_mf2_match_body(src, raw, pos, n, move decls, strict_selector_ann)
+    }
+
+    if !decls.is_empty() {
+        if pos + 1u64 >= n || raw[pos] != 123u8 || raw[pos + 1u64] != 123u8 { return .Err(mf2_err(.SyntaxError, pos, 28u8)) }
+        let body_end = find_mf2_pattern_end_inner(raw, pos, n)?
+        let trail = mf2_skip_o(raw, body_end + 2u64, n)
+        if trail != n { return .Err(mf2_err(.SyntaxError, trail, 29u8)) }
+        return .Ok(Mf2Message { decls: move decls, selectors: [], variants: [], pattern_start: pos + 2u64, pattern_end: body_end })
+    }
+
+    if pos + 1u64 < n && raw[pos] == 123u8 && raw[pos + 1u64] == 123u8 {
+        let body_end = find_mf2_pattern_end_inner(raw, pos, n)?
+        let trail = mf2_skip_o(raw, body_end + 2u64, n)
+        if trail != n { return .Err(mf2_err(.SyntaxError, trail, 29u8)) }
+        return .Ok(Mf2Message { decls: [], selectors: [], variants: [], pattern_start: pos + 2u64, pattern_end: body_end })
+    }
+
+    if pos < n && (raw[pos] == 46u8 || raw[pos] == 0u8) { return .Err(mf2_err(.SyntaxError, pos, 30u8)) }
+    .Ok(Mf2Message { decls: [], selectors: [], variants: [], pattern_start: 0u64, pattern_end: n })
+}
+
+priv fn parse_mf2_match_body(
+    src: str,
+    raw: [u8],
+    match_pos: u64,
+    n: u64,
+    move decls: Vec<Mf2Decl>,
+    strict_selector_ann: bool,
+) -> Result<Mf2Message, Mf2ParseError> {
+    let (pos, saw_s) = mf2_skip_s(raw, match_pos + 6u64, n)
+    if !saw_s { return .Err(mf2_err(.SyntaxError, pos, 14u8)) }
+    let selectors: Vec<str> = []
+    let need_s = false
+    while pos < n && raw[pos] == 36u8 {
+        if need_s && !saw_s { return .Err(mf2_err(.SyntaxError, pos, 14u8)) }
+        if selectors.len() >= MAX_MF2_SELECTORS { return .Err(mf2_err(.SyntaxError, pos, 31u8)) }
+        let (sel_name, after_sel) = parse_mf2_var_checked(src, raw, pos, n)?
+        selectors.push(move sel_name)
+        need_s = true
+        let ns = mf2_skip_s(raw, after_sel, n)
+        pos = ns.0
+        saw_s = ns.1
+    }
+    if selectors.is_empty() { return .Err(mf2_err(.SyntaxError, pos, 32u8)) }
+    if !saw_s || pos >= n { return .Err(mf2_err(.SyntaxError, pos, 14u8)) }
+
+    let variants: Vec<Mf2Variant> = []
+    let has_catchall = false
+    let has_key_mismatch = false
+    while pos < n {
+        if variants.len() >= MAX_TEMPLATE_BRANCHES { return .Err(mf2_err(.SyntaxError, pos, 33u8)) }
+        let keys: Vec<str> = []
+        let key_quoted: Vec<bool> = []
+        let all_star = true
+        let key_need_s = false
+        let key_saw_s = true
+        while pos < n {
+            if pos + 1u64 < n && raw[pos] == 123u8 && raw[pos + 1u64] == 123u8 { break }
+            if key_need_s && !key_saw_s { return .Err(mf2_err(.SyntaxError, pos, 14u8)) }
+            if keys.len() >= MAX_MF2_SELECTORS + 4u64 { return .Err(mf2_err(.SyntaxError, pos, 31u8)) }
+            if raw[pos] == 42u8 {
+                keys.push("*")
+                key_quoted.push(false)
+                pos = pos + 1u64
+            } else if raw[pos] == 124u8 {
+                all_star = false
+                let (lit, after_lit) = parse_mf2_quoted_checked(src, raw, pos, n)?
+                keys.push(move lit)
+                key_quoted.push(true)
+                pos = after_lit
+            } else {
+                all_star = false
+                let (tok, after_tok) = parse_mf2_unquoted_checked(src, raw, pos, n)?
+                keys.push(move tok)
+                key_quoted.push(false)
+                pos = after_tok
+            }
+            key_need_s = true
+            let ks = mf2_skip_s(raw, pos, n)
+            pos = ks.0
+            key_saw_s = ks.1
+        }
+        if keys.is_empty() { return .Err(mf2_err(.SyntaxError, pos, 5u8)) }
+        if pos + 1u64 >= n || raw[pos] != 123u8 || raw[pos + 1u64] != 123u8 { return .Err(mf2_err(.SyntaxError, pos, 28u8)) }
+        let body_start = pos + 2u64
+        let body_end = find_mf2_pattern_end_inner(raw, pos, n)?
+        if keys.len() != selectors.len() {
+            has_key_mismatch = true
+        } else {
+            if has_duplicate_variant_keys(variants.view_of(), keys.view_of(), key_quoted.view_of()) {
+                return .Err(mf2_err(.DuplicateVariant, pos, 34u8))
+            }
+            if all_star { has_catchall = true }
+        }
+        variants.push(Mf2Variant { keys: move keys, key_quoted: move key_quoted, body_start, body_end })
+        pos = mf2_skip_o(raw, body_end + 2u64, n)
+    }
+
+    if has_key_mismatch { return .Err(mf2_err(.VariantKeyMismatch, match_pos, 35u8)) }
+    if !has_catchall { return .Err(mf2_err(.MissingFallbackVariant, match_pos, 36u8)) }
+    if strict_selector_ann {
+        for sel in selectors {
+            if !mf2_selector_has_annotation(sel, decls.view_of()) {
+                return .Err(mf2_err(.MissingSelectorAnnotation, match_pos, 37u8))
+            }
+        }
+    }
+    .Ok(Mf2Message { decls: move decls, selectors: move selectors, variants: move variants, pattern_start: 0u64, pattern_end: 0u64 })
+}
+
+priv fn mf2_selector_has_annotation(sel_name: str, decls: [Mf2Decl]) -> bool {
+    let cur = sel_name.clone()
+    let hops = 0u64
+    while hops < MAX_MF2_DECLS {
+        let found = false
+        let i = 0u64
+        while i < decls.len() {
+            if decls[i].name == cur {
+                found = true
+                if decls[i].expr.func.is_some() { return true }
+                if decls[i].expr.operand is .Var(next_var) {
+                    if next_var != cur { cur = next_var.clone(); break }
+                }
+                return false
+            }
+            i = i + 1u64
+        }
+        if !found { return false }
+        hops = hops + 1u64
+    }
+    false
+}
+
+priv fn find_mf2_pattern_end_inner(raw: [u8], open_pos: u64, limit: u64) -> Result<u64, Mf2ParseError> {
+    let i = open_pos + 2u64
+    let in_expr = false
+    while i < limit {
+        let b = raw[i]
+        if b == 0u8 { return .Err(mf2_err(.SyntaxError, i, 6u8)) }
+        if !in_expr {
+            if b == 92u8 {
+                if i + 1u64 >= limit { return .Err(mf2_err(.SyntaxError, i, 7u8)) }
+                i = i + 2u64
+                continue
+            }
+            if b == 125u8 {
+                if i + 1u64 < limit && raw[i + 1u64] == 125u8 { return .Ok(i) }
+                return .Err(mf2_err(.SyntaxError, i, 38u8))
+            }
+            if b == 123u8 { in_expr = true; i = i + 1u64; continue }
+            i = i + 1u64
+        } else {
+            if b == 124u8 { i = skip_mf2_quoted_bytes_inner(raw, i, limit)?; continue }
+            if b == 123u8 { return .Err(mf2_err(.SyntaxError, i, 39u8)) }
+            if b == 125u8 { in_expr = false; i = i + 1u64; continue }
+            i = i + 1u64
+        }
+    }
+    .Err(mf2_err(.SyntaxError, open_pos, 40u8))
+}
+
+priv fn skip_mf2_quoted_bytes_inner(raw: [u8], open_pipe: u64, limit: u64) -> Result<u64, Mf2ParseError> {
+    let i = open_pipe + 1u64
+    while i < limit {
+        if raw[i] == 92u8 {
+            if i + 1u64 >= limit { return .Err(mf2_err(.SyntaxError, i, 7u8)) }
+            i = i + 2u64
+            continue
+        }
+        if raw[i] == 124u8 { return .Ok(i + 1u64) }
+        i = i + 1u64
+    }
+    .Err(mf2_err(.SyntaxError, open_pipe, 9u8))
+}
+
+/// Strict parser bridge used by `CompiledMessage` and `CatalogAudit`.
+priv fn parse_mf2_expr(src: str, raw: [u8], open_brace: u64, limit: u64) -> (Mf2Expr, u64) fails { Error } {
+    match parse_mf2_expr_inner(src, raw, open_brace, limit, true) {
+        .Ok(v) => v
+        .Err(e) => {
+            let fe = mf2_err_to_format_error(e)
+            fail Error.InvalidTemplate { at: fe.at, detail: move fe.detail }
+        }
+    }
+}

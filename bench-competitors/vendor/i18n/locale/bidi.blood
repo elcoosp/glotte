@@ -1,0 +1,266 @@
+/// Unicode 18.0.0 UAX #9 first-strong directional detection (`TextDirection.detect`)
+/// backed by compact bitset word tables generated from `DerivedBidiClass.txt`
+/// (SHA-256: `d9e23222522551348ea1ccfbb4f62efbf98982afb95840f8959c08ed992c5607`).
+/// Zero heap allocations (`std.BitSet64.from_bits` O(1) lookups with ASCII fast path).
+namespace i18n
+
+/// Unicode BiDi Left-to-Right Isolate (`U+2066`).
+pub const BIDI_LRI: str = "\u{2066}"
+
+/// Unicode BiDi Right-to-Left Isolate (`U+2067`).
+pub const BIDI_RLI: str = "\u{2067}"
+
+/// Unicode BiDi First-Strong Isolate (`U+2068`).
+pub const BIDI_FSI: str = "\u{2068}"
+
+/// Unicode BiDi Pop Directional Isolate (`U+2069`).
+pub const BIDI_PDI: str = "\u{2069}"
+
+priv const BIDI_RTL_MAIN_WORDS: [u64; 14] = [
+    0x4000000000000000u64, 0x001F87FFFFFF0049u64, 0xFFFFFFFFF8002900u64, 0xFFFEE000000007FFu64,
+    0xFFFFFFFFFFFFFFFFu64, 0xFC00C060003FFFFFu64, 0x0000FFFFFFFDBFFFu64, 0xFFFFFFFFFFFFE000u64,
+    0x0002003FFFFFFFFFu64, 0xC43007FFFFFFFFFFu64, 0x7FFF0110043FFFFFu64, 0xFFFF07FF41FFFFFFu64,
+    0xFFFFFFFF0000FFFFu64, 0x00000000000003FFu64,
+]
+
+priv const BIDI_RTL_PRES_WORDS: [u64; 16] = [
+    0x5F7FFDFFA0000000u64, 0xFFFFFFFFFFFFFFDBu64, 0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFF80007u64,
+    0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64,
+    0x3FFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFF0000u64, 0xFFFFFFFFFFFCFFFFu64, 0x1FFF0000000000FFu64,
+    0x0000000000000000u64, 0xFFDF000000000000u64, 0xFFFFFFFFFFFFFFFFu64, 0x1FFFFFFFFFFFFFFFu64,
+]
+
+priv const BIDI_RTL_P1A_WORDS: [u64; 32] = [
+    0x91BFFFFFFFFFFD3Fu64, 0xFFFFFFFFFFBFFFFFu64, 0x0000FF807FFFFFFFu64, 0xF837FFFF00000000u64,
+    0x83FFFFFF0FFFFFFFu64, 0x0000000003FFFFFFu64, 0xF0FFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFCFFFFu64,
+    0x003FFFFFFEEF0001u64, 0xFFFFFFFF01FF01FFu64, 0x00000000FFFFFFFFu64, 0x007FF81FFFFFFFFFu64,
+    0x003FFFFFFFFFFFFFu64, 0xFF07FFFFFF3FFFFFu64, 0x0000FE001E03FFFFu64, 0x0000000000000000u64,
+    0xFFFFFFFFFFFFFFFFu64, 0x00000000000001FFu64, 0x0007FFFFFFFFFFFFu64, 0xFC07FFFFFFFFFFFFu64,
+    0x0000000FFFFFFFFFu64, 0xFFFF803FFFFFFC00u64, 0x000000000000C03Fu64, 0x0000000000000000u64,
+    0x0000000000000000u64, 0x0000000000000000u64, 0x000323FFFFFFFFFFu64, 0x00007FFFFE0006FCu64,
+    0xFFFF00FFFFFFFFFFu64, 0xFFFF000003FE003Fu64, 0xFFFF0000000003C3u64, 0x007FFFFF00000FFFu64,
+]
+
+priv const BIDI_RTL_P1B_WORDS: [u64; 28] = [
+    0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64, 0x000000000000FF9Fu64,
+    0xFFFFFFFFFFFFFFFFu64, 0x00000000C3FF080Fu64, 0x0000000000000000u64, 0x0000000000000000u64,
+    0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64,
+    0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64,
+    0x0000000000000000u64, 0xFFFE000000000000u64, 0x001FFFFFFFFFFFFFu64, 0x0000000000000000u64,
+    0x3FFFFFFFFFFFFFFEu64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64,
+    0x0AF7FE96FFFFFFEFu64, 0x5EF7F796AA96EA84u64, 0x0FFFFBEE0FFFFBFFu64, 0x0000000000000000u64,
+]
+
+priv const BIDI_LTR_BMP_WORDS: [u64; 140] = [
+    0x0420040000000000u64, 0xFF7FFFFFFF7FFFFFu64, 0xFFFFFFFFFFFFFFFFu64, 0xF9FFFFFFFFFFFFFFu64,
+    0x0000401F00030003u64, 0x0000000000000000u64, 0xBCCF000000000000u64, 0xFFFFFFFBFFFFD740u64,
+    0xFFBFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFC07u64, 0xFFFEFFFFFFFFFFFFu64, 0xFFFFFFFFFF7FFFFFu64,
+    0x0000000000001BFFu64, 0xEBFFFFFFFFFFFFF8u64, 0xFFFFFFF3FF01DE01u64, 0xE3C5FDFFFFF99FEDu64,
+    0x37F3FFC3B0805981u64, 0xC36DFDFFFFF987E8u64, 0x005CFFC05E000001u64, 0xE3EDFDFFFFFBBFE8u64,
+    0x0201FFC300011A01u64, 0x63EDFDFFFFF99FECu64, 0x00FFFFC3B0801981u64, 0xC3FFC718D63DC7E8u64,
+    0x0007FFC000811DC6u64, 0x23FFFDFFFFFDDFEEu64, 0x8080FFC33700001Eu64, 0xE3EFFDFFFFFDDFFDu64,
+    0x000EFFC370600DDFu64, 0xE7FFFFFFFFFDDFFCu64, 0xFFFFFFC3FFF0DDC1u64, 0x2FFBFFFFFC7FFFECu64,
+    0x001CFFC0FF03807Fu64, 0x000DFFFFFFFFFFFEu64, 0x000000000FFF807Fu64, 0x200DFFAFFFFFF7D6u64,
+    0x00000000F3FF005Fu64, 0xC15FFFFFFCFFFFFFu64, 0x80001FFFFFFFFEFFu64, 0xC000000000001F20u64,
+    0x0000000007FFDFBFu64, 0x99021FFFFFFFFFFFu64, 0xFFE1FFFE3CFFFFFFu64, 0xFFFFFFFFDFFFDF9Bu64,
+    0xFFFFFFFFFFFF20BFu64, 0xFFFFFFFF3D7F3DFFu64, 0x7F3DFFFFFFFF3DFFu64, 0xFFFFFFFFFF7FFF3Du64,
+    0xFFFFFFFFFF3DFFFFu64, 0x1FFFFFFF07FFFFFFu64, 0xFFFFFFFF0000FFFFu64, 0x3F3FFFFFFFFFFFFFu64,
+    0xFFFFFFFFFFFFFFFEu64, 0xFFFFFFFF07FFFFFEu64, 0x01FFFFFFFFFFFFFFu64, 0x0073FFFF8023FFFFu64,
+    0x0001DFFF0003FFFFu64, 0xC04FFFFFFFFFFFFFu64, 0x000003FF17F001BFu64, 0xFFFFFFFF03FF0000u64,
+    0xFFFF05FFFFFFFF9Fu64, 0x003FFFFFFFFFFFFFu64, 0x01FB0E787FFFFFFFu64, 0x001F3FFFFFFFFFC0u64,
+    0xFFFF0FFFFFFFFFFFu64, 0x0000000007FF03FFu64, 0xFFFFFFFFC67FFFFFu64, 0x0007E01A00BFFFFFu64,
+    0x00003FFF03FF03FFu64, 0xFC2FFFFFFFFFFFF0u64, 0xFFF007FFFFFFDFFFu64, 0xFFFFC4C3FFFFFFFCu64,
+    0xF00C5CBFFFFFFFFFu64, 0xF8300FFFFFFFFFFFu64, 0xFFFFFFFFFFFFE3FFu64, 0xE7FFFFFFFFFF07FFu64,
+    0x04EFDE02000800FFu64, 0xFFFFFFFF3F3FFFFFu64, 0x3FFFFFFFAAFF3F3Fu64, 0x5FDFFFFFFFFFFFFFu64,
+    0x1FDC1FFF0FCF1FDCu64, 0x0000000000004000u64, 0x8002000000000000u64, 0x00000000FFFF0000u64,
+    0xF3FFBD503E2FFC84u64, 0xFFFFFFFF0000C3E0u64, 0x00000000000001FFu64, 0xFFC0000000000000u64,
+    0x07FFFFFFFFFFFFFFu64, 0x0000000000200000u64, 0xFFFFFFFFF0000000u64, 0x000003FFFFFFFFFFu64,
+    0x0000100000000000u64, 0x000C781FFFFFFFFFu64, 0xFFFF20BFFFFFFFFFu64, 0x000180FFFFFFFFFFu64,
+    0x7F7F7F7F007FFFFFu64, 0x000000007F7F7F7Fu64, 0x1F3EC3FE000000E0u64, 0xFFFFFFFEE07FFFFFu64,
+    0xF7FFFFFFFFFFFFFFu64, 0xFFFEFFFFFFFFFFE0u64, 0xFFFFFFFFFFFF7FFFu64, 0xFFFF000000000000u64,
+    0xFFFFFFFF1FFFFFFFu64, 0x8FFFFFFF0000FFFFu64, 0x0001FFFFFFFFFFFFu64, 0xFFFFFFFFFFFF0FFFu64,
+    0xF87FFFFFFFFFFFFFu64, 0x7FFFFFFF3FFFFFFFu64, 0x0000000000001FFFu64, 0xFFFFFFFFFFFF0000u64,
+    0x00000FFFFFFF1FFFu64, 0x00007FFFFFFFFFFFu64, 0xFFFFFFFF3FFFFFFFu64, 0x00FCFFFFFFFFFFFFu64,
+    0xFFFFFFFC00000000u64, 0xFFFFFFFFFFFFFEFFu64, 0xFFFE00043FFFFFFFu64, 0x00FF009FFFFFF7BBu64,
+    0x000FFFFFFFFFFFFFu64, 0x7FFC000003FFC00Fu64, 0xFFFFC03FFFFFFFFFu64, 0x1FFFFFFF800C007Fu64,
+    0xCC37FFFFFFFFFFF8u64, 0x7FFFFFDFC3FFBFFFu64, 0x001981FFFFFFFFFFu64, 0xEFFFFFFFF3FF2FF7u64,
+    0x3E62FFFFFFFFFFFFu64, 0x003FCFFFF8000005u64, 0xFFFF7F7F007E7E7Eu64, 0xFFFF33FFFFFFFFFFu64,
+    0x03FF1EDFFFFFFFFFu64, 0xFFFF3FFFFFFFFFFFu64, 0x0000000003FFFFFFu64, 0x0000000000F8007Fu64,
+    0x07FFFFFE00000000u64, 0xFFFFFFC007FFFFFEu64, 0x7FFFFFFFFFFFFFFFu64, 0x000000001CFCFCFCu64,
+]
+
+priv const BIDI_LTR_BMP_PAGES: [u8; 282] = [
+    0u8, 1u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 2u8, 2u8,
+    9u8, 2u8, 10u8, 11u8, 12u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8,
+    5u8, 5u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8,
+    27u8, 28u8, 29u8, 30u8, 31u8, 32u8, 33u8, 34u8, 35u8, 36u8, 37u8, 38u8, 39u8, 40u8, 41u8, 42u8,
+    43u8, 44u8, 2u8, 2u8, 2u8, 2u8, 2u8, 45u8, 46u8, 47u8, 48u8, 49u8, 50u8, 51u8, 52u8, 2u8,
+    2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 53u8, 54u8, 55u8, 56u8, 57u8, 58u8, 59u8, 54u8,
+    60u8, 61u8, 62u8, 63u8, 64u8, 65u8, 66u8, 67u8, 68u8, 5u8, 69u8, 70u8, 71u8, 72u8, 73u8, 74u8,
+    75u8, 76u8, 2u8, 2u8, 2u8, 5u8, 2u8, 2u8, 2u8, 2u8, 77u8, 78u8, 79u8, 80u8, 81u8, 82u8,
+    83u8, 5u8, 84u8, 85u8, 86u8, 5u8, 5u8, 5u8, 5u8, 5u8, 87u8, 88u8, 89u8, 5u8, 5u8, 5u8,
+    90u8, 91u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 92u8, 5u8, 5u8, 5u8, 5u8, 5u8, 2u8, 2u8,
+    2u8, 2u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 2u8, 2u8,
+    2u8, 93u8, 94u8, 95u8, 96u8, 97u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 98u8, 52u8,
+    99u8, 100u8, 101u8, 2u8, 102u8, 103u8, 104u8, 105u8, 106u8, 107u8, 2u8, 108u8, 2u8, 109u8, 2u8, 2u8,
+    2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+    110u8, 111u8, 2u8, 2u8, 2u8, 2u8, 112u8, 113u8, 114u8, 115u8, 116u8, 2u8, 117u8, 118u8, 119u8, 120u8,
+    2u8, 121u8, 122u8, 123u8, 124u8, 125u8, 126u8, 127u8, 128u8, 129u8, 130u8, 131u8, 2u8, 132u8, 2u8, 2u8,
+    2u8, 2u8, 2u8, 133u8, 2u8, 134u8, 135u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8,
+    5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 136u8, 137u8, 138u8, 139u8,
+]
+
+/// Detects the base writing direction of `text` using the Unicode UAX #9 P2/P3
+/// first-strong directional character algorithm (ignoring characters inside explicit
+/// `LRI`/`RLI`/`FSI`..`PDI` isolate spans). Returns `.Some(.Ltr)` or `.Some(.Rtl)`
+/// for the first strong directional scalar (`L`, `R`, or `AL`), or `.None` when `text`
+/// contains only neutral/weak characters (digits, punctuation, whitespace, emoji).
+/// Zero heap allocations.
+pub fn TextDirection.detect(text: str) -> Option<TextDirection> {
+    let raw: [u8] = text
+    detect_direction_bytes(raw)
+}
+
+/// Zero-copy, zero-allocation UAX #9 P2/P3 directional scan over a UTF-8 byte slice.
+priv fn detect_direction_bytes(raw: [u8]) -> Option<TextDirection> {
+    let n = raw.len()
+    let i = 0u64
+    let isolate_depth = 0u64
+    while i < n {
+        let b = raw[i]
+        if b < 0x80u8 {
+            if isolate_depth == 0u64 && ((b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)) {
+                return .Some(.Ltr)
+            }
+            i = i + 1u64
+            continue
+        }
+        let decoded = try {
+            Option.Some(std.bytes.decode_utf8_at(raw, i)?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        let .Some(d) = decoded else {
+            i = i + 1u64
+            continue
+        }
+        let cp: u32 = d.c
+        i = i + d.len
+        if cp == 0x2066u32 || cp == 0x2067u32 || cp == 0x2068u32 {
+            isolate_depth = isolate_depth + 1u64
+            continue
+        }
+        if cp == 0x2069u32 {
+            if isolate_depth > 0u64 { isolate_depth = isolate_depth - 1u64 }
+            continue
+        }
+        if isolate_depth > 0u64 {
+            continue
+        }
+        if bidi_is_rtl_strong(cp) {
+            return .Some(.Rtl)
+        }
+        if bidi_is_ltr_strong(cp) {
+            return .Some(.Ltr)
+        }
+    }
+    .None
+}
+
+/// Returns a `std.BitSet` constructed via `std.BitSet.from_words` covering Unicode
+/// `U+0580..=U+08FF` strong RTL (`R` | `AL`) code points (indexed by `cp - 0x0580`).
+pub fn bidi_rtl_bmp_bitset() -> std.BitSet {
+    let words: Vec<u64> = Vec.with_capacity<u64>(14u64)
+    let i = 0u64
+    while i < 14u64 {
+        words.push(BIDI_RTL_MAIN_WORDS[i])
+        i = i + 1u64
+    }
+    std.BitSet.from_words(move words) ?? std.BitSet.new()
+}
+
+/// Returns `true` when Unicode scalar `cp` has `Bidi_Class=R` or `Bidi_Class=AL`
+/// (100% exact across all 1,114,112 Unicode 18.0.0 code points).
+priv fn bidi_is_rtl_strong(cp: u32) -> bool {
+    if cp >= 0x0580u32 && cp <= 0x08FFu32 {
+        let off = (cp - 0x0580u32).to_u64()
+        return std.BitSet64.from_bits(BIDI_RTL_MAIN_WORDS[off >> 6u64]).get(off & 63u64)
+    }
+    if cp == 0x200Fu32 { return true }
+    if cp >= 0xFB00u32 && cp <= 0xFEFFu32 {
+        let off = (cp - 0xFB00u32).to_u64()
+        return std.BitSet64.from_bits(BIDI_RTL_PRES_WORDS[off >> 6u64]).get(off & 63u64)
+    }
+    if cp >= 0x10800u32 && cp <= 0x10FFFu32 {
+        let off = (cp - 0x10800u32).to_u64()
+        return std.BitSet64.from_bits(BIDI_RTL_P1A_WORDS[off >> 6u64]).get(off & 63u64)
+    }
+    if cp >= 0x1E800u32 && cp <= 0x1EEFFu32 {
+        let off = (cp - 0x1E800u32).to_u64()
+        return std.BitSet64.from_bits(BIDI_RTL_P1B_WORDS[off >> 6u64]).get(off & 63u64)
+    }
+    false
+}
+
+/// Returns `true` when Unicode scalar `cp` has `Bidi_Class=L` (strong left-to-right).
+priv fn bidi_is_ltr_strong(cp: u32) -> bool {
+    if cp < 0x80u32 {
+        return (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32)
+    }
+    if cp < 0x3400u32 {
+        let off = (cp - 0x0080u32).to_u64()
+        let word = BIDI_LTR_BMP_WORDS[BIDI_LTR_BMP_PAGES[off >> 6u64].to_u64()]
+        return std.BitSet64.from_bits(word).get(off & 63u64)
+    }
+    if cp <= 0x4DBFu32 { return true }
+    if cp < 0x4E00u32 { return false }
+    if cp <= 0x9FFFu32 { return true }
+    if cp < 0xAC00u32 {
+        let off = (cp - 0xA000u32).to_u64()
+        let word = BIDI_LTR_BMP_WORDS[BIDI_LTR_BMP_PAGES[206u64 + (off >> 6u64)].to_u64()]
+        return std.BitSet64.from_bits(word).get(off & 63u64)
+    }
+    if cp <= 0xD7A3u32 { return true }
+    if cp < 0xE000u32 {
+        return (cp >= 0xD7B0u32 && cp <= 0xD7C6u32) || (cp >= 0xD7CBu32 && cp <= 0xD7FBu32)
+    }
+    if cp <= 0xF8FFu32 { return true }
+    if cp <= 0xFFFFu32 {
+        let off = (cp - 0xF900u32).to_u64()
+        let word = BIDI_LTR_BMP_WORDS[BIDI_LTR_BMP_PAGES[254u64 + (off >> 6u64)].to_u64()]
+        return std.BitSet64.from_bits(word).get(off & 63u64)
+    }
+    if cp < 0x1F000u32 {
+        return !bidi_is_rtl_strong(cp)
+            && ((cp >= 0x10000u32 && cp <= 0x107FFu32)
+                || (cp >= 0x11000u32 && cp <= 0x16FFFu32)
+                || (cp >= 0x17000u32 && cp <= 0x18FFFu32)
+                || (cp >= 0x1AFF0u32 && cp <= 0x1B2FFu32)
+                || (cp >= 0x1BC00u32 && cp <= 0x1BC9Fu32)
+                || (cp >= 0x1D400u32 && cp <= 0x1D7CBu32)
+                || (cp >= 0x1DF00u32 && cp <= 0x1E7FFu32))
+    }
+    if cp < 0x20000u32 {
+        return (cp >= 0x1F110u32 && cp <= 0x1F12Eu32)
+            || (cp >= 0x1F130u32 && cp <= 0x1F169u32)
+            || (cp >= 0x1F170u32 && cp <= 0x1F1ACu32)
+            || cp == 0x1F1AEu32
+            || (cp >= 0x1F1E6u32 && cp <= 0x1F202u32)
+            || (cp >= 0x1F210u32 && cp <= 0x1F23Bu32)
+            || (cp >= 0x1F240u32 && cp <= 0x1F248u32)
+            || (cp >= 0x1F250u32 && cp <= 0x1F251u32)
+            || cp == 0x1F7DAu32
+    }
+    if cp <= 0x2A6DFu32 || (cp >= 0x2A700u32 && cp <= 0x2B81Eu32)
+        || (cp >= 0x2B820u32 && cp <= 0x2CEADu32) || (cp >= 0x2CEB0u32 && cp <= 0x2EBE0u32)
+        || (cp >= 0x2EBF0u32 && cp <= 0x2EE5Du32) || (cp >= 0x2F800u32 && cp <= 0x2FA1Du32)
+    {
+        return true
+    }
+    if (cp >= 0x30000u32 && cp <= 0x3134Au32) || (cp >= 0x31350u32 && cp <= 0x33479u32)
+        || (cp >= 0x3D000u32 && cp <= 0x3FC3Fu32)
+    {
+        return true
+    }
+    (cp >= 0xF0000u32 && cp <= 0xFFFFDu32) || (cp >= 0x100000u32 && cp <= 0x10FFFDu32)
+}

@@ -1,0 +1,295 @@
+/// Pure-Blood Unicode 18.0.0 NFC normalization (`is_nfc`, `normalize_nfc`, `normalize_nfc_into`)
+/// implementing UAX #15 canonical decomposition, canonical ordering, and canonical composition
+/// via `std.text.{combining_class, compose, decompose, mark_kind}` with O(N) zero-allocation
+/// ASCII/`< U+0300` fast paths and linear-time combining-run sorting (`caps: []`, zero FFI).
+namespace i18n
+
+/// Decodes one valid UTF-8 scalar from `raw` starting at `at`.
+priv fn nfc_decode_utf8(raw: [u8], at: u64) -> (u32, u64) {
+    let b0 = raw[at]
+    if b0 < 0x80u8 { return (b0.to_u32(), 1u64) }
+    let (cp, clen) = if b0 < 0xE0u8 { ((b0 & 0x1Fu8).to_u32(), 2u64) }
+        else if b0 < 0xF0u8 { ((b0 & 0x0Fu8).to_u32(), 3u64) }
+        else { ((b0 & 0x07u8).to_u32(), 4u64) }
+    let k = 1u64
+    while k < clen {
+        cp = (cp << 6u32) | (raw[at + k] & 0x3Fu8).to_u32()
+        k = k + 1u64
+    }
+    (cp, clen)
+}
+
+/// Stable O(N + 256) counting sort on a large non-zero-CCC span `buf[lo..hi]`.
+priv fn nfc_counting_sort_span(mut buf: [u32], lo: u64, hi: u64) {
+    let counts = [0u32; 256]
+    let i = lo
+    while i < hi {
+        let cc = scalar_ccc(buf[i]).to_u64()
+        counts[cc] = counts[cc] + 1u32
+        i = i + 1u64
+    }
+    let total = 0u32
+    let b = 0u64
+    while b < 256u64 {
+        let c = counts[b]
+        counts[b] = total
+        total = total + c
+        b = b + 1u64
+    }
+    let n = hi - lo
+    let tmp: Vec<u32> = Vec.with_capacity<u32>(n)
+    let z = 0u64
+    while z < n { tmp.push(0u32); z = z + 1u64 }
+    let j = lo
+    while j < hi {
+        let cp = buf[j]
+        let cc = scalar_ccc(cp).to_u64()
+        let dst = counts[cc].to_u64()
+        tmp[dst] = cp
+        counts[cc] = counts[cc] + 1u32
+        j = j + 1u64
+    }
+    let k = 0u64
+    while k < n { buf[lo + k] = tmp[k]; k = k + 1u64 }
+}
+
+/// Canonically orders all contiguous non-zero-CCC spans in `buf[0..len]` and applies
+/// UAX #15 D117 canonical composition in place, returning the composed scalar count.
+priv fn nfc_order_and_compose(mut buf: [u32], len: u64) -> u64 {
+    let i = 0u64
+    while i < len {
+        if scalar_ccc(buf[i]) == 0u8 { i = i + 1u64; continue }
+        let j = i + 1u64
+        while j < len && scalar_ccc(buf[j]) != 0u8 { j = j + 1u64 }
+        if j - i > 32u64 {
+            nfc_counting_sort_span(mut buf, i, j)
+        } else {
+            let k = i + 1u64
+            while k < j {
+                let v = buf[k]
+                let vc = scalar_ccc(v)
+                let m = k
+                while m > i && scalar_ccc(buf[m - 1u64]) > vc {
+                    buf[m] = buf[m - 1u64]
+                    m = m - 1u64
+                }
+                buf[m] = v
+                k = k + 1u64
+            }
+        }
+        i = j
+    }
+
+    let write_idx = 0u64
+    let starter_idx = 0u64
+    let has_starter = false
+    let last_ccc = 0u8
+    let ci = 0u64
+    while ci < len {
+        let ch = buf[ci]
+        let ch_ccc = scalar_ccc(ch)
+        if ch >= 0x0300u32 && has_starter && (last_ccc == 0u8 || last_ccc < ch_ccc) {
+            if std.text.compose(std.text.Char(buf[starter_idx]), std.text.Char(ch)) is .Some(comp) {
+                let comp_cp: u32 = comp
+                buf[starter_idx] = comp_cp
+                ci = ci + 1u64
+                continue
+            }
+        }
+        buf[write_idx] = ch
+        if ch_ccc == 0u8 { starter_idx = write_idx; has_starter = true; last_ccc = 0u8 }
+        else { last_ccc = ch_ccc }
+        write_idx = write_idx + 1u64
+        ci = ci + 1u64
+    }
+    write_idx
+}
+
+/// Recursively expands canonical decomposition of `cp` into `out[0..4]` (max NFD length is 4).
+priv fn nfc_decomp_one(cp: u32, mut out: [u32; 4]) -> u64 {
+    if cp < 0x00C0u32 { out[0u64] = cp; return 1u64 }
+    match std.text.decompose(std.text.Char(cp)) {
+        .None => { out[0u64] = cp; 1u64 }
+        .Some(dec) => nfd_expand_decomp(dec, mut out)
+    }
+}
+
+/// Classifies a starter (`ccc == 0`, `cp >= U+0300`):
+/// `0` = safe starter (`NFC_QC == Yes`), `1` = `NFC_QC == No`, `2` = `NFC_QC == Maybe`.
+priv fn nfc_classify_ccc0(ch: std.text.Char) -> u8 {
+    let cp: u32 = ch
+    match std.text.decompose(ch) {
+        .None => {}
+        .Some(.Single(_)) => return 1u8
+        .Some(.Pair(a, b)) => {
+            if std.text.compose(a, b) is .Some(c) {
+                let cv: u32 = c
+                if cv != cp { return 1u8 }
+            } else {
+                return 1u8
+            }
+        }
+    }
+    if cp >= 0x09BEu32 {
+        if (cp >= 0x1161u32 && cp <= 0x1175u32)
+            || (cp >= 0x11A8u32 && cp <= 0x11C2u32)
+            || cp == 0x16D67u32 || cp == 0x16D68u32
+            || std.text.mark_kind(ch).is_some()
+        {
+            return 2u8
+        }
+    }
+    0u8
+}
+
+priv fn nfc_finish_chunk(
+    raw: [u8],
+    start: u64,
+    end: u64,
+    norm: [u32],
+    cnt: u64,
+    emit: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    if emit {
+        let k = 0u64
+        while k < cnt { let _ = out.push_scalar(norm[k]); k = k + 1u64 }
+        return true
+    }
+    let p = start
+    let idx = 0u64
+    while p < end {
+        if idx >= cnt { return false }
+        let (cp, clen) = nfc_decode_utf8(raw, p)
+        if cp != norm[idx] { return false }
+        idx = idx + 1u64
+        p = p + clen
+    }
+    idx == cnt
+}
+
+/// Normalizes chunk `raw[start..end]` (64-scalar stack fast path + heap spill on floods).
+/// When `emit` is `true`, appends NFC UTF-8 to `out` and returns `true`; when `false`,
+/// returns whether `raw[start..end]` already matched its NFC form.
+priv fn nfc_handle_chunk(
+    raw: [u8],
+    start: u64,
+    end: u64,
+    emit: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let stk = [0u32; 64]
+    let slen = 0u64
+    let pos = start
+    let overflow = false
+    while pos < end {
+        let (cp, clen) = nfc_decode_utf8(raw, pos)
+        let parts = [0u32; 4]
+        let plen = nfc_decomp_one(cp, mut parts)
+        if plen > 64u64 - slen { overflow = true; break }
+        let pi = 0u64
+        while pi < plen { stk[slen] = parts[pi]; slen = slen + 1u64; pi = pi + 1u64 }
+        pos = pos + clen
+    }
+    if !overflow {
+        let cnt = nfc_order_and_compose(mut stk, slen)
+        return nfc_finish_chunk(raw, start, end, stk, cnt, emit, mut out)
+    }
+    let dyn_b: Vec<u32> = Vec.with_capacity<u32>(128u64)
+    let q = start
+    while q < end {
+        let (cp, clen) = nfc_decode_utf8(raw, q)
+        let parts = [0u32; 4]
+        let plen = nfc_decomp_one(cp, mut parts)
+        let pi = 0u64
+        while pi < plen { dyn_b.push(parts[pi]); pi = pi + 1u64 }
+        q = q + clen
+    }
+    let dlen = dyn_b.len()
+    let dcnt = nfc_order_and_compose(mut dyn_b.view_of_mut(), dlen)
+    nfc_finish_chunk(raw, start, end, dyn_b.view_of(), dcnt, emit, mut out)
+}
+
+/// Unified NFC scanner (`emit == false`) and normalizer (`emit == true`) with zero-alloc
+/// ASCII and `< U+0300` fast paths.
+priv fn nfc_walk(raw: [u8], emit: bool, mut out: std.bytes.Bytes) -> bool {
+    let n = raw.len()
+    let i = 0u64
+    let clean_start = 0u64
+    let starter_pos = 0u64
+    while i < n {
+        if raw[i] < 0x80u8 {
+            starter_pos = i; i = i + 1u64; continue
+        }
+        let (cp, clen) = nfc_decode_utf8(raw, i)
+        if cp < 0x0300u32 {
+            starter_pos = i; i = i + clen; continue
+        }
+        let ch = std.text.Char(cp)
+        let cc = std.text.combining_class(ch)
+        if cc == 0u8 {
+            let qc = nfc_classify_ccc0(ch)
+            if qc == 0u8 {
+                starter_pos = i; i = i + clen; continue
+            }
+            if !emit && qc == 1u8 { return false }
+        }
+        let chunk_start = starter_pos
+        if emit && chunk_start > clean_start { out.push_bytes(raw[clean_start..chunk_start]) }
+        let chunk_end = i + clen
+        while chunk_end < n {
+            if raw[chunk_end] < 0x80u8 { break }
+            let (ncp, nlen) = nfc_decode_utf8(raw, chunk_end)
+            if ncp < 0x0300u32 { break }
+            let nch = std.text.Char(ncp)
+            if std.text.combining_class(nch) == 0u8 && nfc_classify_ccc0(nch) == 0u8 { break }
+            chunk_end = chunk_end + nlen
+        }
+        if !nfc_handle_chunk(raw, chunk_start, chunk_end, emit, mut out) { return false }
+        clean_start = chunk_end; starter_pos = chunk_end; i = chunk_end
+    }
+    if emit && clean_start < n { out.push_bytes(raw[clean_start..n]) }
+    true
+}
+
+/// Returns `true` if and only if `text` is already in Unicode 18.0.0 Normalization Form C (NFC).
+/// Performs zero heap allocations on ASCII, Latin-1/Latin-Extended (`< U+0300`), and standard
+/// combining sequences (stack-buffered fast path).
+///
+/// ```blood
+/// assert i18n.is_nfc("caf\u{00E9}")
+/// assert !i18n.is_nfc("cafe\u{0301}")
+/// ```
+pub fn is_nfc(text: str) -> bool {
+    let dummy = std.bytes.Bytes.new()
+    nfc_walk(text, false, mut dummy)
+}
+
+/// Appends the Unicode 18.0.0 Normalization Form C (NFC) of `text` into `out`.
+/// Performs zero heap allocations when `out` has capacity and chunks stay within
+/// the 64-scalar stack fast path (including all ASCII and already-NFC inputs).
+pub fn normalize_nfc_into(text: str, mut out: std.bytes.Bytes) {
+    let _ = nfc_walk(text, true, mut out)
+}
+
+/// Returns the Unicode 18.0.0 Normalization Form C (NFC) of `text`.
+///
+/// ```blood
+/// assert i18n.normalize_nfc("cafe\u{0301}") == "caf\u{00E9}"
+/// assert i18n.normalize_nfc("A\u{030A}\u{0301}") == "\u{01FA}"
+/// ```
+pub fn normalize_nfc(text: str) -> str
+    ensures { r => text.is_empty() == r.is_empty() }
+{
+    if is_nfc(text) { return text.clone() }
+    let out = std.bytes.Bytes.with_capacity(text.len() + 8u64)
+    normalize_nfc_into(text, mut out)
+    (try out.into_str()).ok() ?? ""
+}
+
+/// Canonical NFC equality with zero-alloc fast path for identical or already-NFC strings.
+priv fn nfc_eq(a: str, b: str) -> bool {
+    if a == b { return true }
+    if is_nfc(a) && is_nfc(b) { return false }
+    normalize_nfc(a) == normalize_nfc(b)
+}

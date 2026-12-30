@@ -1,0 +1,133 @@
+/// Unit tests for RFC 9110 `Accept-Language` parsing and RFC 4647 Lookup/Filtering.
+namespace i18n
+
+priv fn make_supported_set() -> Vec<Locale> {
+    let tags = [
+        "en", "es", "zh-Hans", "zh-Hant", "hi", "fr", "de",
+        "ja", "pt-BR", "nl", "ko", "pl", "it", "ru", "tr", "id",
+    ]
+    let out: Vec<Locale> = []
+    for t in tags {
+        if (try Locale.parse(t)).ok() is .Some(l) {
+            out.push(move l)
+        }
+    }
+    out
+}
+
+test "parse_accept_language honors q-values, ties, whitespace, wildcard, and skips malformed" {
+    let parsed = parse_accept_language(" fr-CH ; q=0.8 , en-US ; q=0.9 , de ; q=0.8 , *;q=0.1 ")
+    assert parsed.len() == 4u64
+    assert parsed[0u64].tag == "en-US" && parsed[0u64].quality == 900u16
+    // Tie between fr-CH and de preserves client order.
+    assert parsed[1u64].tag == "fr-CH" && parsed[1u64].quality == 800u16
+    assert parsed[2u64].tag == "de" && parsed[2u64].quality == 800u16
+    assert parsed[3u64].tag == "*" && parsed[3u64].quality == 100u16
+
+    // Exact boundary q-values and malformed rejection.
+    let edge = parse_accept_language("ja;q=1.000, ko;q=0.125, pl;q=0, bad1;q=1.5, bad2;q=0.1234, bad3;q=-1, ;;;, de;q=0.5;q=0.6, ru;q=1.")
+    assert edge.len() == 4u64
+    assert edge[0u64].tag == "ja" && edge[0u64].quality == 1000u16
+    assert edge[1u64].tag == "ru" && edge[1u64].quality == 1000u16
+    assert edge[2u64].tag == "ko" && edge[2u64].quality == 125u16
+    assert edge[3u64].tag == "pl" && edge[3u64].quality == 0u16
+}
+
+test "negotiate_lookup handles progressive subtag stripping and script/region affinity" {
+    let sup = make_supported_set()
+    let en = Locale.parse("en")?
+
+    assert negotiate_lookup("es-MX, en;q=0.5", sup.view_of(), en).to_bcp47() == "es"
+    assert negotiate_lookup("zh-CN, en;q=0.5", sup.view_of(), en).to_bcp47() == "zh-Hans"
+    assert negotiate_lookup("zh-SG", sup.view_of(), en).to_bcp47() == "zh-Hans"
+    assert negotiate_lookup("zh-TW", sup.view_of(), en).to_bcp47() == "zh-Hant"
+    assert negotiate_lookup("zh", sup.view_of(), en).to_bcp47() == "zh-Hans"
+    assert negotiate_lookup("pt, en;q=0.5", sup.view_of(), en).to_bcp47() == "pt-BR"
+    assert negotiate_lookup("pt-PT, en;q=0.5", sup.view_of(), en).to_bcp47() == "pt-BR"
+    assert negotiate_lookup("de-AT", sup.view_of(), en).to_bcp47() == "de"
+    assert negotiate_lookup("en-GB", sup.view_of(), en).to_bcp47() == "en"
+    assert negotiate_lookup("in-ID", sup.view_of(), en).to_bcp47() == "id"
+
+    // Script compatibility: Traditional Chinese user with English fallback does not get Simplified Chinese.
+    let only_hans = [Locale.parse("en")?, Locale.parse("zh-Hans")?]
+    assert negotiate_lookup("zh-TW, en;q=0.8", only_hans, en).to_bcp47() == "en"
+
+    // Pass 2 subtag stripping must never cross incompatible scripts (bare `zh` = Hans, bare `sr` = Cyrl).
+    let only_bare_zh = [Locale.parse("en")?, Locale.parse("zh")?]
+    assert negotiate_lookup("zh-TW, en;q=0.8", only_bare_zh, en).to_bcp47() == "en"
+    assert negotiate_lookup("zh-Hant, en;q=0.8", only_bare_zh, en).to_bcp47() == "en"
+    let zh_and_hant = [Locale.parse("en")?, Locale.parse("zh")?, Locale.parse("zh-Hant-TW")?]
+    assert negotiate_lookup("zh-Hant", zh_and_hant, en).to_bcp47() == "zh-Hant-TW"
+    assert negotiate_lookup("zh-HK", zh_and_hant, en).to_bcp47() == "zh-Hant-TW"
+
+    let only_bare_sr = [Locale.parse("en")?, Locale.parse("sr")?]
+    assert negotiate_lookup("sr-Latn, en;q=0.8", only_bare_sr, en).to_bcp47() == "en"
+    assert negotiate_lookup("sr-ME, en;q=0.8", only_bare_sr, en).to_bcp47() == "en"
+    let sr_both = [Locale.parse("en")?, Locale.parse("sr")?, Locale.parse("sr-Latn-RS")?]
+    assert negotiate_lookup("sr-Latn", sr_both, en).to_bcp47() == "sr-Latn-RS"
+    assert negotiate_lookup("sr-ME", [Locale.parse("en")?, Locale.parse("sr")?, Locale.parse("sr-Latn")?], en).to_bcp47() == "sr-Latn"
+}
+
+test "negotiate_lookup honors q=0 exclusions, wildcard, and empty fallback" {
+    let sup = [Locale.parse("en")?, Locale.parse("fr")?, Locale.parse("de")?]
+    let en = Locale.parse("en")?
+
+    // Excluding en with wildcard selects fr.
+    assert negotiate_lookup("en;q=0, *", sup, en).to_bcp47() == "fr"
+    // Excluding fr and en with wildcard selects de.
+    assert negotiate_lookup("en;q=0, fr;q=0, *", sup, en).to_bcp47() == "de"
+    // Wildcard alone selects default when default is supported and not excluded.
+    assert negotiate_lookup("*", sup, en).to_bcp47() == "en"
+    // Empty header or unknown languages fall back to default.
+    assert negotiate_lookup("", sup, en).to_bcp47() == "en"
+    assert negotiate_lookup("xx-YY, *;q=0", sup, en).to_bcp47() == "en"
+    // RFC 9110 §12.5.4: *;q=0 never overrides explicit positive ranges (including prefix fallbacks).
+    assert negotiate_lookup("fr;q=1.0, *;q=0", sup, en).to_bcp47() == "fr"
+    assert negotiate_lookup("fr-CA;q=0.8, *;q=0", sup, en).to_bcp47() == "fr"
+    assert negotiate_lookup("*, *;q=0", sup, en).to_bcp47() == "en"
+    // Specificity: en-GB;q=0.9 with en;q=0 does not fall back to en-US via affinity.
+    let us_fr = [Locale.parse("en-US")?, Locale.parse("fr")?]
+    assert negotiate_lookup("en-GB;q=0.9, en;q=0", us_fr, Locale.parse("fr")?).to_bcp47() == "fr"
+    // More-specific positive range overrides broader q=0 exclusion.
+    assert negotiate_lookup("en-US;q=0.9, en;q=0", us_fr, Locale.parse("fr")?).to_bcp47() == "en-US"
+    // Empty supported slice returns default.
+    let none: Vec<Locale> = []
+    assert negotiate_lookup("fr", none.view_of(), en).to_bcp47() == "en"
+}
+
+test "negotiate_filter returns ranked, deduplicated matching subset honoring q=0" {
+    let sup = [
+        Locale.parse("en-US")?,
+        Locale.parse("en-GB")?,
+        Locale.parse("fr-FR")?,
+        Locale.parse("de-DE")?,
+    ]
+    let filtered = negotiate_filter("fr;q=0.9, en;q=0.8, en-GB;q=0", sup)
+    assert filtered.len() == 2u64
+    assert filtered[0u64].to_bcp47() == "fr-FR"
+    assert filtered[1u64].to_bcp47() == "en-US"
+
+    // RFC 9110 §12.5.4: *;q=0 preserves explicit positive ranges; *, *;q=0 excludes all.
+    let only_fr = negotiate_filter("fr;q=1.0, *;q=0", sup)
+    assert only_fr.len() == 1u64 && only_fr[0u64].to_bcp47() == "fr-FR"
+    assert negotiate_filter("*, *;q=0", sup).is_empty()
+
+    // Specificity: en-US;q=0.9 overrides broader en;q=0 while excluding en-GB.
+    let spec_filt = negotiate_filter("en-US;q=0.9, en;q=0", sup)
+    assert spec_filt.len() == 1u64 && spec_filt[0u64].to_bcp47() == "en-US"
+
+    // RFC 4647 Basic Filtering: bare language range `zh` matches both `zh-Hans` and `zh-Hant`.
+    let zh_sup = [Locale.parse("zh-Hans")?, Locale.parse("zh-Hant")?]
+    let zh_all = negotiate_filter("zh", zh_sup)
+    assert zh_all.len() == 2u64
+    let zh_hans_only = negotiate_filter("zh-Hans", zh_sup)
+    assert zh_hans_only.len() == 1u64 && zh_hans_only[0u64].to_bcp47() == "zh-Hans"
+
+    // Bounded against oversized headers with > 64 entries.
+    let many = std.text.repeat("fr-FR, ", 120u64)
+    let ranges = parse_accept_language(many)
+    assert ranges.len() == MAX_ACCEPT_LANGUAGE_ITEMS
+    let r2 = negotiate_filter_ranges(ranges.view_of(), sup)
+    assert r2.len() == 1u64
+    assert r2[0u64].to_bcp47() == "fr-FR"
+}

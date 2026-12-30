@@ -1,0 +1,467 @@
+/// Pre-compiled multi-locale message catalog (`CompiledCatalog`) with fail-fast load-time
+/// IR compilation, `std.SecureMap` HashDoS hardening, `capacity_bytes` budgeting, and
+/// pre-resolved script-safe fallback lookups with zero per-call tag-list allocations.
+namespace i18n
+
+priv struct CompiledBundle {
+    locale: Locale
+    entries: std.SecureMap<str, u32>
+    fallback_ids: Vec<u32>
+}
+
+/// Pre-compiled, immutable multi-locale translation catalog.
+/// Compiles every ICU1 and MF2 template once into flat `CompiledMessage` IR at load time
+/// (`Catalog.compile`), validates all syntax fail-fast, pre-resolves script-safe fallback
+/// chains per registered locale, and evaluates messages with zero per-call tag allocations.
+pub struct CompiledCatalog {
+    priv base_locale: Locale
+    priv base_fallback_ids: Vec<u32>
+    priv sip_key: std.crypto.SipKey
+    priv max_map_bytes: u64
+    priv locale_index: Vec<LocaleSlot>
+    priv bundles: Vec<CompiledBundle>
+    priv messages: Vec<CompiledMessage>
+}
+
+/// Compiles all locales and templates in `c` into a fail-fast, zero-reparse `CompiledCatalog`,
+/// preserving `c`'s SipHash key and `SecureMap.capacity_bytes` memory budget.
+pub fn Catalog.compile(c: Catalog) -> CompiledCatalog fails { Error } {
+    c.compile_with_sip_key(c.sip_key)?
+}
+
+/// Compiles `c` into a `CompiledCatalog` re-keyed with an explicit `std.crypto.SipKey`.
+pub fn Catalog.compile_with_sip_key(c: Catalog, key: std.crypto.SipKey) -> CompiledCatalog fails { Error } {
+    let loc_count = c.bundles.len()
+    let .Some(outer_bytes) = locale_index_bytes(loc_count) else {
+        fail Error.InputTooLong { len: std.u64.MAX, limit: c.max_map_bytes }
+    }
+    let total_map_bytes = outer_bytes
+    if total_map_bytes > c.max_map_bytes {
+        fail Error.InputTooLong { len: total_map_bytes, limit: c.max_map_bytes }
+    }
+
+    let locale_index: Vec<LocaleSlot> = Vec.with_capacity<LocaleSlot>(loc_count)
+    let bundles: Vec<CompiledBundle> = Vec.with_capacity<CompiledBundle>(loc_count)
+    let messages: Vec<CompiledMessage> = []
+
+    let li = 0u64
+    while li < loc_count {
+        let loc = c.bundles[li].locale
+        locale_index_insert(mut locale_index, loc.clone(), li.to_u32())
+
+        let raw_entries = c.bundles[li].entries
+        let entry_count = raw_entries.len()
+        let .Some(bundle_bytes) = std.SecureMap.capacity_bytes<str, u32>(entry_count) else {
+            fail Error.InputTooLong { len: std.u64.MAX, limit: c.max_map_bytes }
+        }
+        if bundle_bytes > c.max_map_bytes - total_map_bytes {
+            fail Error.InputTooLong { len: total_map_bytes.saturating_add(bundle_bytes), limit: c.max_map_bytes }
+        }
+        total_map_bytes = total_map_bytes + bundle_bytes
+
+        let compiled_entries = std.SecureMap.with_key_and_capacity<str, u32>(key, entry_count)
+        let keys = raw_entries.keys_view()
+        let ki = 0u64
+        while ki < keys.len() {
+            let k = keys[ki]
+            if raw_entries.get_view_str(k) is .Some(tid) {
+                let compiled = CompiledMessage.compile(c.templates[tid.to_u64()])?
+                let msg_id = messages.len().to_u32()
+                messages.push(move compiled)
+                compiled_entries.insert(k.clone(), msg_id)
+            }
+            ki = ki + 1u64
+        }
+        bundles.push(CompiledBundle {
+            locale: loc.clone()
+            entries: move compiled_entries
+            fallback_ids: []
+        })
+        li = li + 1u64
+    }
+
+    // Pre-resolve script-safe fallback chains of registered locale indices once at compile time.
+    let ri = 0u64
+    while ri < bundles.len() {
+        let candidates = build_lookup_locales(bundles[ri].locale, c.base_locale)
+        let fids: Vec<u32> = []
+        let ci = 0u64
+        while ci < candidates.len() {
+            if locale_index_find(locale_index.view_of(), candidates[ci]) is .Some(fid) {
+                if !fids.contains(fid) {
+                    fids.push(fid)
+                }
+            }
+            ci = ci + 1u64
+        }
+        bundles[ri].fallback_ids = move fids
+        ri = ri + 1u64
+    }
+
+    let base_fallback_ids: Vec<u32> = []
+    let base_script = effective_script_subtag(c.base_locale)
+    let base_chain = c.base_locale.fallback_chain()
+    for step in base_chain.as_slice() {
+        if scripts_compatible(base_script, effective_script_subtag(step)) {
+            if locale_index_find(locale_index.view_of(), step) is .Some(fid) {
+                if !base_fallback_ids.contains(fid) {
+                    base_fallback_ids.push(fid)
+                }
+            }
+        }
+    }
+
+    CompiledCatalog {
+        base_locale: c.base_locale.clone()
+        base_fallback_ids: move base_fallback_ids
+        sip_key: key
+        max_map_bytes: c.max_map_bytes
+        locale_index: move locale_index
+        bundles: move bundles
+        messages: move messages
+    }
+}
+
+/// Returns the catalog's authoritative base locale.
+pub fn CompiledCatalog.base(c: CompiledCatalog) -> Locale {
+    c.base_locale.clone()
+}
+
+/// Returns all registered locales in registration order.
+pub fn CompiledCatalog.locales(c: CompiledCatalog) -> Vec<Locale> {
+    let out = Vec.with_capacity<Locale>(c.bundles.len())
+    let i = 0u64
+    while i < c.bundles.len() {
+        out.push(c.bundles[i].locale.clone())
+        i = i + 1u64
+    }
+    out
+}
+
+/// Returns the total logical `std.SecureMap` backing-table bytes used by `c`.
+pub fn CompiledCatalog.map_capacity_bytes(c: CompiledCatalog) -> u64 {
+    let total = locale_index_bytes(c.locale_index.len()) ?? std.u64.MAX
+    let i = 0u64
+    while i < c.bundles.len() {
+        let b_bytes = std.SecureMap.capacity_bytes<str, u32>(c.bundles[i].entries.len()) ?? std.u64.MAX
+        total = total.saturating_add(b_bytes)
+        i = i + 1u64
+    }
+    total
+}
+
+/// Internal O(1) lookup returning the registered bundle index for `locale` when present.
+priv fn resolve_registered_locale_id(c: CompiledCatalog, locale: Locale) -> Option<u32> {
+    locale_index_find(c.locale_index.view_of(), locale)
+}
+
+/// Internal zero-allocation lookup for a pre-resolved registered locale index.
+priv fn lookup_msg_id_by_locale_id(c: CompiledCatalog, locale_id: u32, key: str) -> Option<u32> {
+    let fids = c.bundles[locale_id.to_u64()].fallback_ids.view_of()
+    let i = 0u64
+    while i < fids.len() {
+        if c.bundles[fids[i].to_u64()].entries.get_view_str(key) is .Some(mid) {
+            return .Some(mid)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Zero-allocation message ID lookup walking pre-resolved fallback chains for registered
+/// locales and stack-only script-safe candidate probing for unregistered locales.
+priv fn lookup_msg_id(c: CompiledCatalog, locale: Locale, key: str) -> Option<u32> {
+    // Fast path: registered locale uses pre-resolved `fallback_ids` with 0 allocations.
+    if locale_index_find(c.locale_index.view_of(), locale) is .Some(lid) {
+        return lookup_msg_id_by_locale_id(c, lid, key)
+    }
+
+    // Unregistered locale fast path: zero-alloc stack probing for variant-free locales.
+    let req_script = effective_script_subtag(locale)
+    let bare_lang = Locale { language: locale.language }
+    let defer_bare = locale.script.is_some() && effective_script_subtag(bare_lang) != req_script
+
+    // 1. If variants exist, walk `fallback_chain()` steps with variants first.
+    if !locale.variants.is_empty() {
+        if probe_chain_with_variants(c, locale, req_script, defer_bare, key) is .Some(mid) {
+            return .Some(mid)
+        }
+    } else {
+        // Variant-free zero-alloc chain walk (strips extensions -> region -> script).
+        if probe_chain_no_variants(c, locale.language, locale.script, locale.r#region, req_script, defer_bare, key) is .Some(mid) {
+            return .Some(mid)
+        }
+    }
+
+    // 2. Likely-subtag expansion when script or region is omitted (preserving variants).
+    if locale.script.is_none() || locale.r#region.is_none() {
+        let (exp_s, exp_r) = likely_subtags_lookup(locale.language, locale.script, locale.r#region)
+        if exp_s != locale.script || exp_r != locale.r#region {
+            if !locale.variants.is_empty() {
+                let expanded = Locale {
+                    language: locale.language
+                    script: exp_s
+                    r#region: exp_r
+                    variants: locale.variants.clone()
+                    extensions: UnicodeExtensions.empty()
+                }
+                if probe_chain_with_variants(c, expanded, req_script, defer_bare, key) is .Some(mid) {
+                    return .Some(mid)
+                }
+            } else if probe_chain_no_variants(c, locale.language, exp_s, exp_r, req_script, defer_bare, key) is .Some(mid) {
+                return .Some(mid)
+            }
+        }
+    }
+
+    // 3. Deferred bare language fallback if script-compatible.
+    if defer_bare {
+        if probe_candidate_msg_id(c, bare_lang, req_script, key) is .Some(mid) {
+            return .Some(mid)
+        }
+    }
+
+    // 4. Authoritative base locale's script-compatible fallback chain (matches `Catalog.lookup`).
+    let bfids = c.base_fallback_ids.view_of()
+    let bi = 0u64
+    while bi < bfids.len() {
+        if c.bundles[bfids[bi].to_u64()].entries.get_view_str(key) is .Some(mid) {
+            return .Some(mid)
+        }
+        bi = bi + 1u64
+    }
+    .None
+}
+
+priv fn probe_chain_with_variants(
+    c: CompiledCatalog,
+    source: Locale,
+    req_script: Option<Script>,
+    defer_bare: bool,
+    key: str,
+) -> Option<u32> {
+    let chain = source.fallback_chain()
+    for step in chain.as_slice() {
+        if defer_bare && step.script.is_none() && step.r#region.is_none() && step.variants.is_empty() && step.extensions.is_empty() {
+            continue
+        }
+        if probe_candidate_msg_id(c, step, req_script, key) is .Some(mid) {
+            return .Some(mid)
+        }
+        if step.script.is_some() && step.r#region.is_some() && step.variants.is_empty() && step.extensions.is_empty() {
+            let lr = Locale { language: step.language, r#region: step.r#region }
+            if probe_candidate_msg_id(c, lr, req_script, key) is .Some(mid) {
+                return .Some(mid)
+            }
+        }
+    }
+    .None
+}
+
+priv fn probe_candidate_msg_id(
+    c: CompiledCatalog,
+    cand: Locale,
+    req_script: Option<Script>,
+    key: str,
+) -> Option<u32> {
+    if !scripts_compatible(req_script, effective_script_subtag(cand)) {
+        return .None
+    }
+    if locale_index_find(c.locale_index.view_of(), cand) is .Some(cid) {
+        if c.bundles[cid.to_u64()].entries.get_view_str(key) is .Some(mid) {
+            return .Some(mid)
+        }
+    }
+    .None
+}
+
+priv fn probe_chain_no_variants(
+    c: CompiledCatalog,
+    lang: Language,
+    script: Option<Script>,
+    reg: Option<Region>,
+    req_script: Option<Script>,
+    defer_bare: bool,
+    key: str,
+) -> Option<u32> {
+    if script.is_some() && reg.is_some() {
+        let full = Locale { language: lang, script, r#region: reg }
+        if probe_candidate_msg_id(c, full, req_script, key) is .Some(mid) { return .Some(mid) }
+        let lang_reg = Locale { language: lang, r#region: reg }
+        if probe_candidate_msg_id(c, lang_reg, req_script, key) is .Some(mid) { return .Some(mid) }
+        let lang_scr = Locale { language: lang, script }
+        if probe_candidate_msg_id(c, lang_scr, req_script, key) is .Some(mid) { return .Some(mid) }
+    } else if reg.is_some() {
+        let lang_reg = Locale { language: lang, r#region: reg }
+        if probe_candidate_msg_id(c, lang_reg, req_script, key) is .Some(mid) { return .Some(mid) }
+    } else if script.is_some() {
+        let lang_scr = Locale { language: lang, script }
+        if probe_candidate_msg_id(c, lang_scr, req_script, key) is .Some(mid) { return .Some(mid) }
+    }
+    if !defer_bare {
+        let bare = Locale { language: lang }
+        if probe_candidate_msg_id(c, bare, req_script, key) is .Some(mid) { return .Some(mid) }
+    }
+    .None
+}
+
+/// Borrows the compiled message IR for `(locale, key)` with zero tag-list allocations.
+pub fn CompiledCatalog.lookup(c: CompiledCatalog, locale: Locale, key: str) -> Option<view CompiledMessage> {
+    match lookup_msg_id(c, locale, key) {
+        .Some(mid) => .Some(c.messages[mid.to_u64()])
+        .None => .None
+    }
+}
+
+/// Zero-allocation buffer writer looking up and formatting `key` for `locale` into `out`.
+/// Fails with `Error.MissingKey` if absent.
+pub fn CompiledCatalog.format_into(
+    c: CompiledCatalog,
+    locale: Locale,
+    key: str,
+    args: [ArgEntry],
+    mut out: std.bytes.Bytes,
+) -> () fails { Error } {
+    let .Some(mid) = lookup_msg_id(c, locale, key) else {
+        fail Error.MissingKey { locale: locale.to_bcp47(), key: key.clone() }
+    }
+    c.messages[mid.to_u64()].format_into(locale, args, mut out)
+}
+
+/// Looks up and formats `key` for `locale` into an owned plain-text `str`.
+pub fn CompiledCatalog.format(
+    c: CompiledCatalog,
+    locale: Locale,
+    key: str,
+    args: [ArgEntry],
+) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    c.format_into(locale, key, args, mut out)?
+    (try out.into_str()).ok() ?? ""
+}
+
+/// Zero-allocation buffer writer looking up and formatting `key` into XSS-safe HTML in `out`.
+pub fn CompiledCatalog.format_html_into(
+    c: CompiledCatalog,
+    locale: Locale,
+    key: str,
+    args: [ArgEntry],
+    mut out: std.bytes.Bytes,
+) -> () fails { Error } {
+    let .Some(mid) = lookup_msg_id(c, locale, key) else {
+        fail Error.MissingKey { locale: locale.to_bcp47(), key: key.clone() }
+    }
+    c.messages[mid.to_u64()].format_html_into(locale, args, mut out)
+}
+
+/// Looks up and formats `key` into a sealed, XSS-safe `html.Html` value.
+pub fn CompiledCatalog.format_html(
+    c: CompiledCatalog,
+    locale: Locale,
+    key: str,
+    args: [ArgEntry],
+) -> html.Html fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    c.format_html_into(locale, key, args, mut out)?
+    let text = (try out.into_str()).ok() ?? ""
+    html.Html.raw_trusted(move text)
+}
+
+/// Looks up and formats `key` into structured `MessagePart` segments.
+pub fn CompiledCatalog.format_parts(
+    c: CompiledCatalog,
+    locale: Locale,
+    key: str,
+    args: [ArgEntry],
+) -> Vec<MessagePart> fails { Error } {
+    let .Some(mid) = lookup_msg_id(c, locale, key) else {
+        fail Error.MissingKey { locale: locale.to_bcp47(), key: key.clone() }
+    }
+    c.messages[mid.to_u64()].format_parts(locale, args)
+}
+
+/// Fail-soft formatter for UI rendering: returns `key` if missing.
+pub fn CompiledCatalog.format_or_key(
+    c: CompiledCatalog,
+    locale: Locale,
+    key: str,
+    args: [ArgEntry],
+) -> str {
+    (try c.format(locale, key, args)).ok() ?? key.clone()
+}
+
+/// Buffer writer looking up and formatting `key` using `service DataProvider` and `service Mf2Functions`.
+pub fn CompiledCatalog.format_into_with_providers(
+    c: CompiledCatalog,
+    locale: Locale,
+    key: str,
+    args: [ArgEntry],
+    mut out: std.bytes.Bytes,
+) -> () needs { DataProvider, Mf2Functions } fails { Error } {
+    let .Some(mid) = lookup_msg_id(c, locale, key) else {
+        fail Error.MissingKey { locale: locale.to_bcp47(), key: key.clone() }
+    }
+    c.messages[mid.to_u64()].format_into_with_providers(locale, args, mut out)
+}
+
+/// Looks up and formats `key` into plain text using `service DataProvider` and `service Mf2Functions`.
+pub fn CompiledCatalog.format_with_providers(
+    c: CompiledCatalog,
+    locale: Locale,
+    key: str,
+    args: [ArgEntry],
+) -> str needs { DataProvider, Mf2Functions } fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    c.format_into_with_providers(locale, key, args, mut out)?
+    (try out.into_str()).ok() ?? ""
+}
+
+/// Buffer writer formatting `key` into XSS-safe HTML using `service DataProvider` and `service Mf2Functions`.
+pub fn CompiledCatalog.format_html_into_with_providers(
+    c: CompiledCatalog,
+    locale: Locale,
+    key: str,
+    args: [ArgEntry],
+    mut out: std.bytes.Bytes,
+) -> () needs { DataProvider, Mf2Functions } fails { Error } {
+    let .Some(mid) = lookup_msg_id(c, locale, key) else {
+        fail Error.MissingKey { locale: locale.to_bcp47(), key: key.clone() }
+    }
+    c.messages[mid.to_u64()].format_html_into_with_providers(locale, args, mut out)
+}
+
+/// Looks up and formats `key` into sealed XSS-safe `html.Html` using `service DataProvider` and `service Mf2Functions`.
+pub fn CompiledCatalog.format_html_with_providers(
+    c: CompiledCatalog,
+    locale: Locale,
+    key: str,
+    args: [ArgEntry],
+) -> html.Html needs { DataProvider, Mf2Functions } fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    c.format_html_into_with_providers(locale, key, args, mut out)?
+    let text = (try out.into_str()).ok() ?? ""
+    html.Html.raw_trusted(move text)
+}
+
+/// Looks up and formats `key` into `MessagePart` segments using `service DataProvider` and `service Mf2Functions`.
+pub fn CompiledCatalog.format_parts_with_providers(
+    c: CompiledCatalog,
+    locale: Locale,
+    key: str,
+    args: [ArgEntry],
+) -> Vec<MessagePart> needs { DataProvider, Mf2Functions } fails { Error } {
+    let .Some(mid) = lookup_msg_id(c, locale, key) else {
+        fail Error.MissingKey { locale: locale.to_bcp47(), key: key.clone() }
+    }
+    c.messages[mid.to_u64()].format_parts_with_providers(locale, args)
+}
+
+/// Fail-soft formatter using `service DataProvider` and `service Mf2Functions`: returns `key` if missing.
+pub fn CompiledCatalog.format_or_key_with_providers(
+    c: CompiledCatalog,
+    locale: Locale,
+    key: str,
+    args: [ArgEntry],
+) -> str needs { DataProvider, Mf2Functions } {
+    (try c.format_with_providers(locale, key, args)).ok() ?? key.clone()
+}

@@ -1,0 +1,295 @@
+/// v0.2.0 property proofs (`verify.property`), differential oracles (`verify.compare`),
+/// mutation proofs (`verify.breaks`), `@budget(max_heap_allocs: 0)` guards, and
+/// coverage-guided `@tag("fuzz")` VM fuzz targets for MF2, `parse_decimal`, JSON catalogs,
+/// and Arabic/Welsh/Slovenian/Lithuanian 6-category plurals.
+namespace i18n
+
+// ---------------------------------------------------------------------------
+// Reference Oracles for Differential Testing (`verify.compare`)
+// ---------------------------------------------------------------------------
+
+priv fn ref_arabic_cardinal(n: u64) -> PluralCategory {
+    if n == 0u64 { return .Zero }
+    if n == 1u64 { return .One }
+    if n == 2u64 { return .Two }
+    let r = n % 100u64
+    if r >= 3u64 && r <= 10u64 { return .Few }
+    if r >= 11u64 && r <= 99u64 { return .Many }
+    .Other
+}
+
+priv fn ref_slovenian_cardinal(n: u64) -> PluralCategory {
+    let r = n % 100u64
+    if r == 1u64 { return .One }
+    if r == 2u64 { return .Two }
+    if r == 3u64 || r == 4u64 { return .Few }
+    .Other
+}
+
+priv fn ref_lithuanian_cardinal(n: u64) -> PluralCategory {
+    let r10 = n % 10u64
+    let r100 = n % 100u64
+    if r10 == 1u64 && !(r100 >= 11u64 && r100 <= 19u64) { return .One }
+    if r10 >= 2u64 && r10 <= 9u64 && !(r100 >= 11u64 && r100 <= 19u64) { return .Few }
+    .Other
+}
+
+priv fn ref_welsh_ordinal(n: u64) -> PluralCategory {
+    if n == 0u64 || n == 7u64 || n == 8u64 || n == 9u64 { return .Zero }
+    if n == 1u64 { return .One }
+    if n == 2u64 { return .Two }
+    if n == 3u64 || n == 4u64 { return .Few }
+    if n == 5u64 || n == 6u64 { return .Many }
+    .Other
+}
+
+// ---------------------------------------------------------------------------
+// Property & Differential Proofs
+// ---------------------------------------------------------------------------
+
+test "verify.property proves format_decimal / parse_decimal exact roundtrip across locales" {
+    let locales = [
+        fuzz_loc("en-US"),
+        fuzz_loc("de-DE"),
+        fuzz_loc("fr-FR"),
+        fuzz_loc("hi-IN"),
+        fuzz_loc("de-CH"),
+        fuzz_loc("es-ES"),
+        fuzz_loc("pl-PL"),
+        fuzz_loc("ar-MA"),
+        fuzz_loc("fa-IR"),
+        fuzz_loc("ur-PK"),
+    ]
+    verify.property(verify.TrialOptions { seed: 601u64, trials: 200u64, name: "decimal_parse_roundtrip" }) { mut t =>
+        let loc = locales[t.pick(locales.len())]
+        let mag = t.uint_span(0u64, 999_999_999_999u64)
+        let neg = t.pick(2u64) == 0u64 && mag > 0u64
+        let scale = t.uint_span(0u64, 4u64).to_u8()
+        let d = (try decimal.Decimal.from_parts(mag, 0u32, neg, scale)).ok() ?? decimal.Decimal.ZERO
+        let formatted = format_decimal(loc, d, NumberOptions.fixed(scale))
+        match (try parse_decimal(loc, formatted)) {
+            .Ok(parsed) => parsed == d
+            .Err(_) => false
+        }
+    }
+}
+
+test "verify.property proves plural_cardinal and plural_ordinal always belong to required_plural_categories" {
+    let tags = [
+        "en", "es", "zh", "hi", "fr", "de", "ja", "pt-BR", "pt-PT", "nl", "ko",
+        "pl", "it", "ru", "tr", "id", "vi", "sv", "da", "fi", "uk", "cs", "ro",
+        "th", "ar", "he", "cy", "sl", "lt",
+    ]
+    verify.property(verify.TrialOptions { seed: 602u64, trials: 300u64, name: "plural_required_closure" }) { mut t =>
+        let tag = tags[t.pick(tags.len())]
+        let .Some(loc) = (try Locale.parse(tag)).ok() else { return false }
+        let mag = t.uint_span(0u64, 2_000_000u64)
+        let scale = t.uint_span(0u64, 2u64).to_u8()
+        let d = (try decimal.Decimal.from_parts(mag, 0u32, false, scale)).ok() ?? decimal.Decimal.ZERO
+        let op = PluralOperands.from_decimal(d)
+        let c_cat = plural_cardinal(loc, op)
+        let o_cat = plural_ordinal(loc, op)
+        let c_req = required_plural_categories(loc, false)
+        let o_req = required_plural_categories(loc, true)
+        c_req.contains(c_cat) && o_req.contains(o_cat)
+    }
+}
+
+test "verify.compare proves Arabic, Slovenian, Lithuanian, and Welsh plurals match reference oracles" {
+    let ar = fuzz_loc("ar")
+    verify.compare<u64, PluralCategory>(
+        verify.TrialOptions { seed: 603u64, trials: 250u64, name: "arabic_plural_diff" },
+        |mut t: std.Tape| -> u64 { t.uint_span(0u64, 5000u64) },
+        |n: u64| -> PluralCategory { plural_cardinal(ar, PluralOperands.from_u64(n)) },
+        |n: u64| -> PluralCategory { ref_arabic_cardinal(n) },
+    )
+
+    let sl = fuzz_loc("sl")
+    verify.compare<u64, PluralCategory>(
+        verify.TrialOptions { seed: 604u64, trials: 250u64, name: "slovenian_plural_diff" },
+        |mut t: std.Tape| -> u64 { t.uint_span(0u64, 5000u64) },
+        |n: u64| -> PluralCategory { plural_cardinal(sl, PluralOperands.from_u64(n)) },
+        |n: u64| -> PluralCategory { ref_slovenian_cardinal(n) },
+    )
+
+    let lt = fuzz_loc("lt")
+    verify.compare<u64, PluralCategory>(
+        verify.TrialOptions { seed: 605u64, trials: 250u64, name: "lithuanian_plural_diff" },
+        |mut t: std.Tape| -> u64 { t.uint_span(0u64, 5000u64) },
+        |n: u64| -> PluralCategory { plural_cardinal(lt, PluralOperands.from_u64(n)) },
+        |n: u64| -> PluralCategory { ref_lithuanian_cardinal(n) },
+    )
+
+    let cy = fuzz_loc("cy")
+    verify.compare<u64, PluralCategory>(
+        verify.TrialOptions { seed: 606u64, trials: 200u64, name: "welsh_ordinal_diff" },
+        |mut t: std.Tape| -> u64 { t.uint_span(0u64, 50u64) },
+        |n: u64| -> PluralCategory { plural_ordinal(cy, PluralOperands.from_u64(n)) },
+        |n: u64| -> PluralCategory { ref_welsh_ordinal(n) },
+    )
+}
+
+test "verify.breaks proves Arabic and Slovenian differential oracles catch mutants" {
+    let m1 = verify.check_compare<u64, PluralCategory>(
+        verify.TrialOptions { seed: 607u64, trials: 128u64, name: "mutant_ar_drops_two" },
+        |mut t: std.Tape| -> u64 { t.uint_span(0u64, 20u64) },
+        |n: u64| -> PluralCategory {
+            let en = fuzz_loc("en")
+            plural_cardinal(en, PluralOperands.from_u64(n))
+        },
+        |n: u64| -> PluralCategory { ref_arabic_cardinal(n) },
+    )
+    let m2 = verify.check_compare<u64, PluralCategory>(
+        verify.TrialOptions { seed: 608u64, trials: 128u64, name: "mutant_sl_uses_pl" },
+        |mut t: std.Tape| -> u64 { t.uint_span(0u64, 200u64) },
+        |n: u64| -> PluralCategory {
+            let pl = fuzz_loc("pl")
+            plural_cardinal(pl, PluralOperands.from_u64(n))
+        },
+        |n: u64| -> PluralCategory { ref_slovenian_cardinal(n) },
+    )
+    let verdicts: Vec<verify.BreakVerdict> = [
+        verify.breaks("arabic_uses_english_rule", m1, verify.BreakOptions { kind: .Some(.DiffDiverge) }),
+        verify.breaks("slovenian_uses_polish_rule", m2, verify.BreakOptions { kind: .Some(.DiffDiverge) }),
+    ]
+    verify.assert_all_break(verdicts)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation `@budget` Guards (v0.2.0 Hot Paths)
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_direction_and_plurals(ar: Locale, sl: Locale, cy: Locale, n: i64) -> (bool, PluralCategory, PluralCategory, PluralCategory) {
+    (ar.is_rtl(), plural_cardinal_i64(ar, n), plural_cardinal_i64(sl, n), plural_ordinal_i64(cy, n))
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_parse_decimal(loc: Locale, s: str) -> Option<decimal.Decimal> {
+    (try parse_decimal(loc, s)).ok()
+}
+
+test "v0.2.0 RTL directionality, 6-category plurals, and valid parse_decimal run with zero heap allocs" {
+    let ar = Locale.parse("ar-SA")?
+    let sl = Locale.parse("sl")?
+    let cy = Locale.parse("cy")?
+    let de = Locale.parse("de-DE")?
+    let hi = Locale.parse("hi-IN")?
+    let fr = Locale.parse("fr-FR")?
+
+    let (rtl, c_ar, c_sl, o_cy) = budget_direction_and_plurals(ar, sl, cy, 2i64)
+    assert rtl && c_ar == .Two && c_sl == .Two && o_cy == .Two
+
+    assert budget_parse_decimal(de, "1.234,56") == .Some(decimal.Decimal.parse("1234.56")?)
+    assert budget_parse_decimal(hi, "12,34,567.89") == .Some(decimal.Decimal.parse("1234567.89")?)
+    assert budget_parse_decimal(fr, "1\u{202F}234,56") == .Some(decimal.Decimal.parse("1234.56")?)
+}
+
+// ---------------------------------------------------------------------------
+// Coverage-Guided VM Fuzz Targets (`@tag("fuzz")`)
+// ---------------------------------------------------------------------------
+
+@tag("fuzz")
+test "fuzz MF2 parser, evaluator, and HTML renderer never trap or emit XSS sinks" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let alpha: [u8] = [
+        46u8, 36u8, 58u8, 35u8, 47u8, 123u8, 125u8, 124u8, 61u8, 42u8, 92u8,
+        32u8, 10u8, 60u8, 62u8, 34u8, 48u8, 49u8, 97u8, 98u8, 99u8, 100u8,
+        101u8, 105u8, 108u8, 109u8, 110u8, 111u8, 112u8, 114u8, 115u8, 116u8, 117u8,
+    ]
+    let tpl = draw_fuzz_utf8_str(mut t, 140u64, alpha)
+    let en = fuzz_loc("en-US")
+    let args = [
+        arg_str("a", "<script>alert(1)</script>"),
+        arg_str("u", "javascript:alert(1)"),
+        arg_i64("n", 2i64),
+        arg_i64("c", 0i64),
+    ]
+    let plain_res = try format_mf2(en, tpl, args)
+    let _ = try format_mf2_parts(en, tpl, args)
+    match (try format_mf2_html(en, tpl, args)) {
+        .Ok(h) => {
+            assert plain_res.is_ok()
+            let s = h.as_str()
+            assert !s.contains("<script") && !s.contains("javascript:") && !s.contains("onerror=") && !s.contains("onclick=")
+        }
+        .Err(_) => {
+            assert plain_res.is_err()
+        }
+    }
+    let _ = try validate_template(tpl)
+}
+
+@tag("fuzz")
+test "fuzz parse_decimal never traps across locales and enforces length cap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let locs = [
+        fuzz_loc("en-US"),
+        fuzz_loc("de-DE"),
+        fuzz_loc("fr-FR"),
+        fuzz_loc("hi-IN"),
+        fuzz_loc("de-CH"),
+        fuzz_loc("ar-MA"),
+        fuzz_loc("fa-IR"),
+        fuzz_loc("ur-PK"),
+    ]
+    let alpha: [u8] = [
+        48u8, 49u8, 50u8, 53u8, 57u8, 44u8, 46u8, 39u8, 32u8, 45u8, 43u8, 97u8, 101u8,
+    ]
+    let loc = locs[t.pick(locs.len())]
+    let s = draw_fuzz_utf8_str(mut t, 140u64, alpha)
+    match (try parse_decimal(loc, s)) {
+        .Ok(d) => {
+            let formatted = format_decimal(loc, d, NumberOptions.default())
+            assert !formatted.is_empty()
+        }
+        .Err(e) => {
+            assert (s.len() > MAX_NUMBER_PARSE_LEN) == (e is .InputTooLong { .. })
+        }
+    }
+}
+
+@tag("fuzz")
+test "fuzz Catalog.from_json never traps and stays atomic on malformed JSON" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let alpha: [u8] = [
+        123u8, 125u8, 91u8, 93u8, 34u8, 58u8, 44u8, 92u8, 32u8, 10u8,
+        97u8, 98u8, 110u8, 117u8, 48u8, 49u8, 116u8, 102u8, 36u8,
+    ]
+    let en = fuzz_loc("en")
+    let fr = fuzz_loc("fr")
+    let raw = draw_fuzz_utf8_str(mut t, 140u64, alpha)
+    let _ = try Catalog.from_json(en, en, raw)
+    let cat = Catalog.new(en)
+    match (try cat.merge_json(fr, raw)) {
+        .Ok(_) => assert cat.locales().len() == 2u64
+        .Err(_) => assert cat.locales().len() == 1u64
+    }
+}
+
+@tag("fuzz")
+test "fuzz 6-category Arabic, Welsh, Hebrew, Slovenian, Lithuanian, and Slavic plurals" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let locs = [
+        fuzz_loc("ar"),
+        fuzz_loc("he"),
+        fuzz_loc("cy"),
+        fuzz_loc("sl"),
+        fuzz_loc("lt"),
+        fuzz_loc("pl"),
+        fuzz_loc("ru"),
+    ]
+    let loc = locs[t.pick(locs.len())]
+    let n = t.draw<i64>()
+    let c1 = plural_cardinal_i64(loc, n)
+    let o1 = plural_ordinal_i64(loc, n)
+    assert required_plural_categories(loc, false).contains(c1)
+    assert required_plural_categories(loc, true).contains(o1)
+
+    let alpha: [u8] = [48u8, 49u8, 50u8, 51u8, 54u8, 57u8, 46u8, 45u8, 43u8, 99u8, 101u8, 120u8]
+    let s = draw_fuzz_utf8_str(mut t, 40u64, alpha)
+    if (try PluralOperands.parse(s)).ok() is .Some(op) {
+        assert required_plural_categories(loc, false).contains(plural_cardinal(loc, op))
+        assert required_plural_categories(loc, true).contains(plural_ordinal(loc, op))
+    }
+}

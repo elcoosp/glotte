@@ -1,0 +1,368 @@
+/// Pure-Blood UCA (UTS #10) + CLDR 48.2 collation element extraction, contraction matching,
+/// implicit weights, and numeric digit-run encoding (`caps: []`, zero-alloc stack path).
+namespace i18n
+
+priv fn ce_primary(ce: u32) -> u16 { (ce & 0xFFFFu32).to_u16() }
+priv fn ce_secondary(ce: u32) -> u16 { ((ce >> 16u32) & 0x1FFu32).to_u16() }
+priv fn ce_tertiary(ce: u32) -> u8 { ((ce >> 25u32) & 0x1Fu32).to_u8() }
+priv fn ce_is_var(ce: u32) -> bool { ((ce >> 30u32) & 1u32) != 0u32 }
+
+priv fn pack_ce(is_var: bool, p: u16, s: u16, t: u8) -> u32 {
+    p.to_u32() | ((s.to_u32() & 0x1FFu32) << 16u32) | ((t.to_u32() & 0x1Fu32) << 25u32) | (if is_var { 1u32 << 30u32 } else { 0u32 })
+}
+
+/// Applies `CaseFirst` tertiary bijection (`Upper` swaps `0x08..=0x0C` with `0x02..=0x06`).
+priv fn apply_case_first_tertiary(cf: CaseFirst, t: u8) -> u8 {
+    if cf != .Upper { return t }
+    if t >= 0x08u8 && t <= 0x0Cu8 { return 0x02u8 + (t - 0x08u8) }
+    if t >= 0x02u8 && t <= 0x06u8 { return 0x08u8 + (t - 0x02u8) }
+    t
+}
+
+/// Returns decimal digit value `0..=9` for ASCII and major Unicode decimal digit scripts.
+priv fn uca_decimal_digit(cp: u32) -> Option<u8> {
+    if cp >= 0x0030u32 && cp <= 0x0039u32 { return .Some((cp - 0x0030u32).to_u8()) }
+    if cp < 0x0660u32 { return .None }
+    if cp >= 0x0660u32 && cp <= 0x0669u32 { return .Some((cp - 0x0660u32).to_u8()) }
+    if cp >= 0x06F0u32 && cp <= 0x06F9u32 { return .Some((cp - 0x06F0u32).to_u8()) }
+    if cp >= 0x0966u32 && cp <= 0x096Fu32 { return .Some((cp - 0x0966u32).to_u8()) }
+    if cp >= 0x09E6u32 && cp <= 0x09EFu32 { return .Some((cp - 0x09E6u32).to_u8()) }
+    if cp >= 0xFF10u32 && cp <= 0xFF19u32 { return .Some((cp - 0xFF10u32).to_u8()) }
+    .None
+}
+
+/// CLDR 48.2 (UCA 17.0.0) implicit weight computation for unassigned / CJK / Tangut code points.
+priv fn uca_implicit_ces(cp: u32) -> (u32, u32) {
+    let aaaa: u16 = if (cp >= 0x17000u32 && cp <= 0x187FFu32) || (cp >= 0x18D00u32 && cp <= 0x18D7Fu32) {
+        return (pack_ce(false, 0xFB00u16, 0x20u16, 0x02u8), pack_ce(false, ((cp - 0x17000u32) | 0x8000u32).to_u16(), 0u16, 0u8))
+    } else if (cp >= 0x18800u32 && cp <= 0x18AFFu32) || (cp >= 0x18D80u32 && cp <= 0x18DFFu32) {
+        return (pack_ce(false, 0xFB01u16, 0x20u16, 0x02u8), pack_ce(false, ((cp - 0x18800u32) | 0x8000u32).to_u16(), 0u16, 0u8))
+    } else if cp >= 0x1B170u32 && cp <= 0x1B2FFu32 {
+        return (pack_ce(false, 0xFB02u16, 0x20u16, 0x02u8), pack_ce(false, ((cp - 0x1B170u32) | 0x8000u32).to_u16(), 0u16, 0u8))
+    } else if cp >= 0x18B00u32 && cp <= 0x18CFFu32 {
+        return (pack_ce(false, 0xFB03u16, 0x20u16, 0x02u8), pack_ce(false, ((cp - 0x18B00u32) | 0x8000u32).to_u16(), 0u16, 0u8))
+    } else if uca_is_core_han(cp) {
+        (0xFB40u32 + (cp >> 15u32)).to_u16()
+    } else if uca_is_ext_han(cp) {
+        (0xFB80u32 + (cp >> 15u32)).to_u16()
+    } else {
+        (0xFBC0u32 + (cp >> 15u32)).to_u16()
+    }
+    let bbbb: u16 = ((cp & 0x7FFFu32) | 0x8000u32).to_u16()
+    (pack_ce(false, aaaa, 0x20u16, 0x02u8), pack_ce(false, bbbb, 0u16, 0u8))
+}
+
+priv fn uca_is_core_han(cp: u32) -> bool {
+    if cp >= 0x4E00u32 && cp <= 0x9FFFu32 { return true }
+    if cp < 0xFA0Eu32 || cp > 0xFA29u32 { return false }
+    cp == 0xFA0Eu32 || cp == 0xFA0Fu32 || cp == 0xFA11u32 || cp == 0xFA13u32 || cp == 0xFA14u32
+        || cp == 0xFA1Fu32 || cp == 0xFA21u32 || cp == 0xFA23u32 || cp == 0xFA24u32
+        || (cp >= 0xFA27u32 && cp <= 0xFA29u32)
+}
+
+priv fn uca_is_ext_han(cp: u32) -> bool {
+    if cp >= 0x3400u32 && cp <= 0x4DBFu32 { return true }
+    if cp < 0x20000u32 { return false }
+    (cp <= 0x2A6DFu32) || (cp >= 0x2A700u32 && cp <= 0x2B739u32)
+        || (cp >= 0x2B740u32 && cp <= 0x2B81Du32) || (cp >= 0x2B820u32 && cp <= 0x2CEA1u32)
+        || (cp >= 0x2CEB0u32 && cp <= 0x2EBE0u32) || (cp >= 0x2EBF0u32 && cp <= 0x2EE5Du32)
+        || (cp >= 0x30000u32 && cp <= 0x3134Au32) || (cp >= 0x31350u32 && cp <= 0x33479u32)
+}
+
+/// Binary searches a sorted 12-byte `(cp0, cp1, cp2, ce_off, ce_len)` contraction/tailoring table for `cp0`.
+priv fn uca_find_cp0_range(recs: [u8], start: u64, end: u64, cp0: u32) -> (u64, u64) {
+    let lo = start
+    let hi = end
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = read_u24_le(recs, mid * 12u64)
+        if c < cp0 { lo = mid + 1u64 } else { hi = mid }
+    }
+    let r_start = lo
+    let r_end = r_start
+    while r_end < end && read_u24_le(recs, r_end * 12u64) == cp0 { r_end = r_end + 1u64 }
+    (r_start, r_end)
+}
+
+/// Finds exact entry matching `(cp0, cp1, cp2)` inside `[r_start..r_end)` of a 12-byte contraction table.
+priv fn uca_match_exact_in(recs: [u8], r_start: u64, r_end: u64, c1: u32, c2: u32) -> Option<(u64, u64)> {
+    let i = r_start
+    while i < r_end {
+        let off = i * 12u64
+        if read_u24_le(recs, off + 3u64) == c1 && read_u24_le(recs, off + 6u64) == c2 {
+            return .Some((read_u16_le(recs, off + 9u64).to_u64(), recs[off + 11u64].to_u64()))
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Looks up single code point `cp` in `UCA_DUCET_RECS`.
+/// Returns `(is_multi, val_or_off, len)` where `len == 0` means implicit weight needed.
+priv fn uca_lookup_single(cp: u32) -> (bool, u32, u64) {
+    if cp < 128u32 { return (false, UCA_ASCII_CE[cp.to_u64()], 1u64) }
+    let lo = 0u64
+    let hi = UCA_DUCET_REC_COUNT
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let rec = read_u64_le(UCA_DUCET_RECS, mid * 8u64)
+        let start_cp = (rec & 0x1FFFFFu64).to_u32()
+        let is_multi = ((rec >> 21u64) & 1u64) != 0u64
+        if is_multi {
+            if cp < start_cp { hi = mid }
+            else if cp > start_cp { lo = mid + 1u64 }
+            else { return (true, (rec >> 32u64).to_u32(), (rec >> 22u64) & 0x1Fu64) }
+        } else {
+            let cnt_m1 = ((rec >> 23u64) & 0x1FFu64).to_u32()
+            let end_cp = start_cp + cnt_m1
+            if cp < start_cp { hi = mid }
+            else if cp > end_cp { lo = mid + 1u64 }
+            else {
+                let step = ((rec >> 22u64) & 1u64).to_u32()
+                let base_ce = (rec >> 32u64).to_u32()
+                return (false, base_ce + (cp - start_cp) * step, 1u64)
+            }
+        }
+    }
+    (false, 0u32, 0u64)
+}
+
+/// Attempts contraction (contiguous + UTS #10 discontiguous non-starter) match against a 12-byte table.
+priv fn uca_try_contraction(
+    recs: [u8],
+    r_start: u64,
+    r_end: u64,
+    mut nfd: [u32],
+    i: u64,
+    n: u64,
+    allow_single: bool,
+) -> Option<(u64, u64, u64, u64)> {
+    let seq_len = 1u64
+    let s1 = 0u32
+    let best: Option<(u64, u64)> = .None
+    let cur_end = i + 1u64
+
+    if i + 2u64 < n {
+        if uca_match_exact_in(recs, r_start, r_end, nfd[i + 1u64], nfd[i + 2u64]) is .Some(m3) {
+            best = .Some(m3); seq_len = 3u64; s1 = nfd[i + 1u64]; cur_end = i + 3u64
+        }
+    }
+    if best.is_none() && i + 1u64 < n {
+        if uca_match_exact_in(recs, r_start, r_end, nfd[i + 1u64], 0u32) is .Some(m2) {
+            best = .Some(m2); seq_len = 2u64; s1 = nfd[i + 1u64]; cur_end = i + 2u64
+        }
+    }
+    if best.is_none() && allow_single {
+        if uca_match_exact_in(recs, r_start, r_end, 0u32, 0u32) is .Some(m1) { best = .Some(m1) }
+    }
+
+    let skipped = [0u32; 32]
+    let skip_n = 0u64
+    let last_ccc = 0u8
+    let k = cur_end
+    let extended = false
+    while k < n && seq_len < 3u64 {
+        let ck = nfd[k]
+        let cck = scalar_ccc(ck)
+        if cck == 0u8 { break }
+        if cck > last_ccc {
+            let cand: Option<(u64, u64)> = if seq_len == 1u64 {
+                uca_match_exact_in(recs, r_start, r_end, ck, 0u32)
+            } else {
+                uca_match_exact_in(recs, r_start, r_end, s1, ck)
+            }
+            if cand is .Some(mc) {
+                best = .Some(mc)
+                if seq_len == 1u64 { s1 = ck; seq_len = 2u64 } else { seq_len = 3u64 }
+                extended = true; k = k + 1u64; continue
+            }
+        }
+        last_ccc = cck
+        if skip_n < 32u64 { skipped[skip_n] = ck; skip_n = skip_n + 1u64 } else { break }
+        k = k + 1u64
+    }
+    let .Some((ce_off, ce_len)) = best else { return .None }
+    if !extended { return .Some((ce_off, ce_len, cur_end, n)) }
+    let shift = (k - i) - skip_n
+    let si = 0u64
+    while si < skip_n { nfd[i + si] = skipped[si]; si = si + 1u64 }
+    let tail = k
+    while tail < n { nfd[tail - shift] = nfd[tail]; tail = tail + 1u64 }
+    .Some((ce_off, ce_len, i, n - shift))
+}
+
+priv fn uca_push_numeric_run(
+    nfd: [u32],
+    start: u64,
+    n: u64,
+    mut ces: [u32],
+    mut ce_len: u64,
+    ce_cap: u64,
+) -> Option<(u64, u64)> {
+    let end = start
+    while end < n && uca_decimal_digit(nfd[end]).is_some() { end = end + 1u64 }
+    let nz = start
+    while nz < end && (uca_decimal_digit(nfd[nz]) ?? 0u8) == 0u8 { nz = nz + 1u64 }
+    if ce_len >= ce_cap { return .None }
+    ces[ce_len] = pack_ce(false, 0x21E6u16, 0x20u16, 0x02u8)
+    ce_len = ce_len + 1u64
+    let rem = end - nz
+    while rem >= 255u64 {
+        if ce_len >= ce_cap { return .None }
+        ces[ce_len] = pack_ce(false, 0x22E6u16, 0x20u16, 0x02u8)
+        ce_len = ce_len + 1u64
+        rem = rem - 255u64
+    }
+    if ce_len >= ce_cap { return .None }
+    ces[ce_len] = pack_ce(false, (0x21E7u64 + rem).to_u16(), 0x20u16, 0x02u8)
+    ce_len = ce_len + 1u64
+    let k = nz
+    while k < end {
+        if ce_len >= ce_cap { return .None }
+        ces[ce_len] = pack_ce(false, 0x21E6u16 + (uca_decimal_digit(nfd[k]) ?? 0u8).to_u16(), 0x20u16, 0x02u8)
+        ce_len = ce_len + 1u64
+        k = k + 1u64
+    }
+    .Some((end, ce_len))
+}
+
+/// Extracts UCA/CLDR CEs from mutable NFD slice `nfd[0..init_n]` into stack buffer `ces[0..384]`.
+priv fn uca_extract_ces_stack(
+    mut nfd: [u32],
+    init_n: u64,
+    tailor_id: u8,
+    numeric: bool,
+    mut ces: [u32; 384],
+) -> Option<u64> {
+    let n = init_n; let i = 0u64; let out_n = 0u64
+    let t_start = 0u64; let t_end = 0u64
+    if tailor_id >= 1u8 && tailor_id <= CLDR_TAILOR_TABLE_COUNT.to_u8() {
+        let tidx = (tailor_id - 1u8).to_u64() * 4u64
+        t_start = read_u16_le(CLDR_TAILOR_IDX, tidx).to_u64()
+        t_end = read_u16_le(CLDR_TAILOR_IDX, tidx + 2u64).to_u64()
+    }
+    while i < n {
+        let c0 = nfd[i]
+        if numeric && uca_decimal_digit(c0).is_some() {
+            let .Some((ni, no)) = uca_push_numeric_run(nfd, i, n, mut ces[0u64..384u64], mut out_n, 384u64) else { return .None }
+            i = ni; out_n = no; continue
+        }
+        if t_start < t_end {
+            let (ts, te) = uca_find_cp0_range(CLDR_TAILOR_RECS, t_start, t_end, c0)
+            if ts < te {
+                if uca_try_contraction(CLDR_TAILOR_RECS, ts, te, mut nfd, i, n, true) is .Some((coff, clen, ni, nn)) {
+                    if clen > 384u64 - out_n { return .None }
+                    let ci = 0u64
+                    while ci < clen { ces[out_n + ci] = read_u32_le(CLDR_TAILOR_CES, (coff + ci) * 4u64); ci = ci + 1u64 }
+                    out_n = out_n + clen; i = ni; n = nn; continue
+                }
+            }
+        }
+        if (tailor_id == TAILOR_ZH_PINYIN || tailor_id == TAILOR_ZH_STROKE) && c0 >= 0x4E00u32 && c0 <= 0x9FFFu32 {
+            let rank = cldr_zh_han_rank(c0, tailor_id == TAILOR_ZH_STROKE)
+            if rank > 0u16 {
+                if 2u64 > 384u64 - out_n { return .None }
+                ces[out_n] = pack_ce(false, 0xFB40u16, 0x20u16, 0x02u8)
+                ces[out_n + 1u64] = pack_ce(false, rank | 0x8000u16, 0u16, 0u8)
+                out_n = out_n + 2u64; i = i + 1u64; continue
+            }
+        }
+        let (cs, ce) = uca_find_cp0_range(UCA_CONTR_RECS, 0u64, UCA_CONTR_REC_COUNT, c0)
+        if cs < ce {
+            if uca_try_contraction(UCA_CONTR_RECS, cs, ce, mut nfd, i, n, false) is .Some((coff, clen, ni, nn)) {
+                if clen > 384u64 - out_n { return .None }
+                let ci = 0u64
+                while ci < clen { ces[out_n + ci] = read_u32_le(UCA_CONTR_CES, (coff + ci) * 4u64); ci = ci + 1u64 }
+                out_n = out_n + clen; i = ni; n = nn; continue
+            }
+        }
+        let (is_multi, val, cnt) = uca_lookup_single(c0)
+        if cnt == 0u64 {
+            if 2u64 > 384u64 - out_n { return .None }
+            let (imp1, imp2) = uca_implicit_ces(c0)
+            ces[out_n] = imp1; ces[out_n + 1u64] = imp2; out_n = out_n + 2u64
+        } else if !is_multi {
+            if out_n >= 384u64 { return .None }
+            ces[out_n] = val; out_n = out_n + 1u64
+        } else {
+            if cnt > 384u64 - out_n { return .None }
+            let off = val.to_u64()
+            let ci = 0u64
+            while ci < cnt { ces[out_n + ci] = read_u32_le(UCA_MULTI_CES, (off + ci) * 4u64); ci = ci + 1u64 }
+            out_n = out_n + cnt
+        }
+        i = i + 1u64
+    }
+    .Some(out_n)
+}
+
+/// Heap fallback CE extractor for arbitrarily long inputs (> 256 scalars or > 384 CEs).
+priv fn uca_extract_ces_vec(input: str, tailor_id: u8, numeric: bool) -> Vec<u32> {
+    let nfd = nfd_decompose_vec(input)
+    let n = nfd.len()
+    let out: Vec<u32> = Vec.with_capacity<u32>(n + 16u64)
+    let t_start = 0u64; let t_end = 0u64
+    if tailor_id >= 1u8 && tailor_id <= CLDR_TAILOR_TABLE_COUNT.to_u8() {
+        let tidx = (tailor_id - 1u8).to_u64() * 4u64
+        t_start = read_u16_le(CLDR_TAILOR_IDX, tidx).to_u64()
+        t_end = read_u16_le(CLDR_TAILOR_IDX, tidx + 2u64).to_u64()
+    }
+    let i = 0u64
+    while i < n {
+        let c0 = nfd[i]
+        if numeric && uca_decimal_digit(c0).is_some() {
+            let end = i
+            while end < n && uca_decimal_digit(nfd[end]).is_some() { end = end + 1u64 }
+            let nz = i
+            while nz < end && (uca_decimal_digit(nfd[nz]) ?? 0u8) == 0u8 { nz = nz + 1u64 }
+            out.push(pack_ce(false, 0x21E6u16, 0x20u16, 0x02u8))
+            let rem = end - nz
+            while rem >= 255u64 { out.push(pack_ce(false, 0x22E6u16, 0x20u16, 0x02u8)); rem = rem - 255u64 }
+            out.push(pack_ce(false, (0x21E7u64 + rem).to_u16(), 0x20u16, 0x02u8))
+            let k = nz
+            while k < end {
+                out.push(pack_ce(false, 0x21E6u16 + (uca_decimal_digit(nfd[k]) ?? 0u8).to_u16(), 0x20u16, 0x02u8))
+                k = k + 1u64
+            }
+            i = end; continue
+        }
+        if t_start < t_end {
+            let (ts, te) = uca_find_cp0_range(CLDR_TAILOR_RECS, t_start, t_end, c0)
+            if ts < te {
+                if uca_try_contraction(CLDR_TAILOR_RECS, ts, te, mut nfd[0u64..n], i, n, true) is .Some((coff, clen, ni, nn)) {
+                    let ci = 0u64
+                    while ci < clen { out.push(read_u32_le(CLDR_TAILOR_CES, (coff + ci) * 4u64)); ci = ci + 1u64 }
+                    i = ni; n = nn; continue
+                }
+            }
+        }
+        if (tailor_id == TAILOR_ZH_PINYIN || tailor_id == TAILOR_ZH_STROKE) && c0 >= 0x4E00u32 && c0 <= 0x9FFFu32 {
+            let rank = cldr_zh_han_rank(c0, tailor_id == TAILOR_ZH_STROKE)
+            if rank > 0u16 {
+                out.push(pack_ce(false, 0xFB40u16, 0x20u16, 0x02u8))
+                out.push(pack_ce(false, rank | 0x8000u16, 0u16, 0u8))
+                i = i + 1u64; continue
+            }
+        }
+        let (cs, ce) = uca_find_cp0_range(UCA_CONTR_RECS, 0u64, UCA_CONTR_REC_COUNT, c0)
+        if cs < ce {
+            if uca_try_contraction(UCA_CONTR_RECS, cs, ce, mut nfd[0u64..n], i, n, false) is .Some((coff, clen, ni, nn)) {
+                let ci = 0u64
+                while ci < clen { out.push(read_u32_le(UCA_CONTR_CES, (coff + ci) * 4u64)); ci = ci + 1u64 }
+                i = ni; n = nn; continue
+            }
+        }
+        let (is_multi, val, cnt) = uca_lookup_single(c0)
+        if cnt == 0u64 {
+            let (imp1, imp2) = uca_implicit_ces(c0); out.push(imp1); out.push(imp2)
+        } else if !is_multi {
+            out.push(val)
+        } else {
+            let off = val.to_u64()
+            let ci = 0u64
+            while ci < cnt { out.push(read_u32_le(UCA_MULTI_CES, (off + ci) * 4u64)); ci = ci + 1u64 }
+        }
+        i = i + 1u64
+    }
+    out
+}

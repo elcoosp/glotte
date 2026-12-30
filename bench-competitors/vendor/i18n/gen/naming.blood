@@ -1,0 +1,268 @@
+/// Blood identifier normalization, keyword escaping, namespace escaping, and
+/// safe Blood string literal emission for `i18n.gen` (mirroring `proto.gen/naming.blood`).
+namespace i18n.gen
+
+/// Returns `true` when `name` is a Blood language keyword requiring `r#` escaping.
+priv fn is_blood_keyword(name: str) -> bool {
+    match name {
+        "as" | "break" | "bundle" | "catch" | "const" | "continue" | "default" | "defer"
+        | "deferred" | "else" | "ensure" | "ensures" | "enum" | "errdefer" | "extern" | "fail"
+        | "fails" | "false" | "fn" | "for" | "from" | "if" | "impl" | "in" | "is" | "layer"
+        | "let" | "linear" | "loop" | "match" | "move" | "mut" | "namespace" | "needs" | "priv"
+        | "provide" | "pub" | "region" | "requires" | "return" | "self" | "Self" | "service"
+        | "shareable" | "struct" | "suspend" | "suspends" | "test" | "trait" | "true" | "try"
+        | "type" | "unsafe" | "use" | "view" | "where" | "while" | "with" => true
+        _ => false
+    }
+}
+
+/// Returns `true` when `name` collides with a Blood primitive or prelude type name.
+priv fn is_reserved_type_name(name: str) -> bool {
+    match name {
+        "_" | "std" | "i18n" | "html" | "decimal" | "bool" | "str" | "Self"
+        | "u8" | "u16" | "u32" | "u64" | "usize"
+        | "i8" | "i16" | "i32" | "i64" | "isize"
+        | "f32" | "f64" | "Vec" | "Option" | "Result" | "Map" | "Box" => true
+        _ => false
+    }
+}
+
+/// Escapes a single Blood identifier if it collides with a language keyword.
+priv fn escape_ident(name: str) -> str {
+    if is_blood_keyword(name) { "r#$name" } else { name.clone() }
+}
+
+/// Escapes each dotted segment of a Blood `namespace` declaration.
+priv fn escape_namespace(ns: str) -> str {
+    let raw: [u8] = ns
+    let n = raw.len()
+    if n == 0u64 { return "messages" }
+    let b = std.text.Builder.with_capacity(n + 8u64)
+    let start = 0u64
+    let i = 0u64
+    while i <= n {
+        if i == n || raw[i] == 46u8 {
+            if start > 0u64 { b.push_byte(46u8) }
+            let seg = ns[start..i]
+            if seg.is_empty() {
+                b.push_str("messages")
+            } else {
+                if is_blood_keyword(seg) { b.push_str("r#") }
+                b.push_str(seg)
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    b.finish()
+}
+
+/// Validates that `ns` consists of valid non-empty ASCII identifier segments separated by `.`.
+priv fn is_valid_namespace(ns: str) -> bool {
+    let raw: [u8] = ns
+    let n = raw.len()
+    if n == 0u64 || n > 128u64 { return false }
+    let seg_start = 0u64
+    let i = 0u64
+    while i <= n {
+        if i == n || raw[i] == 46u8 {
+            if i == seg_start { return false }
+            let first = raw[seg_start]
+            if !is_ascii_letter(first) && first != 95u8 { return false }
+            let j = seg_start + 1u64
+            while j < i {
+                let c = raw[j]
+                if !is_ascii_letter(c) && !is_ascii_digit(c) && c != 95u8 { return false }
+                j = j + 1u64
+            }
+            seg_start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Converts a catalog key or placeholder name (e.g. `"hero.welcome"`, `"heroWelcome"`,
+/// `"nav/home-btn"`, `"404"`) into a canonical `snake_case` Blood identifier.
+priv fn to_snake_ident(raw_str: str) -> str {
+    let raw: [u8] = raw_str
+    let n = raw.len()
+    let b = std.text.Builder.with_capacity(n + 8u64)
+    let prev_sep = true
+    let prev_lower = false
+    let i = 0u64
+    while i < n {
+        let c = raw[i]
+        if c >= 65u8 && c <= 90u8 { // 'A'..'Z'
+            let next_lower = i + 1u64 < n && raw[i + 1u64] >= 97u8 && raw[i + 1u64] <= 122u8
+            if !prev_sep && (prev_lower || next_lower) {
+                b.push_byte(95u8)
+            }
+            b.push_byte(c + 32u8)
+            prev_sep = false
+            prev_lower = false
+        } else if (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) {
+            b.push_byte(c)
+            prev_sep = false
+            prev_lower = c >= 97u8 && c <= 122u8
+        } else {
+            if !prev_sep {
+                b.push_byte(95u8)
+                prev_sep = true
+            }
+            prev_lower = false
+        }
+        i = i + 1u64
+    }
+    let out = b.finish()
+    let out_b: [u8] = out
+    let end = out_b.len()
+    while end > 0u64 && out_b[end - 1u64] == 95u8 { end = end - 1u64 }
+    let trimmed = if end == 0u64 { "msg" } else { out[0u64..end].clone() }
+    let tb: [u8] = trimmed
+    let safe = if tb[0u64] >= 48u8 && tb[0u64] <= 57u8 { "m_$trimmed" } else { move trimmed }
+    // Avoid colliding with Blood Lexicon banned abbreviation names on struct fields/functions.
+    if safe == "opts" { return "options_value" }
+    if safe == "cfg" { return "config_value" }
+    if safe == "ctx" { return "context_value" }
+    escape_ident(safe)
+}
+
+/// Converts a catalog key or BCP 47 tag (e.g. `"hero.welcome"`, `"pt-BR"`, `"zh-Hans"`)
+/// into a canonical `UpperCamelCase` Blood type or variant identifier.
+priv fn to_upper_camel_ident(raw_str: str) -> str {
+    let raw: [u8] = raw_str
+    let n = raw.len()
+    let b = std.bytes.Bytes.with_capacity(n + 4u64)
+    let cap_next = true
+    let prev_upper = false
+    let i = 0u64
+    while i < n {
+        let c = raw[i]
+        if is_ascii_letter(c) {
+            let is_up = c >= 65u8 && c <= 90u8
+            let next_lo = i + 1u64 < n && raw[i + 1u64] >= 97u8 && raw[i + 1u64] <= 122u8
+            if cap_next {
+                b.push_byte(if is_up { c } else { c - 32u8 })
+                cap_next = false
+                prev_upper = true
+            } else if is_up && prev_upper && !next_lo {
+                b.push_byte(c + 32u8)
+                prev_upper = true
+            } else if is_up {
+                b.push_byte(c)
+                prev_upper = true
+            } else {
+                b.push_byte(c)
+                prev_upper = false
+            }
+        } else if is_ascii_digit(c) {
+            b.push_byte(c)
+            cap_next = true
+            prev_upper = false
+        } else {
+            cap_next = true
+            prev_upper = false
+        }
+        i = i + 1u64
+    }
+    let out = (try b.into_str()).ok() ?? ""
+    if out.is_empty() { return "Message" }
+    let ob: [u8] = out
+    let prefixed = if is_ascii_digit(ob[0u64]) { "V$out" } else { move out }
+    if is_reserved_type_name(prefixed) || is_blood_keyword(prefixed) {
+        "${prefixed}_"
+    } else {
+        move prefixed
+    }
+}
+
+/// Emits `s` as a quoted Blood string literal, safely escaping `\`, `"`, `$` (`$$`),
+/// control bytes, and em dashes so generated Blood code is injection-proof.
+priv fn push_blood_str_literal(s: str, mut out: std.text.Builder) {
+    let buf = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    buf.push_byte(34u8) // '"'
+    let raw: [u8] = s
+    let n = raw.len()
+    let i = 0u64
+    while i < n {
+        let b = raw[i]
+        if b == 92u8 { buf.push_str("\\\\"); i = i + 1u64 }
+        else if b == 34u8 { buf.push_str("\\\""); i = i + 1u64 }
+        else if b == 36u8 { buf.push_str(r#"$$"#); i = i + 1u64 }
+        else if b == 10u8 { buf.push_str("\\n"); i = i + 1u64 }
+        else if b == 13u8 { buf.push_str("\\r"); i = i + 1u64 }
+        else if b == 9u8 { buf.push_str("\\t"); i = i + 1u64 }
+        else if b < 32u8 || b == 127u8 {
+            buf.push_str("\\u{")
+            push_hex_u8_bytes(b, mut buf)
+            buf.push_byte(125u8)
+            i = i + 1u64
+        } else if b == 0xE2u8 && i + 2u64 < n && raw[i + 1u64] == 0x80u8 && raw[i + 2u64] == 0x94u8 {
+            // Preserve U+2014 via Unicode escape so generated `.blood` never contains literal U+2014.
+            buf.push_str("\\u{2014}")
+            i = i + 3u64
+        } else {
+            buf.push_byte(b)
+            i = i + 1u64
+        }
+    }
+    buf.push_byte(34u8)
+    out.push_str((try buf.into_str()).ok() ?? "\"\"")
+}
+
+/// Emits a sanitized single- or multi-line `///` doc comment with `indent`.
+priv fn push_doc_comment(indent: str, text: str, mut out: std.text.Builder) {
+    let raw: [u8] = text
+    let n = raw.len()
+    let start = 0u64
+    let i = 0u64
+    while i <= n {
+        if i == n || raw[i] == 10u8 {
+            let end = i
+            if end > start && raw[end - 1u64] == 13u8 { end = end - 1u64 }
+            out.push_str(indent)
+            out.push_str("///")
+            if end > start {
+                out.push_byte(32u8)
+                push_sanitized_comment_span(raw, start, end, mut out)
+            }
+            out.push_byte(10u8)
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn push_sanitized_comment_span(raw: [u8], start: u64, end: u64, mut out: std.text.Builder) {
+    let buf = std.bytes.Bytes.with_capacity(end - start)
+    let i = start
+    while i < end {
+        let b = raw[i]
+        if b == 0xE2u8 && i + 2u64 < end && raw[i + 1u64] == 0x80u8 && raw[i + 2u64] == 0x94u8 {
+            buf.push_str("--")
+            i = i + 3u64
+        } else if b < 32u8 && b != 9u8 {
+            buf.push_byte(32u8)
+            i = i + 1u64
+        } else {
+            buf.push_byte(b)
+            i = i + 1u64
+        }
+    }
+    out.push_str((try buf.into_str()).ok() ?? "")
+}
+
+priv fn push_hex_u8_bytes(b: u8, mut out: std.bytes.Bytes) {
+    let hex: [u8] = "0123456789ABCDEF"
+    out.push_byte(hex[((b >> 4u8) & 0xFu8).to_u64()])
+    out.push_byte(hex[(b & 0xFu8).to_u64()])
+}
+
+priv fn is_ascii_letter(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}

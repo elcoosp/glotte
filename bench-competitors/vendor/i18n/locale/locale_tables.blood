@@ -1,0 +1,190 @@
+/// Canonicalization alias wrappers and CLDR v48 likely-subtag lookup operating on
+/// inline `Copy` `Language`, `Script`, and `Region` values via `data/cldr_locale.blood`
+/// with zero heap allocations.
+namespace i18n
+
+/// Maps IANA grandfathered and compound tags (lowercased, hyphen-separated) to canonical BCP 47 tags.
+priv fn canonical_grandfathered(lower_hyphen: str) -> Option<str> {
+    cldr_grandfathered_alias(lower_hyphen)
+}
+
+/// Maps deprecated/legacy/overlong/macrolanguage ISO 639 codes to their CLDR v48 preferred values.
+/// Returns `(canonical_lang, implied_script, implied_region)` (e.g. `sh -> (sr, Some(Latn), None)`,
+/// `cnr -> (sr, None, Some(ME))`).
+priv fn canonical_language_alias(lang: Language) -> (Language, Option<Script>, Option<Region>) {
+    cldr_language_alias(lang)
+}
+
+/// Maps known BCP 47 extlang pairs (`language + extlang`) to their preferred primary language.
+priv fn canonical_extlang(lang: Language, ext: Language) -> Option<Language> {
+    if lang == LANG_ZH {
+        return match ext.raw {
+            0x636D6E0000000000u64 => .Some(LANG_ZH) // cmn -> zh
+            0x7975650000000000u64 => .Some(ext)     // yue
+            0x68616B0000000000u64 => .Some(ext)     // hak
+            0x68736E0000000000u64 => .Some(ext)     // hsn
+            0x6E616E0000000000u64 => .Some(ext)     // nan
+            0x7775750000000000u64 => .Some(ext)     // wuu
+            _ => .None
+        }
+    }
+    if lang == LANG_AR && ext.raw == 0x6172620000000000u64 {
+        return .Some(LANG_AR)
+    }
+    if lang.raw == 0x6D73000000000000u64 && ext.raw == 0x7A736D0000000000u64 {
+        return .Some(lang)
+    }
+    .None
+}
+
+/// Maps deprecated ISO 3166-1 alpha-2 region codes to their CLDR v48 preferred values.
+priv fn canonical_region_alias(reg: Region) -> Region {
+    cldr_region_alias(reg)
+}
+
+/// Maps deprecated ISO 15924 script codes (`Qaai -> Zinh`) to their CLDR v48 preferred values.
+priv fn canonical_script_alias(scr: Script) -> Script {
+    cldr_script_alias(scr)
+}
+
+/// Implies canonical script for Chinese region tags when script is omitted
+/// (e.g. `zh-CN` -> `zh-Hans-CN`, `zh-SG` -> `zh-Hans-SG`, `zh-TW` -> `zh-Hant-TW`).
+priv fn canonical_implied_script(lang: Language, reg: Option<Region>) -> Option<Script> {
+    if lang != LANG_ZH {
+        return .None
+    }
+    let .Some(r) = reg else { return .None }
+    match r.raw {
+        0x434E0000u32 | 0x53470000u32 => .Some(SCR_HANS) // CN, SG
+        0x54570000u32 | 0x484B0000u32 | 0x4D4F0000u32 => .Some(SCR_HANT) // TW, HK, MO
+        _ => .None
+    }
+}
+
+/// Looks up CLDR v48 likely `(script, region)` given `(language, script, region)`. Zero heap allocs.
+priv fn likely_subtags_lookup(
+    lang: Language,
+    script: Option<Script>,
+    reg: Option<Region>,
+) -> (Option<Script>, Option<Region>) {
+    if script.is_none() {
+        if reg is .Some(r) {
+            if cldr_likely_lr(lang, r) is .Some(s) {
+                return (.Some(s), .Some(r))
+            }
+        }
+    }
+    if reg.is_none() {
+        if script is .Some(s) {
+            if cldr_likely_ls(lang, s) is .Some(r) {
+                return (.Some(s), .Some(r))
+            }
+        }
+    }
+    let base = cldr_likely_l(lang)
+    let out_script: Option<Script> = match script {
+        .Some(s) => .Some(s)
+        .None => base.0
+    }
+    let out_reg: Option<Region> = match reg {
+        .Some(r) => .Some(r)
+        .None => base.1
+    }
+    (out_script, out_reg)
+}
+
+/// Returns `true` when ISO 15924 `script` is right-to-left (all 37 CLDR v48 RTL scripts).
+priv fn is_rtl_script(script: Script) -> bool {
+    cldr_is_rtl_script(script)
+}
+
+/// Returns `true` when primary ISO 639 `lang` defaults to an RTL script (CLDR v48).
+priv fn is_rtl_language(lang: Language) -> bool {
+    cldr_is_rtl_language(lang)
+}
+
+priv fn ascii_lower_compact(s: str) -> str {
+    let raw: [u8] = s
+    let n = raw.len()
+    let has_upper = false
+    let i = 0u64
+    while i < n {
+        if raw[i] >= 65u8 && raw[i] <= 90u8 { has_upper = true; break }
+        i = i + 1u64
+    }
+    if !has_upper { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let j = 0u64
+    while j < n {
+        let ch = raw[j]
+        out.push_byte(if ch >= 65u8 && ch <= 90u8 { ch + 32u8 } else { ch })
+        j = j + 1u64
+    }
+    (try out.into_str()).ok() ?? ""
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+priv fn span_all_alpha(raw: [u8], start: u64, end: u64) -> bool {
+    if start >= end { return false }
+    let i = start
+    while i < end {
+        if !is_ascii_alpha(raw[i]) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn span_all_digit(raw: [u8], start: u64, end: u64) -> bool {
+    if start >= end { return false }
+    let i = start
+    while i < end {
+        if !is_ascii_digit(raw[i]) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn all_ascii_alpha(s: str) -> bool {
+    let raw: [u8] = s
+    span_all_alpha(raw, 0u64, raw.len())
+}
+
+priv fn all_ascii_digit(s: str) -> bool {
+    let raw: [u8] = s
+    span_all_digit(raw, 0u64, raw.len())
+}
+
+priv fn all_ascii_alnum(s: str) -> bool {
+    let raw: [u8] = s
+    if raw.is_empty() { return false }
+    let i = 0u64
+    while i < raw.len() {
+        if !is_ascii_alnum(raw[i]) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn is_variant_span(raw: [u8], start: u64, end: u64) -> bool {
+    let n = end - start
+    if n >= 5u64 && n <= 8u64 {
+        return true
+    }
+    n == 4u64 && is_ascii_digit(raw[start])
+}
+
+priv fn is_variant_subtag(s: str) -> bool {
+    let raw: [u8] = s
+    is_variant_span(raw, 0u64, raw.len())
+}

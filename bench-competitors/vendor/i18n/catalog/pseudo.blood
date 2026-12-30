@@ -1,0 +1,374 @@
+/// Pure-Blood pseudolocalization (`en-XA` accented expansion and `ar-XB` mirrored RTL)
+/// preserving `\{`/`\}`/`\\` escapes, `{...}` placeholders, and inline markup tags.
+namespace i18n
+
+/// Pseudolocalization mode for layout expansion, truncation, encoding, and BiDi UI testing.
+@derive(Copy, Eq, Show)
+pub enum PseudoMode {
+    /// `en-XA`: accented ASCII characters + ~35% bracketed length expansion (`[!! ... !!]`).
+    EnXa
+    /// `ar-XB`: mirrored RTL pseudolocalization preserving placeholders and markup tags.
+    ArXb
+}
+
+@derive(Copy)
+priv enum PseudoTokenKind {
+    Prose
+    Protected
+}
+
+@derive(Copy)
+priv struct PseudoToken {
+    kind: PseudoTokenKind
+    start: u64
+    end: u64
+}
+
+priv struct ArXbFrame {
+    open_tag: Option<MessagePart>
+    items: Vec<Vec<MessagePart>>
+}
+
+/// Pseudolocalizes `text` in `mode` (`EnXa` or `ArXb`), preserving `\{`/`\}`/`\\` escapes,
+/// brace-delimited `{...}` placeholders, and `<...>` markup tags untouched, and wrapping the
+/// message once in `"[!! "` and `" !!]"`.
+pub fn pseudolocalize(mode: PseudoMode, text: str) -> str
+    ensures { r => r.starts_with("[!! ") && r.ends_with(" !!]") }
+{
+    match mode {
+        .EnXa => {
+            let out = std.bytes.Bytes.with_capacity(text.len() * 2u64 + 16u64)
+            out.push_str("[!! ")
+            let prose_chars = enxa_transform_into(text, mut out)
+            push_enxa_padding(prose_chars, mut out)
+            out.push_str(" !!]")
+            (try out.into_str()).ok() ?? ""
+        }
+        .ArXb => {
+            let out = std.bytes.Bytes.with_capacity(text.len() + 12u64)
+            out.push_str("[!! ")
+            arxb_transform_into(text, mut out)
+            out.push_str(" !!]")
+            (try out.into_str()).ok() ?? ""
+        }
+    }
+}
+
+/// Pseudolocalizes structured `MessagePart` segments in `mode`, preserving `.OpenTag`,
+/// `.CloseTag`, and `.StandaloneTag` markup boundaries (and `{...}` placeholders inside `.Text`),
+/// applying outer `"[!! "` ... `" !!]"` wrapping once for the entire message.
+pub fn pseudolocalize_parts(mode: PseudoMode, parts: [MessagePart]) -> Vec<MessagePart> {
+    match mode {
+        .EnXa => pseudolocalize_parts_enxa(parts)
+        .ArXb => pseudolocalize_parts_arxb(parts)
+    }
+}
+
+priv fn pseudolocalize_parts_enxa(parts: [MessagePart]) -> Vec<MessagePart> {
+    let out_parts: Vec<MessagePart> = []
+    push_text_part(mut out_parts, "[!! ")
+    let total_prose = 0u64
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    let i = 0u64
+    while i < parts.len() {
+        match parts[i] {
+            .Text(s) => {
+                buf.clear()
+                let cnt = enxa_transform_into(s, mut buf)
+                total_prose = total_prose + cnt
+                let transformed = (try buf.to_str()).ok() ?? ""
+                push_text_part(mut out_parts, transformed)
+            }
+            .OpenTag { .. } | .CloseTag { .. } | .StandaloneTag { .. } => {
+                out_parts.push(parts[i].clone())
+            }
+        }
+        i = i + 1u64
+    }
+    buf.clear()
+    push_enxa_padding(total_prose, mut buf)
+    buf.push_str(" !!]")
+    let tail = (try buf.into_str()).ok() ?? " !!]"
+    push_text_part(mut out_parts, tail)
+    out_parts
+}
+
+priv fn pseudolocalize_parts_arxb(parts: [MessagePart]) -> Vec<MessagePart> {
+    let stack: Vec<ArXbFrame> = [ArXbFrame { open_tag: .None, items: [] }]
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    let i = 0u64
+    while i < parts.len() {
+        match parts[i] {
+            .Text(s) => {
+                buf.clear()
+                arxb_transform_into(s, mut buf)
+                let transformed = (try buf.to_str()).ok() ?? ""
+                if !transformed.is_empty() {
+                    let top = stack.len() - 1u64
+                    stack[top].items.push([MessagePart.Text(move transformed)])
+                }
+            }
+            .StandaloneTag { .. } => {
+                let top = stack.len() - 1u64
+                stack[top].items.push([parts[i].clone()])
+            }
+            .OpenTag { .. } => {
+                stack.push(ArXbFrame { open_tag: .Some(parts[i].clone()), items: [] })
+            }
+            .CloseTag { name } => {
+                let closed = false
+                if stack.len() > 1u64 {
+                    let top = stack.len() - 1u64
+                    if stack[top].open_tag is .Some(.OpenTag { name: open_name, .. }) {
+                        if open_name == name {
+                            if (try stack.pop()).ok() is .Some(frame) {
+                                let seg = build_arxb_tag_group(frame, .Some(parts[i].clone()))
+                                let parent = stack.len() - 1u64
+                                stack[parent].items.push(move seg)
+                                closed = true
+                            }
+                        }
+                    }
+                }
+                if !closed {
+                    let top = stack.len() - 1u64
+                    stack[top].items.push([parts[i].clone()])
+                }
+            }
+        }
+        i = i + 1u64
+    }
+
+    while stack.len() > 1u64 {
+        if (try stack.pop()).ok() is .Some(frame) {
+            let seg = build_arxb_tag_group(frame, .None)
+            let parent = stack.len() - 1u64
+            stack[parent].items.push(move seg)
+        }
+    }
+
+    let out_parts: Vec<MessagePart> = []
+    push_text_part(mut out_parts, "[!! ")
+    let root_items = stack[0u64].items.view_of()
+    let ri = root_items.len()
+    while ri > 0u64 {
+        ri = ri - 1u64
+        append_parts_coalesced(mut out_parts, root_items[ri].view_of())
+    }
+    push_text_part(mut out_parts, " !!]")
+    out_parts
+}
+
+priv fn build_arxb_tag_group(frame: ArXbFrame, close_tag: Option<MessagePart>) -> Vec<MessagePart> {
+    let seg: Vec<MessagePart> = []
+    if frame.open_tag is .Some(ot) {
+        seg.push(ot.clone())
+    }
+    let ci = frame.items.len()
+    while ci > 0u64 {
+        ci = ci - 1u64
+        append_parts_coalesced(mut seg, frame.items[ci].view_of())
+    }
+    if close_tag is .Some(ct) {
+        seg.push(ct.clone())
+    }
+    seg
+}
+
+priv fn append_parts_coalesced(mut dst: Vec<MessagePart>, src: [MessagePart]) {
+    let i = 0u64
+    while i < src.len() {
+        if src[i] is .Text(s) {
+            push_text_part(mut dst, s)
+        } else {
+            dst.push(src[i].clone())
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn enxa_transform_into(text: str, mut out: std.bytes.Bytes) -> u64 {
+    let tokens = scan_pseudo_tokens(text)
+    let raw: [u8] = text
+    let prose_chars = 0u64
+    let ti = 0u64
+    while ti < tokens.len() {
+        let tok = tokens[ti]
+        match tok.kind {
+            .Protected => out.push_str(text[tok.start..tok.end])
+            .Prose => {
+                let i = tok.start
+                while i < tok.end {
+                    let b = raw[i]
+                    if (b & 0xC0u8) != 0x80u8 {
+                        prose_chars = prose_chars + 1u64
+                    }
+                    let acc = accent_ascii_letter(b)
+                    if !acc.is_empty() {
+                        out.push_str(acc)
+                    } else {
+                        out.push_byte(b)
+                    }
+                    i = i + 1u64
+                }
+            }
+        }
+        ti = ti + 1u64
+    }
+    prose_chars
+}
+
+priv fn push_enxa_padding(prose_chars: u64, mut out: std.bytes.Bytes) {
+    if prose_chars == 0u64 {
+        return
+    }
+    let pad_count = (prose_chars * 35u64 + 99u64) / 100u64
+    out.push_byte(32u8) // ' '
+    let k = 1u64
+    while k < pad_count {
+        out.push_byte(126u8) // '~'
+        k = k + 1u64
+    }
+}
+
+priv fn arxb_transform_into(text: str, mut out: std.bytes.Bytes) {
+    let tokens = scan_pseudo_tokens(text)
+    let raw: [u8] = text
+    let ti = tokens.len()
+    while ti > 0u64 {
+        ti = ti - 1u64
+        let tok = tokens[ti]
+        match tok.kind {
+            .Protected => out.push_str(text[tok.start..tok.end])
+            .Prose => {
+                let cur = tok.end
+                while cur > tok.start {
+                    let s = cur - 1u64
+                    while s > tok.start && (raw[s] & 0xC0u8) == 0x80u8 {
+                        s = s - 1u64
+                    }
+                    out.push_str(text[s..cur])
+                    cur = s
+                }
+            }
+        }
+    }
+}
+
+priv fn scan_pseudo_tokens(text: str) -> Vec<PseudoToken> {
+    let raw: [u8] = text
+    let n = raw.len()
+    let tokens: Vec<PseudoToken> = []
+    let prose_start = 0u64
+    let i = 0u64
+
+    while i < n {
+        let b = raw[i]
+        if b == 92u8 && i + 1u64 < n {
+            let next = raw[i + 1u64]
+            if next == 123u8 || next == 125u8 || next == 92u8 {
+                if i > prose_start {
+                    tokens.push(PseudoToken { kind: .Prose, start: prose_start, end: i })
+                }
+                tokens.push(PseudoToken { kind: .Protected, start: i, end: i + 2u64 })
+                i = i + 2u64
+                prose_start = i
+                continue
+            }
+        }
+        if b == 123u8 {
+            let end_brace = find_balanced_brace_end(raw, i, n)
+            if end_brace > i {
+                if i > prose_start {
+                    tokens.push(PseudoToken { kind: .Prose, start: prose_start, end: i })
+                }
+                tokens.push(PseudoToken { kind: .Protected, start: i, end: end_brace })
+                i = end_brace
+                prose_start = i
+                continue
+            }
+        }
+        if b == 60u8 && i + 1u64 < n {
+            let next = raw[i + 1u64]
+            if is_ascii_alpha(next) || next == 47u8 || next == 33u8 || next == 63u8 {
+                let end_tag = find_angle_tag_end(raw, i, n)
+                if end_tag > i {
+                    if i > prose_start {
+                        tokens.push(PseudoToken { kind: .Prose, start: prose_start, end: i })
+                    }
+                    tokens.push(PseudoToken { kind: .Protected, start: i, end: end_tag })
+                    i = end_tag
+                    prose_start = i
+                    continue
+                }
+            }
+        }
+        i = i + 1u64
+    }
+
+    if n > prose_start {
+        tokens.push(PseudoToken { kind: .Prose, start: prose_start, end: n })
+    }
+    tokens
+}
+
+priv fn find_balanced_brace_end(raw: [u8], open_pos: u64, limit: u64) -> u64 {
+    let j = open_pos + 1u64
+    let depth = 1u64
+    while j < limit && depth > 0u64 {
+        let ch = raw[j]
+        if ch == 92u8 && j + 1u64 < limit {
+            j = j + 2u64
+            continue
+        }
+        if ch == 123u8 {
+            depth = depth + 1u64
+        } else if ch == 125u8 {
+            depth = depth - 1u64
+            if depth == 0u64 {
+                return j + 1u64
+            }
+        }
+        j = j + 1u64
+    }
+    open_pos
+}
+
+priv fn find_angle_tag_end(raw: [u8], open_pos: u64, limit: u64) -> u64 {
+    let j = open_pos + 1u64
+    let quote: u8 = 0u8
+    while j < limit {
+        let ch = raw[j]
+        if quote != 0u8 {
+            if ch == quote { quote = 0u8 }
+        } else {
+            if ch == 34u8 || ch == 39u8 {
+                quote = ch
+            } else if ch == 60u8 {
+                return open_pos
+            } else if ch == 62u8 {
+                return j + 1u64
+            }
+        }
+        j = j + 1u64
+    }
+    open_pos
+}
+
+priv fn accent_ascii_letter(b: u8) -> str {
+    match b {
+        65u8 => "À", 66u8 => "Ɓ", 67u8 => "Ç", 68u8 => "Ð", 69u8 => "É",
+        70u8 => "Ƒ", 71u8 => "Ĝ", 72u8 => "Ĥ", 73u8 => "Î", 74u8 => "Ĵ",
+        75u8 => "Ķ", 76u8 => "Ļ", 77u8 => "Ṁ", 78u8 => "Ñ", 79u8 => "Ø",
+        80u8 => "Þ", 81u8 => "Ǫ", 82u8 => "Ŕ", 83u8 => "Š", 84u8 => "Ŧ",
+        85u8 => "Û", 86u8 => "Ṽ", 87u8 => "Ŵ", 88u8 => "Ẋ", 89u8 => "Ý",
+        90u8 => "Ž",
+        97u8 => "à", 98u8 => "ƀ", 99u8 => "ç", 100u8 => "ð", 101u8 => "é",
+        102u8 => "ƒ", 103u8 => "ĝ", 104u8 => "ĥ", 105u8 => "î", 106u8 => "ĵ",
+        107u8 => "ķ", 108u8 => "ļ", 109u8 => "ɱ", 110u8 => "ñ", 111u8 => "ø",
+        112u8 => "þ", 113u8 => "ǫ", 114u8 => "ŕ", 115u8 => "š", 116u8 => "ŧ",
+        117u8 => "û", 118u8 => "ṽ", 119u8 => "ŵ", 120u8 => "ẋ", 121u8 => "ý",
+        122u8 => "ž",
+        _ => "",
+    }
+}

@@ -1,0 +1,396 @@
+/// Zero-clone scoped `Translator` handle borrowing a `Catalog` or `CompiledCatalog`
+/// (O(1) creation with zero catalog cloning) so application code formats messages,
+/// rich markup parts, XSS-safe HTML, numbers, currencies, bytes, civil dates,
+/// relative times, lists, and display names without repeating `locale`.
+namespace i18n
+
+@derive(Copy)
+priv enum TranslatorSource {
+    Empty
+    Raw(view Catalog)
+    Compiled(view CompiledCatalog)
+}
+
+/// Lightweight scoped localization handle borrowing a `Catalog` or `CompiledCatalog`
+/// without cloning it. Ideal for per-request construction in HTTP servers.
+pub struct Translator {
+    priv loc: Locale
+    priv source: TranslatorSource
+    priv compiled_locale_id: Option<u32>
+}
+
+/// Creates a zero-clone `Translator` borrowing `catalog` for `locale` (O(1), zero catalog clone).
+pub fn Translator.new(locale: Locale, catalog: Catalog) -> Translator from { catalog } {
+    Translator { loc: locale.clone(), source: .Raw(catalog), compiled_locale_id: .None }
+}
+
+/// Creates a zero-clone `Translator` borrowing pre-compiled `catalog` for `locale`,
+/// pre-resolving `locale`'s bundle index at construction time (O(1), zero heap allocs
+/// on variant-free locales).
+pub fn Translator.from_compiled(
+    locale: Locale,
+    catalog: CompiledCatalog,
+) -> Translator from { catalog } {
+    let lid = resolve_registered_locale_id(catalog, locale)
+    Translator { loc: locale.clone(), source: .Compiled(catalog), compiled_locale_id: lid }
+}
+
+/// Creates a standalone `Translator` for `locale` with no catalog (zero heap allocs on
+/// variant-free locales), ideal for number, currency, date, unit, list, and display names.
+pub fn Translator.for_locale(locale: Locale) -> Translator {
+    Translator { loc: locale.clone(), source: .Empty, compiled_locale_id: .None }
+}
+
+/// Returns the bound `Locale`.
+pub fn Translator.locale(tr: Translator) -> Locale {
+    tr.loc.clone()
+}
+
+/// Returns the writing direction (`TextDirection.Ltr` or `TextDirection.Rtl`) of the bound locale.
+pub fn Translator.direction(tr: Translator) -> TextDirection {
+    tr.loc.direction()
+}
+
+/// Returns `true` when the bound locale uses a right-to-left script.
+pub fn Translator.is_rtl(tr: Translator) -> bool {
+    tr.loc.is_rtl()
+}
+
+/// Zero-allocation buffer writer formatting translation `key` into `out` when backed by
+/// a `CompiledCatalog` (also works seamlessly with uncompiled `Catalog`).
+pub fn Translator.t_into(
+    tr: Translator,
+    key: str,
+    args: [ArgEntry],
+    mut out: std.bytes.Bytes,
+) -> () fails { Error } {
+    match tr.source {
+        .Empty => fail Error.MissingKey { locale: tr.loc.to_bcp47(), key: key.clone() }
+        .Raw(cat) => {
+            let s = cat.format(tr.loc, key, args)?
+            out.push_str(s)
+        }
+        .Compiled(cc) => {
+            let mid_opt = match tr.compiled_locale_id {
+                .Some(lid) => lookup_msg_id_by_locale_id(cc, lid, key)
+                .None => lookup_msg_id(cc, tr.loc, key)
+            }
+            let .Some(mid) = mid_opt else {
+                fail Error.MissingKey { locale: tr.loc.to_bcp47(), key: key.clone() }
+            }
+            cc.messages[mid.to_u64()].format_into(tr.loc, args, mut out)
+        }
+    }
+}
+
+/// Looks up and formats translation `key` with `args` into plain text.
+pub fn Translator.t(tr: Translator, key: str, args: [ArgEntry] = []) -> str fails { Error } {
+    match tr.source {
+        .Empty => fail Error.MissingKey { locale: tr.loc.to_bcp47(), key: key.clone() }
+        .Raw(cat) => cat.format(tr.loc, key, args)?
+        .Compiled(_) => {
+            let out = std.bytes.Bytes.with_capacity(64u64)
+            tr.t_into(key, args, mut out)?
+            (try out.into_str()).ok() ?? ""
+        }
+    }
+}
+
+/// Fail-soft UI formatter: returns `key` if missing or malformed.
+pub fn Translator.t_or_key(tr: Translator, key: str, args: [ArgEntry] = []) -> str {
+    (try tr.t(key, args)).ok() ?? key.clone()
+}
+
+/// Zero-allocation buffer writer formatting translation `key` into XSS-safe HTML in `out`.
+pub fn Translator.html_into(
+    tr: Translator,
+    key: str,
+    args: [ArgEntry],
+    mut out: std.bytes.Bytes,
+) -> () fails { Error } {
+    match tr.source {
+        .Empty => fail Error.MissingKey { locale: tr.loc.to_bcp47(), key: key.clone() }
+        .Raw(cat) => {
+            let h = cat.format_html(tr.loc, key, args)?
+            out.push_str(h.as_str())
+        }
+        .Compiled(cc) => {
+            let mid_opt = match tr.compiled_locale_id {
+                .Some(lid) => lookup_msg_id_by_locale_id(cc, lid, key)
+                .None => lookup_msg_id(cc, tr.loc, key)
+            }
+            let .Some(mid) = mid_opt else {
+                fail Error.MissingKey { locale: tr.loc.to_bcp47(), key: key.clone() }
+            }
+            cc.messages[mid.to_u64()].format_html_into(tr.loc, args, mut out)
+        }
+    }
+}
+
+/// Looks up and formats translation `key` into XSS-safe sealed `html.Html`.
+pub fn Translator.html(tr: Translator, key: str, args: [ArgEntry] = []) -> html.Html fails { Error } {
+    match tr.source {
+        .Empty => fail Error.MissingKey { locale: tr.loc.to_bcp47(), key: key.clone() }
+        .Raw(cat) => cat.format_html(tr.loc, key, args)?
+        .Compiled(_) => {
+            let out = std.bytes.Bytes.with_capacity(64u64)
+            tr.html_into(key, args, mut out)?
+            let text = (try out.into_str()).ok() ?? ""
+            html.Html.raw_trusted(move text)
+        }
+    }
+}
+
+/// Looks up and formats translation `key` into structured `MessagePart` segments
+/// (preserving inline MF2 markup spans for `pkg/ui`, `pkg/tui`, and `pkg/html`).
+pub fn Translator.parts(tr: Translator, key: str, args: [ArgEntry] = []) -> Vec<MessagePart> fails { Error } {
+    match tr.source {
+        .Empty => fail Error.MissingKey { locale: tr.loc.to_bcp47(), key: key.clone() }
+        .Raw(cat) => cat.format_parts(tr.loc, key, args)?
+        .Compiled(cc) => {
+            let mid_opt = match tr.compiled_locale_id {
+                .Some(lid) => lookup_msg_id_by_locale_id(cc, lid, key)
+                .None => lookup_msg_id(cc, tr.loc, key)
+            }
+            let .Some(mid) = mid_opt else {
+                fail Error.MissingKey { locale: tr.loc.to_bcp47(), key: key.clone() }
+            }
+            cc.messages[mid.to_u64()].format_parts(tr.loc, args)
+        }
+    }
+}
+
+/// Formats an exact `decimal.Decimal` using `options`.
+pub fn Translator.number(tr: Translator, value: decimal.Decimal, options: NumberOptions = NumberOptions {}) -> str {
+    format_decimal(tr.loc, value, options)
+}
+
+/// Formats a signed 64-bit integer with locale grouping.
+pub fn Translator.int(tr: Translator, value: i64) -> str {
+    format_i64(tr.loc, value)
+}
+
+/// Formats an unsigned 64-bit integer with locale grouping.
+pub fn Translator.uint(tr: Translator, value: u64) -> str {
+    format_u64(tr.loc, value)
+}
+
+/// Formats an integer percentage value (e.g. `78` -> `"78%"`, `"78\u{00A0}%"`, `"%78"`).
+pub fn Translator.percent(tr: Translator, value: i64) -> str {
+    format_percent_i64(tr.loc, value)
+}
+
+/// Formats a signed integer in CLDR compact notation (`"1.2K"`, `"1,2\u{00A0}Mio."`, `"1.2万"`).
+pub fn Translator.compact(tr: Translator, value: i64) -> str {
+    format_compact(tr.loc, value)
+}
+
+/// Formats an exact `decimal.Decimal` currency amount.
+pub fn Translator.currency(
+    tr: Translator,
+    amount: decimal.Decimal,
+    code: CurrencyCode,
+    options: CurrencyOptions = CurrencyOptions {},
+) -> str {
+    format_currency(tr.loc, amount, code, options)
+}
+
+/// Formats an integer minor-unit currency amount (e.g. `1999` USD cents -> `"$19.99"`).
+pub fn Translator.currency_minor(
+    tr: Translator,
+    minor: i64,
+    code: CurrencyCode,
+    options: CurrencyOptions = CurrencyOptions {},
+) -> str {
+    format_currency_minor(tr.loc, minor, code, options)
+}
+
+/// Formats a byte count using decimal SI prefixes (`B`, `KB`/`ko`/`КБ`, `MB`, `GB`, `TB`).
+pub fn Translator.bytes(tr: Translator, n: u64) -> str {
+    format_bytes(tr.loc, n)
+}
+
+/// Zero-allocation buffer writer for decimal SI byte counts.
+pub fn Translator.bytes_into(tr: Translator, n: u64, mut out: std.bytes.Bytes) {
+    format_bytes_into(tr.loc, n, mut out)
+}
+
+/// Formats a civil `std.time.Date` according to `style`.
+pub fn Translator.date(tr: Translator, d: std.time.Date, style: DateStyle = .Medium) -> str {
+    format_date(tr.loc, d, style)
+}
+
+/// Zero-allocation buffer writer for a civil `std.time.Date`.
+pub fn Translator.date_into(tr: Translator, d: std.time.Date, style: DateStyle, mut out: std.bytes.Bytes) {
+    format_date_into(tr.loc, d, style, mut out)
+}
+
+/// Formats a civil `std.time.TimeOfDay` according to `style` and `cycle`.
+pub fn Translator.time(
+    tr: Translator,
+    t: std.time.TimeOfDay,
+    style: TimeStyle = .Short,
+    cycle: ClockCycle = .Auto,
+) -> str {
+    format_time(tr.loc, t, style, cycle)
+}
+
+/// Zero-allocation buffer writer for a civil `std.time.TimeOfDay`.
+pub fn Translator.time_into(
+    tr: Translator,
+    t: std.time.TimeOfDay,
+    style: TimeStyle,
+    cycle: ClockCycle,
+    mut out: std.bytes.Bytes,
+) {
+    format_time_into(tr.loc, t, style, cycle, mut out)
+}
+
+/// Formats a civil `std.time.DateTime` according to `date_style` and `time_style`.
+pub fn Translator.datetime(
+    tr: Translator,
+    dt: std.time.DateTime,
+    date_style: DateStyle = .Medium,
+    time_style: TimeStyle = .Short,
+) -> str {
+    format_datetime(tr.loc, dt, date_style, time_style)
+}
+
+/// Zero-allocation buffer writer for a civil `std.time.DateTime`.
+pub fn Translator.datetime_into(
+    tr: Translator,
+    dt: std.time.DateTime,
+    date_style: DateStyle,
+    time_style: TimeStyle,
+    mut out: std.bytes.Bytes,
+) {
+    format_datetime_into(tr.loc, dt, date_style, time_style, mut out)
+}
+
+/// Formats a relative offset in `unit` with `style` (`Always` vs `Auto`).
+pub fn Translator.relative(tr: Translator, delta: i64, unit: RelativeUnit, style: RelativeStyle = .Auto) -> str {
+    format_relative_time_with(tr.loc, delta, unit, style)
+}
+
+/// Zero-allocation buffer writer for relative time.
+pub fn Translator.relative_into(
+    tr: Translator,
+    delta: i64,
+    unit: RelativeUnit,
+    style: RelativeStyle,
+    mut out: std.bytes.Bytes,
+) {
+    format_relative_time_with_into(tr.loc, delta, unit, style, mut out)
+}
+
+/// Formats `items` as a CLDR list (`Conjunction`, `Disjunction`, or `Unit`).
+pub fn Translator.list(tr: Translator, items: [str], kind: ListType = .Conjunction) -> str {
+    format_list(tr.loc, items, kind)
+}
+
+/// Zero-allocation buffer writer for CLDR lists.
+pub fn Translator.list_into(tr: Translator, items: [str], kind: ListType, mut out: std.bytes.Bytes) {
+    format_list_into(tr.loc, items, kind, mut out)
+}
+
+/// Returns the native endonym of this translator's bound locale (e.g. `"Deutsch (Deutschland)"`).
+pub fn Translator.endonym(tr: Translator) -> str {
+    endonym(tr.loc)
+}
+
+/// Returns the localized display name of `target` expressed in this translator's locale.
+pub fn Translator.language_name(tr: Translator, target: Locale) -> str {
+    language_name(tr.loc, target)
+}
+
+/// Returns the localized display name of ISO 4217 currency `code` in this translator's locale.
+pub fn Translator.currency_name(tr: Translator, code: CurrencyCode) -> str {
+    currency_name(tr.loc, code)
+}
+
+/// Returns the localized display name of ISO 3166 / UN M.49 `region_code` in this translator's locale.
+pub fn Translator.region_name(tr: Translator, region_code: str) -> Option<str> {
+    region_name(tr.loc, region_code)
+}
+
+/// Parses a locale-formatted decimal string using this translator's locale rules.
+pub fn Translator.parse_decimal(tr: Translator, input: str) -> decimal.Decimal fails { Error } {
+    parse_decimal(tr.loc, input)?
+}
+
+/// Formats an exact `decimal.Decimal` measurement with localized CLDR unit patterns.
+pub fn Translator.measure(tr: Translator, value: decimal.Decimal, unit: MeasureUnit, options: MeasureOptions = MeasureOptions {}) -> str {
+    format_measure(tr.loc, value, unit, options)
+}
+
+/// Zero-allocation buffer writer for CLDR `MeasureUnit` formatting.
+pub fn Translator.measure_into(
+    tr: Translator,
+    value: decimal.Decimal,
+    unit: MeasureUnit,
+    options: MeasureOptions,
+    mut out: std.bytes.Bytes,
+) {
+    format_measure_into(tr.loc, value, unit, options, mut out)
+}
+
+/// Formats structured `DurationFields` according to `style`.
+pub fn Translator.duration(tr: Translator, fields: DurationFields, style: DurationStyle = .Long) -> str {
+    format_duration(tr.loc, fields, style)
+}
+
+/// Formats a civil date using a CLDR `DateSkeleton`.
+pub fn Translator.date_skeleton(tr: Translator, d: std.time.Date, skeleton: DateSkeleton) -> str {
+    format_date_skeleton(tr.loc, d, skeleton)
+}
+
+/// Formats a localized numeric range (collapsing identical rounded endpoints).
+pub fn Translator.number_range(tr: Translator, start: decimal.Decimal, end: decimal.Decimal, options: NumberOptions = NumberOptions {}) -> str {
+    format_number_range(tr.loc, start, end, options)
+}
+
+/// Formats a localized currency range (collapsing identical rounded endpoints).
+pub fn Translator.currency_range(
+    tr: Translator,
+    start: decimal.Decimal,
+    end: decimal.Decimal,
+    code: CurrencyCode,
+    options: CurrencyOptions = CurrencyOptions {},
+) -> str {
+    format_currency_range(tr.loc, start, end, code, options)
+}
+
+/// Formats a localized civil date interval using a CLDR `DateRangeSkeleton`.
+pub fn Translator.date_range(tr: Translator, start: std.time.Date, end: std.time.Date, skeleton: DateRangeSkeleton) -> str {
+    format_date_range(tr.loc, start, end, skeleton)
+}
+
+/// Constructs a locale-aware UCA `Collator` bound to this translator's locale.
+pub fn Translator.collator(tr: Translator, options: CollatorOptions = CollatorOptions {}) -> Collator {
+    Collator.new(tr.loc, options)
+}
+
+/// Converts `input` to locale-aware uppercase (Turkish/Azerbaijani `i`/`İ`, German `ß` -> `"SS"`).
+pub fn Translator.to_upper(tr: Translator, input: str) -> str {
+    to_upper(tr.loc, input)
+}
+
+/// Converts `input` to locale-aware lowercase (Turkish `I` -> `ı`, Greek final sigma `ς`).
+pub fn Translator.to_lower(tr: Translator, input: str) -> str {
+    to_lower(tr.loc, input)
+}
+
+/// Converts `input` to locale-aware titlecase (Dutch `"IJ"`, Turkish/Lithuanian rules).
+pub fn Translator.to_title(tr: Translator, input: str) -> str {
+    to_title(tr.loc, input)
+}
+
+/// Returns the localized ISO 15924 script display name of `script_code` in this translator's locale.
+pub fn Translator.script_name(tr: Translator, script_code: str) -> Option<str> {
+    script_name(tr.loc, script_code)
+}
+
+/// Creates a locale-aware UAX #29 `SentenceSegmenter` for `text` using this translator's locale.
+pub fn Translator.sentence_segmenter(tr: Translator, text: view str) -> SentenceSegmenter {
+    SentenceSegmenter { text, pos: 0u64, sup_lang: .Some(tr.loc.language), sb8_from: 0u64, sb8_to: 0u64, sb8_lower: false }
+}

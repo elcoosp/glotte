@@ -1,0 +1,474 @@
+/// Comprehensive Phase 5 tests for Unicode 18.0.0 BiDi detection & isolation,
+/// `<bdi>` XSS-safe HTML lowering, extended `MessageArg` variants, MF2 `:date`,
+/// `:time`, `:datetime`, `:unit`, `:list`, `:offset`, custom `:ns:func` via
+/// `FunctionRegistry` and `service Mf2Functions`, `@attr`, `FormatResult`, and
+/// `CompiledMessage` parity.
+namespace i18n
+
+test "TextDirection.detect covers Unicode 18.0.0 UAX #9 P2/P3 first-strong rules" {
+    assert TextDirection.detect("") == .None
+    assert TextDirection.detect("12345 !?@#") == .None
+    assert TextDirection.detect("   --- 42.5 ---") == .None
+    assert TextDirection.detect("Hello world") == .Some(.Ltr)
+    assert TextDirection.detect("42 items left") == .Some(.Ltr)
+    assert TextDirection.detect("Привет мир") == .Some(.Ltr)
+    assert TextDirection.detect("こんにちは世界") == .Some(.Ltr)
+    assert TextDirection.detect("안녕하세요") == .Some(.Ltr)
+
+    // Hebrew, Arabic, Syriac, Thaana, NKo, Presentation Forms, and SMP RTL scripts.
+    assert TextDirection.detect("שלום עולם") == .Some(.Rtl)
+    assert TextDirection.detect("مرحبا بالعالم") == .Some(.Rtl)
+    assert TextDirection.detect("123 שלום") == .Some(.Rtl)
+    assert TextDirection.detect("123 مرحبا") == .Some(.Rtl)
+    assert TextDirection.detect("\u{0710}") == .Some(.Rtl) // Syriac Alaph
+    assert TextDirection.detect("\u{0780}") == .Some(.Rtl) // Thaana Haa
+    assert TextDirection.detect("\u{07CA}") == .Some(.Rtl) // NKo Letter A
+    assert TextDirection.detect("\u{FB1D}") == .Some(.Rtl) // Hebrew Presentation Form
+    assert TextDirection.detect("\u{FE70}") == .Some(.Rtl) // Arabic Presentation Form-B
+    assert TextDirection.detect("\u{10900}") == .Some(.Rtl) // Phoenician Letter Alf (SMP)
+    assert TextDirection.detect("\u{1E900}") == .Some(.Rtl) // Adlam Capital Letter Alif (SMP)
+
+    // UAX #9 P2: skip isolate spans (FSI/LRI/RLI .. PDI) when scanning for first strong char.
+    assert TextDirection.detect("${BIDI_LRI}Hello${BIDI_PDI} שלום") == .Some(.Rtl)
+    assert TextDirection.detect("${BIDI_RLI}שלום${BIDI_PDI} Hello") == .Some(.Ltr)
+    assert TextDirection.detect("${BIDI_FSI}שלום${BIDI_PDI}123") == .None
+    // Nested isolates must balance before scanning resumes.
+    assert TextDirection.detect("${BIDI_LRI}A${BIDI_RLI}ש${BIDI_PDI}B${BIDI_PDI} مرحبا") == .Some(.Rtl)
+    // Unterminated isolate skips to end -> None.
+    assert TextDirection.detect("${BIDI_LRI}Hello") == .None
+
+    // Compact std.BitSet.from_words helper matches BMP RTL code points.
+    let rtl_bits = bidi_rtl_bmp_bitset()
+    assert rtl_bits.get(0x05D0u64 - 0x0580u64) // Hebrew Alef
+    assert rtl_bits.get(0x0627u64 - 0x0580u64) // Arabic Alef
+    assert !rtl_bits.get(0x0591u64 - 0x0580u64) // Hebrew accent (NSM, not R/AL)
+    assert !rtl_bits.get(0x0660u64 - 0x0580u64) // Arabic-Indic digit (AN, not R/AL)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_bidi_detect_zero_alloc() -> u64 {
+    let n = 0u64
+    if TextDirection.detect("Hello 123") == .Some(.Ltr) { n = n + 1u64 }
+    if TextDirection.detect("123 שלום") == .Some(.Rtl) { n = n + 1u64 }
+    if TextDirection.detect("${BIDI_FSI}مرحبا${BIDI_PDI} Ada") == .Some(.Ltr) { n = n + 1u64 }
+    if TextDirection.detect("\u{1E900} Adlam") == .Some(.Rtl) { n = n + 1u64 }
+    if TextDirection.detect("9876543210").is_none() { n = n + 1u64 }
+    n
+}
+
+test "TextDirection.detect allocates zero heap memory across ASCII, BMP, and SMP inputs" {
+    assert budget_bidi_detect_zero_alloc() == 5u64
+}
+
+test "Automatic BiDi isolation and u:dir/@u:dir work identically across plain text, HTML <bdi>, and CompiledMessage" {
+    let en = Locale.parse("en-US")?
+    let ar = Locale.parse("ar")?
+    let he_user = [arg_str("user", "יוסי")]
+    let en_user = [arg_str("user", "Ada")]
+
+    // Mixed-direction operand (RTL in LTR locale) auto-isolates with FSI..PDI in plain text.
+    let tpl = r#"Hello {$user}!"#
+    assert format_mf2(en, tpl, he_user)? == "Hello ${BIDI_FSI}יוסי${BIDI_PDI}!"
+    // Same-direction operand does NOT add spurious isolates under Auto mode.
+    assert format_mf2(en, tpl, en_user)? == "Hello Ada!"
+    // LTR operand inside RTL locale auto-isolates with FSI..PDI.
+    assert format_mf2(ar, r#"مرحبا {$user}!"#, en_user)? == "مرحبا ${BIDI_FSI}Ada${BIDI_PDI}!"
+
+    // Explicit u:dir=ltr | rtl | auto | inherit and @u:dir attribute.
+    assert format_mf2(en, r#"User: {$user :string u:dir=rtl}"#, en_user)? == "User: ${BIDI_RLI}Ada${BIDI_PDI}"
+    assert format_mf2(en, r#"User: {$user :string u:dir=ltr}"#, he_user)? == "User: ${BIDI_LRI}יוסי${BIDI_PDI}"
+    assert format_mf2(en, r#"User: {$user :string u:dir=auto}"#, en_user)? == "User: ${BIDI_FSI}Ada${BIDI_PDI}"
+    assert format_mf2(en, r#"User: {$user :string u:dir=inherit}"#, he_user)? == "User: יוסי"
+    assert format_mf2(en, r#"User: {$user @u:dir=rtl @u:id=uname}"#, en_user)? == "User: ${BIDI_RLI}Ada${BIDI_PDI}"
+
+    // HTML output lowers FSI/LRI/RLI..PDI into semantic <bdi> elements without XSS sinks.
+    assert format_mf2_html(en, tpl, he_user)?.as_str() == "Hello <bdi>יוסי</bdi>!"
+    assert format_mf2_html(en, r#"User: {$user :string u:dir=ltr}"#, he_user)?.as_str() == "User: <bdi dir=\"ltr\">יוסי</bdi>"
+    assert format_mf2_html(en, r#"User: {$user :string u:dir=rtl}"#, en_user)?.as_str() == "User: <bdi dir=\"rtl\">Ada</bdi>"
+    assert format_mf2_html(en, r#"Tag: {#bdi}{$user}{/bdi}"#, en_user)?.as_str() == "Tag: <bdi>Ada</bdi>"
+
+    // Unbalanced FSI + malicious HTML payload must escape tags AND close <bdi>.
+    let xss_parts = [MessagePart.Text("${BIDI_FSI}<script>alert(1)</script>")]
+    assert parts_to_html(xss_parts).as_str() == "<bdi>&lt;script&gt;alert(1)&lt;/script&gt;</bdi>"
+
+    // CompiledMessage exact parity for plain text, HTML, u:dir, and @u:dir.
+    let c_plain = CompiledMessage.compile(tpl)?
+    assert c_plain.format(en, he_user) == "Hello ${BIDI_FSI}יוסי${BIDI_PDI}!"
+    assert c_plain.format(en, en_user) == "Hello Ada!"
+    assert c_plain.format_html(en, he_user).as_str() == "Hello <bdi>יוסי</bdi>!"
+    let c_dir = CompiledMessage.compile(r#"User: {$user :string u:dir=rtl}"#)?
+    assert c_dir.format(en, en_user) == "User: ${BIDI_RLI}Ada${BIDI_PDI}"
+    assert c_dir.format_html(en, en_user).as_str() == "User: <bdi dir=\"rtl\">Ada</bdi>"
+    let c_attr = CompiledMessage.compile(r#"User: {$user @u:dir=ltr}"#)?
+    assert c_attr.format(en, he_user) == "User: ${BIDI_LRI}יוסי${BIDI_PDI}"
+    let c_bdi_tag = CompiledMessage.compile(r#"Tag: {#bdi}{$user}{/bdi}"#)?
+    assert c_bdi_tag.format_html(en, en_user).as_str() == "Tag: <bdi>Ada</bdi>"
+
+    // CatalogAudit allows {#bdi} markup while flagging raw BiDi controls as TerminalHazard.
+    let cat = Catalog.new(en)
+    cat.insert(en, "safe_bdi", r#"User: {#bdi}{$user}{/bdi}"#)
+    cat.insert(en, "raw_fsi", "Bad ${BIDI_FSI}user${BIDI_PDI}")
+    let report = CatalogAudit.default().verify(cat)
+    assert report.issues.len() == 1u64
+    assert report.issues[0u64].key == "raw_fsi"
+    assert report.issues[0u64].kind == .TerminalHazard
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_compiled_bidi_into(c: CompiledMessage, loc: Locale, args: [ArgEntry], mut out: std.bytes.Bytes) -> u64 {
+    out.clear()
+    c.format_into(loc, args, mut out)
+    out.len()
+}
+
+test "CompiledMessage.format_into with BiDi isolation is zero-alloc on pre-sized buffer" {
+    let en = Locale.parse("en-US")?
+    let c = CompiledMessage.compile(r#"Hi {$u}"#)?
+    let args = [arg_str("u", "שלום")]
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let n = budget_compiled_bidi_into(c, en, args, mut out)
+    assert n > 0u64
+    assert (try out.to_str()).ok() == .Some("Hi ${BIDI_FSI}שלום${BIDI_PDI}")
+}
+
+test "MF2 :date, :time, :datetime, :unit, :list, and :offset match across interpreted and CompiledMessage" {
+    let d = std.time.date(2026i32, 12u8, 26u8)?
+    let t = std.time.TimeOfDay { hour: 15u8, minute: 30u8, second: 45u8, nano: 0u32 }
+    let dt = std.time.DateTime { date: d, time: t }
+    let speed = decimal.Decimal.parse("128.4")?
+
+    let args = [
+        arg_date("d", d),
+        arg_time("t", t),
+        arg_datetime("dt", dt),
+        arg_list("items", ["alpha", "beta", "gamma"]),
+        arg_list("he_items", ["אדום", "ירוק", "כחול"]),
+        arg_unit("rate", speed, "MP/s"),
+        arg_i64("n", 3i64),
+    ]
+
+    // Show impl covers all new MessageArg variants.
+    assert "${args[0u64].value}" == "Date(2026-12-26)"
+    assert "${args[1u64].value}" == "Time(15:30:45)"
+    assert "${args[2u64].value}" == "DateTime(2026-12-26T15:30:45)"
+    assert "${args[3u64].value}" == "List([alpha, beta, gamma])"
+    assert "${args[5u64].value}" == "Unit(128.4 MP/s)"
+
+    let cases: [(str, str, str); 22] = [
+        ("en-US", r#"{$d :date dateStyle=medium}"#, "Dec 26, 2026"),
+        ("de-DE", r#"{$d :date dateStyle=long}"#, "26. Dezember 2026"),
+        ("en-US", r#"{$d :date fields=year-month length=long}"#, "December 2026"),
+        ("en-US", r#"{$d :date fields=month-day length=short}"#, "Dec 26"),
+        ("ja-JP", r#"{$d :date fields=year-month}"#, "2026年12月"),
+        ("en-US", r#"{$t :time timeStyle=short}"#, "3:30\u{00A0}PM"),
+        ("en-US", r#"{$t :time timeStyle=medium hourCycle=h23}"#, "15:30:45"),
+        ("de-DE", r#"{$t :time timeStyle=short hourCycle=h12}"#, "3:30\u{00A0}PM"),
+        ("en-US", r#"{$dt :datetime dateStyle=medium timeStyle=short}"#, "Dec 26, 2026, 3:30\u{00A0}PM"),
+        ("ja-JP", r#"{$dt :datetime dateStyle=long timeStyle=short}"#, "2026年12月26日 15:30"),
+        ("en-US", r#"{$dt :datetime fields=month-day timeStyle=short hourCycle=h23}"#, "Dec 26, 15:30"),
+        ("en-US", r#"{|2026-12-26| :date dateStyle=short}"#, "12/26/2026"),
+        ("en-US", r#"{$rate :unit minFractionDigits=1}"#, "128.4\u{00A0}MP/s"),
+        ("fr-FR", r#"{$rate :unit minFractionDigits=1}"#, "128,4\u{00A0}Mpx/s"),
+        ("ru-RU", r#"{$n :unit unit=ms decimals=0}"#, "3\u{00A0}мс"),
+        ("en-US", r#"{$items :list}"#, "alpha, beta, and gamma"),
+        ("en-US", r#"{$items :list type=disjunction}"#, "alpha, beta, or gamma"),
+        ("en-US", r#"{$items :list type=unit}"#, "alpha, beta, gamma"),
+        ("he-IL", r#"{$he_items :list}"#, "אדום, ירוק וכחול"),
+        ("en-US", r#"{$n :offset subtract=1}"#, "2"),
+        ("en-US", r#"{$n :offset add=2}"#, "5"),
+        ("en-US", r#".input {$n :offset subtract=2} .match $n one {{You and {$n} other}} * {{You and {$n} others}}"#, "You and 1 other"),
+    ]
+
+    for (tag, tpl, expected) in cases {
+        let loc = Locale.parse(tag)?
+        let interp = format_mf2(loc, tpl, args)?
+        assert interp == expected
+        let compiled = CompiledMessage.compile(tpl)?
+        assert compiled.format(loc, args) == expected
+    }
+}
+
+priv fn fn_acme_upper(context: Mf2FunctionContext) -> Result<str, FormatErrorKind> {
+    let prefix = context.option("prefix") ?? ""
+    let tag_id = context.attribute("u:id") ?? ""
+    let raw = match context.operand {
+        .Some(.Text(s)) => s.clone()
+        .Some(other) => "$other"
+        .None => return .Err(.BadOperand)
+    }
+    let up = std.text.ascii_upper_str(raw)
+    if tag_id.is_empty() {
+        .Ok("$prefix$up")
+    } else {
+        .Ok("$prefix$up#$tag_id")
+    }
+}
+
+priv fn fn_acme_tier_fmt(context: Mf2FunctionContext) -> Result<str, FormatErrorKind> {
+    match context.operand {
+        .Some(.Int(n)) => .Ok("tier-$n")
+        .Some(.Text(s)) => .Ok("tier-$s")
+        _ => .Err(.BadOperand)
+    }
+}
+
+priv fn fn_acme_tier_sel(context: Mf2FunctionContext, key: str) -> Result<u8, FormatErrorKind> {
+    let n: i64 = match context.operand {
+        .Some(.Int(v)) => v
+        _ => return .Err(.BadOperand)
+    }
+    if key == "vip" && n >= 100i64 { return .Ok(2u8) }
+    if key == "pro" && n >= 10i64 { return .Ok(1u8) }
+    .Ok(0u8)
+}
+
+priv layer CustomAcmeService: Mf2Functions {
+    fn has_function(name: str) -> bool { name == "acme:badge" }
+    fn format_value(context: Mf2FunctionContext) -> Result<str, FormatErrorKind> {
+        if context.name != "acme:badge" { return .Err(.UnknownFunction) }
+        let label = match context.operand { .Some(.Text(s)) => s.clone(), _ => return .Err(.BadOperand) }
+        .Ok("[$label]")
+    }
+    fn match_selector(_context: Mf2FunctionContext, _key: str) -> Result<u8, FormatErrorKind> {
+        .Err(.BadSelector)
+    }
+}
+
+test "Custom namespaced :ns:func works via FunctionRegistry and service Mf2Functions across interpreted and compiled paths" {
+    let en = Locale.parse("en-US")?
+    let reg = FunctionRegistry.new()
+    reg.register_formatter("acme:upper", fn_acme_upper)
+    reg.register_selector("acme:tier_only", fn_acme_tier_sel)
+    reg.register("acme:tier", fn_acme_tier_fmt, fn_acme_tier_sel)
+    assert reg.len() == 3u64
+    assert reg.contains("acme:upper")
+    assert reg.contains("acme:tier")
+    assert !reg.contains("acme:missing")
+
+    let args = [arg_str("code", "blood"), arg_i64("score", 150i64)]
+    let tpl_fmt = r#"Code: {$code :acme:upper prefix=|#| @u:id=v4}"#
+    assert format_mf2_with_registry(en, tpl_fmt, args, reg)? == "Code: #BLOOD#v4"
+
+    let tpl_sel = r#".input {$score :acme:tier}
+.match $score
+vip {{VIP {$score}}}
+pro {{Pro {$score}}}
+* {{Standard {$score}}}"#
+    assert format_mf2_with_registry(en, tpl_sel, args, reg)? == "VIP tier-150"
+    assert format_mf2_with_registry(en, tpl_sel, [arg_i64("score", 25i64)], reg)? == "Pro tier-25"
+    assert format_mf2_with_registry(en, tpl_sel, [arg_i64("score", 2i64)], reg)? == "Standard tier-2"
+
+    // CompiledMessage with FunctionRegistry and custom service layer.
+    let compiled_fmt = CompiledMessage.compile(tpl_fmt)?
+    assert compiled_fmt.format_with_registry(en, args, reg) == "Code: #BLOOD#v4"
+    let compiled_sel = CompiledMessage.compile(tpl_sel)?
+    assert compiled_sel.format_with_registry(en, args, reg) == "VIP tier-150"
+
+    let badge_tpl = r#"Status: {#strong}{$code :acme:badge}{/strong}"#
+    let compiled_badge = CompiledMessage.compile(badge_tpl)?
+    provide { CustomAcmeService } {
+        assert format_mf2_with_service(en, badge_tpl, args)? == "Status: [blood]"
+        assert format_mf2_html_with_service(en, badge_tpl, args)?.as_str() == "Status: <strong>[blood]</strong>"
+        assert compiled_badge.format_with_service(en, args) == "Status: [blood]"
+        assert compiled_badge.format_html_with_service(en, args).as_str() == "Status: <strong>[blood]</strong>"
+
+        let buf = std.bytes.Bytes.with_capacity(64u64)
+        compiled_badge.format_into_with_service(en, args, mut buf)
+        assert (try buf.to_str()).ok() == .Some("Status: [blood]")
+
+        let hbuf = std.bytes.Bytes.with_capacity(64u64)
+        compiled_badge.format_html_into_with_service(en, args, mut hbuf)
+        assert (try hbuf.to_str()).ok() == .Some("Status: <strong>[blood]</strong>")
+    }
+}
+
+test "LDML Part 9 FormatResult returns fallback output and structured diagnostics" {
+    let en = Locale.parse("en-US")?
+    let reg = FunctionRegistry.new()
+    reg.register_formatter("acme:upper", fn_acme_upper)
+
+    // Happy path with Mf2Options.default() and .to_html().
+    let ok_res = format_mf2_result(en, r#"Hi {#em}{$name}{/em}!"#, [arg_str("name", "Ada")], Mf2Options.default())
+    assert ok_res.is_ok()
+    assert ok_res.output == "Hi Ada!"
+    assert ok_res.to_html().as_str() == "Hi <em>Ada</em>!"
+
+    // Unresolved variable produces {$missing} fallback + UnresolvedVariable diagnostic.
+    let unres = format_mf2_result(en, r#"Hello {$missing}!"#, [], Mf2Options.ldml_no_bidi())
+    assert !unres.is_ok()
+    assert unres.output == r#"Hello {$missing}!"#
+    assert unres.errors.len() == 1u64
+    assert unres.errors[0u64].kind == .UnresolvedVariable
+    assert unres.errors[0u64].kind.as_str() == "unresolved-variable"
+
+    // Unknown custom function produces fallback + UnknownFunction diagnostic.
+    let unk = format_mf2_result_with_registry(en, r#"Value: {$x :nope:fn}"#, [arg_str("x", "hi")], Mf2Options.ldml_no_bidi(), reg)
+    assert !unk.is_ok()
+    assert unk.output == r#"Value: {$x}"#
+    assert unk.errors.len() == 1u64
+    assert unk.errors[0u64].kind == .UnknownFunction
+
+    // Syntax error returns U+FFFD fallback + SyntaxError diagnostic.
+    let syn = format_mf2_result(en, r#"Broken {$unclosed"#, [], Mf2Options.ldml_default())
+    assert !syn.is_ok()
+    assert syn.output == "\u{FFFD}"
+    assert syn.errors[0u64].kind == .SyntaxError
+
+    // Missing selector annotation under strict LDML mode.
+    let miss_ann = format_mf2_result(en, r#".match $x * {{ok}}"#, [arg_str("x", "a")], Mf2Options.ldml_no_bidi())
+    assert !miss_ann.is_ok()
+    assert miss_ann.output == "\u{FFFD}"
+    assert miss_ann.errors[0u64].kind == .MissingSelectorAnnotation
+
+    // Service-backed diagnostic evaluation.
+    provide { CustomAcmeService } {
+        let srv = format_mf2_result_with_service(en, r#"Hi {$code :acme:badge}"#, [arg_str("code", "ok")], Mf2Options.ldml_no_bidi())
+        assert srv.is_ok()
+        assert srv.output == "Hi [ok]"
+    }
+}
+
+test "DataProvider.Blob and Mf2Functions wire end-to-end through Localizer, CompiledCatalog, MF2, and formatters" {
+    let en = Locale.parse("en-US")?
+    let haw = Locale.parse("haw")?
+    let blob = BlobProvider.from_bytes(make_test_bdat_pack())?
+    let reg = FunctionRegistry.new()
+    reg.register_formatter("acme:upper", fn_acme_upper)
+
+    let jan15 = std.time.date(2026i32, 1u8, 15u8)?
+    let tod = std.time.TimeOfDay { hour: 15u8, minute: 30u8, second: 0u8, nano: 0u32 }
+    let dt = std.time.DateTime { date: jan15, time: tod }
+    let neg_dec = decimal.Decimal.parse("-12.5")?
+    let price = decimal.Decimal.parse("19.99")?
+
+    let cat = Catalog.new(en)
+    cat.add_locale(en, [
+        ("combo", r#".input {$n :number}
+.match $n
+one {{ONE {$tag :acme:upper} {$d :date dateStyle=long} {$val :number} {$cmp :compact}}}
+* {{OTHER {$tag :acme:upper} {$d :date dateStyle=long} {$val :number} {$cmp :compact}}}"#),
+        ("rich", r#"Hi {#strong}{$tag :acme:upper}{/strong} on {$d :date dateStyle=long}"#),
+    ])
+    let compiled = cat.compile()?
+
+    let combo_args = [
+        arg_i64("n", 1i64),
+        arg_str("tag", "aloha"),
+        arg_date("d", jan15),
+        arg_decimal("val", neg_dec),
+        arg_i64("cmp", 2_500i64),
+    ]
+    let rich_args = [arg_str("tag", "aloha"), arg_date("d", jan15)]
+
+    // 1. Stacking DataProvider.Blob(haw) + Mf2Functions.Registry(reg) + Localizer.CatalogWithProviders
+    // routes EVERY lookup, plural selection, MF2 builtin, custom :ns:func, date, number, compact,
+    // display name, and parse_decimal through the loaded .bdat pack and registry.
+    provide { DataProvider.Blob(blob), Mf2Functions.Registry(reg), Localizer.CatalogWithProviders(haw, compiled) } {
+        assert Localizer.locale() == haw
+        assert Localizer.direction() == .Ltr && !Localizer.is_rtl()
+        // Hawaiian plural rule in blob maps 1 -> .Other (not .One), month 1 -> "Ianuali",
+        // number symbols -> minus "−" + decimal ",", compact 2500 -> "2,5K-haw", and :acme:upper -> "ALOHA".
+        let expected_combo = "OTHER ALOHA 15 Ianuali 2026 −12,5 2,5K-haw"
+        assert Localizer.t("combo", combo_args)? == expected_combo
+        assert Localizer.t_or_key("combo", combo_args) == expected_combo
+        assert Localizer.t_or_key("missing.key", []) == "missing.key"
+        let tbuf = std.bytes.Bytes.with_capacity(96u64)
+        Localizer.t_into("combo", combo_args, mut tbuf)?
+        assert (try tbuf.to_str()).ok() == .Some(expected_combo.clone())
+
+        assert Localizer.html("rich", rich_args)?.as_str() == "Hi <strong>ALOHA</strong> on 15 Ianuali 2026"
+        let hbuf = std.bytes.Bytes.with_capacity(96u64)
+        Localizer.html_into("rich", rich_args, mut hbuf)?
+        assert (try hbuf.to_str()).ok() == .Some("Hi <strong>ALOHA</strong> on 15 Ianuali 2026")
+        let parts = Localizer.parts("rich", rich_args)?
+        assert parts_to_html(parts.view_of()).as_str() == "Hi <strong>ALOHA</strong> on 15 Ianuali 2026"
+
+        assert Localizer.date(jan15, .Long) == "15 Ianuali 2026"
+        let dbuf = std.bytes.Bytes.with_capacity(48u64)
+        Localizer.date_into(jan15, .Long, mut dbuf)
+        assert (try dbuf.to_str()).ok() == .Some("15 Ianuali 2026")
+        assert Localizer.datetime(dt, .Long, .Short) == "15 Ianuali 2026, 15:30"
+        let dtbuf = std.bytes.Bytes.with_capacity(64u64)
+        Localizer.datetime_into(dt, .Long, .Short, mut dtbuf)
+        assert (try dtbuf.to_str()).ok() == .Some("15 Ianuali 2026, 15:30")
+        assert Localizer.time(tod, .Short, .Hour24) == "15:30"
+        let tm_buf = std.bytes.Bytes.with_capacity(24u64)
+        Localizer.time_into(tod, .Short, .Hour24, mut tm_buf)
+        assert (try tm_buf.to_str()).ok() == .Some("15:30")
+
+        assert Localizer.number(neg_dec, NumberOptions.default()) == "−12,5"
+        assert Localizer.int(-1_234i64) == "−1.234"
+        assert Localizer.uint(1_234u64) == "1.234"
+        assert Localizer.percent(78i64) == "78%"
+        assert Localizer.compact(2_500i64) == "2,5K-haw"
+        assert Localizer.currency(price, .EUR, CurrencyOptions.default()) == "€19,99"
+        assert Localizer.currency_minor(1999i64, .EUR, CurrencyOptions.default()) == "€19,99"
+        assert Localizer.bytes(2_500_000u64) == "2,5\u{00A0}MB"
+        let bbuf = std.bytes.Bytes.with_capacity(32u64)
+        Localizer.bytes_into(2_500_000u64, mut bbuf)
+        assert (try bbuf.to_str()).ok() == .Some("2,5\u{00A0}MB")
+        assert Localizer.currency_name(.NZD) == "Kiwi Dollar"
+        assert Localizer.region_name("NZ") == .Some("Aotearoa")
+        assert Localizer.parse_decimal("−1.234,56")? == decimal.Decimal.parse("-1234.56")?
+        assert !Localizer.relative(-1i64, .Day, .Auto).is_empty()
+        let rbuf = std.bytes.Bytes.with_capacity(32u64)
+        Localizer.relative_into(-1i64, .Day, .Auto, mut rbuf)
+        assert !rbuf.is_empty()
+        assert Localizer.list(["a", "b"], .Conjunction) == "a and b"
+        let lbuf = std.bytes.Bytes.with_capacity(32u64)
+        Localizer.list_into(["a", "b"], .Conjunction, mut lbuf)
+        assert (try lbuf.to_str()).ok() == .Some("a and b")
+
+        // Direct CompiledCatalog / CompiledMessage / MF2 / core *_with_provider(s) APIs inside the same scope.
+        assert compiled.format_with_providers(haw, "combo", combo_args)? == expected_combo
+        assert compiled.format_or_key_with_providers(haw, "combo", combo_args) == expected_combo
+        assert compiled.format_or_key_with_providers(haw, "nope", []) == "nope"
+        assert compiled.format_html_with_providers(haw, "rich", rich_args)?.as_str() == "Hi <strong>ALOHA</strong> on 15 Ianuali 2026"
+        assert parts_to_plain_text(compiled.format_parts_with_providers(haw, "rich", rich_args)?.view_of()) == "Hi ALOHA on 15 Ianuali 2026"
+
+        let mf2_tpl = r#"Hi {#strong}{$tag :acme:upper}{/strong} {$d :date dateStyle=long} {$val :number}"#
+        assert format_mf2_with_providers(haw, mf2_tpl, combo_args)? == "Hi ALOHA 15 Ianuali 2026 −12,5"
+        assert format_mf2_html_with_providers(haw, mf2_tpl, combo_args)?.as_str() == "Hi <strong>ALOHA</strong> 15 Ianuali 2026 −12,5"
+        let res_p = format_mf2_result_with_providers(haw, mf2_tpl, combo_args, Mf2Options.default())
+        assert res_p.is_ok() && res_p.output == "Hi ALOHA 15 Ianuali 2026 −12,5"
+        assert format_compact_with_provider(haw, 2_500i64) == "2,5K-haw"
+        let pbuf = std.bytes.Bytes.with_capacity(24u64)
+        format_percent_decimal_with_provider_into(haw, decimal.Decimal.parse("12.5")?, 1u8, mut pbuf)
+        assert (try pbuf.to_str()).ok() == .Some("12,5%")
+    }
+
+    // 2. Localizer.Pseudo stacks seamlessly on top of Localizer.CatalogWithProviders.
+    provide { DataProvider.Blob(blob), Mf2Functions.Registry(reg), Localizer.CatalogWithProviders(haw, compiled), Localizer.Pseudo(.EnXa) } {
+        let p_html = Localizer.html("rich", rich_args)?.as_str()
+        assert p_html.contains("<strong>") && p_html.contains("</strong>")
+    }
+
+    // 3. Localizer.CatalogWithFunctions uses baked CLDR data + custom Mf2Functions without ignoring registry.
+    provide { Mf2Functions.Registry(reg), Localizer.CatalogWithFunctions(en, compiled) } {
+        assert Localizer.locale() == en
+        assert Localizer.t("rich", rich_args)? == "Hi ALOHA on January 15, 2026"
+        assert Localizer.t_or_key("rich", rich_args) == "Hi ALOHA on January 15, 2026"
+        assert Localizer.html("rich", rich_args)?.as_str() == "Hi <strong>ALOHA</strong> on January 15, 2026"
+        let parts_f = Localizer.parts("rich", rich_args)?
+        assert parts_to_html(parts_f.view_of()).as_str() == "Hi <strong>ALOHA</strong> on January 15, 2026"
+        let fbuf = std.bytes.Bytes.with_capacity(64u64)
+        Localizer.t_into("rich", rich_args, mut fbuf)?
+        assert (try fbuf.to_str()).ok() == .Some("Hi ALOHA on January 15, 2026")
+        let fhbuf = std.bytes.Bytes.with_capacity(64u64)
+        Localizer.html_into("rich", rich_args, mut fhbuf)?
+        assert (try fhbuf.to_str()).ok() == .Some("Hi <strong>ALOHA</strong> on January 15, 2026")
+    }
+
+    // 4. Localizer.StaticWithData routes locale-only formatting through DataProvider.Blob(blob).
+    provide { DataProvider.Blob(blob), Localizer.StaticWithData(haw) } {
+        assert Localizer.locale() == haw && !Localizer.is_rtl()
+        assert (try Localizer.t("any", [])).is_err()
+        assert Localizer.t_or_key("any", []) == "any"
+        assert Localizer.date(jan15, .Long) == "15 Ianuali 2026"
+        assert Localizer.compact(2_500i64) == "2,5K-haw"
+        assert Localizer.number(neg_dec, NumberOptions.default()) == "−12,5"
+        assert Localizer.currency_name(.NZD) == "Kiwi Dollar"
+        assert Localizer.region_name("NZ") == .Some("Aotearoa")
+        assert Localizer.parse_decimal("−1.234,56")? == decimal.Decimal.parse("-1234.56")?
+    }
+}

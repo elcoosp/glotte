@@ -1,0 +1,211 @@
+/// Unit tests for Intl.DisplayNames, locale-aware number parsing (`parse_decimal`),
+/// and extended relative time (`Week`/`Month`/`Year` + `RelativeStyle.Auto`).
+namespace i18n
+
+test "endonym returns native language and regional names across scripts and locales" {
+    assert endonym(Locale.parse("ja")?) == "日本語"
+    assert endonym(Locale.parse("ar")?) == "العربية"
+    assert endonym(Locale.parse("pt-BR")?) == "Português (Brasil)"
+    assert endonym(Locale.parse("en")?) == "English"
+    assert endonym(Locale.parse("en-US")?) == "English (United States)"
+    assert endonym(Locale.parse("zh-Hans")?) == "简体中文"
+    assert endonym(Locale.parse("zh-Hant")?) == "繁體中文"
+    assert endonym(Locale.parse("zh-TW")?) == "繁體中文 (台灣)"
+    assert endonym(Locale.parse("zh-HK")?) == "繁體中文 (香港)"
+    assert endonym(Locale.parse("sv-SE")?) == "Svenska (Sverige)"
+    assert endonym(Locale.parse("uk-UA")?) == "Українська (Україна)"
+    assert endonym(Locale.parse("ar-MA")?) == "العربية (المغرب)"
+    assert endonym(Locale.parse("he")?) == "עברית"
+    assert endonym(Locale.parse("hi")?) == "हिन्दी"
+    assert endonym(Locale.parse("ko")?) == "한국어"
+    assert endonym(Locale.parse("cy")?) == "Cymraeg"
+    assert endonym(Locale.parse("sl")?) == "Slovenščina"
+    assert endonym(Locale.parse("lt")?) == "Lietuvių"
+    assert endonym(Locale.parse("sr-Latn")?) == "Srpski"
+    assert endonym(Locale.parse("sr-Cyrl")?) == "Српски"
+    // Unknown language falls back cleanly to BCP 47 tag.
+    assert endonym(Locale.parse("tlh")?) == "tlh"
+}
+
+test "language_name, region_name, and currency_name localize across display locales" {
+    let en = Locale.parse("en-US")?
+    let de = Locale.parse("de-DE")?
+    let fr = Locale.parse("fr-FR")?
+    let es = Locale.parse("es-ES")?
+    let pt = Locale.parse("pt-BR")?
+    let ja = Locale.parse("ja-JP")?
+    let zh = Locale.parse("zh-Hans")?
+    let ru = Locale.parse("ru-RU")?
+    let ar = Locale.parse("ar-SA")?
+
+    // Language names.
+    assert language_name(en, ja) == "Japanese (Japan)"
+    assert language_name(en, Locale.parse("ja")?) == "Japanese"
+    assert language_name(en, Locale.parse("zh-Hans")?) == "Simplified Chinese"
+    assert language_name(en, Locale.parse("zh-Hant")?) == "Traditional Chinese"
+    assert language_name(en, Locale.parse("pt-BR")?) == "Portuguese (Brazil)"
+    assert language_name(de, Locale.parse("ja")?) == "Japanisch"
+    assert language_name(de, Locale.parse("pt-BR")?) == "Portugiesisch (Brasilien)"
+    assert language_name(fr, Locale.parse("de")?) == "allemand"
+    assert language_name(es, Locale.parse("en-US")?) == "inglés (Estados Unidos)"
+    assert language_name(ja, Locale.parse("en")?) == "英語"
+    assert language_name(zh, Locale.parse("ar")?) == "阿拉伯语"
+    assert language_name(ru, Locale.parse("de")?) == "немецкий"
+    assert language_name(ar, Locale.parse("en")?) == "الإنجليزية"
+    assert language_name(en, Locale.parse("tlh")?) == "tlh"
+
+    // Region names (including case-insensitivity, legacy aliases, UN M.49, and invalid codes).
+    assert region_name(en, "jp") == .Some("Japan")
+    assert region_name(en, "DD") == .Some("Germany")
+    assert region_name(en, "SU") == .Some("Russia")
+    assert region_name(en, "419") == .Some("Latin America")
+    assert region_name(de, "US") == .Some("Vereinigte Staaten")
+    assert region_name(fr, "GB") == .Some("Royaume-Uni")
+    assert region_name(es, "419") == .Some("Latinoamérica")
+    assert region_name(pt, "BR") == .Some("Brasil")
+    assert region_name(ja, "JP") == .Some("日本")
+    assert region_name(zh, "CN") == .Some("中国")
+    assert region_name(Locale.parse("zh-Hant")?, "US") == .Some("美國")
+    assert region_name(en, "BU") == .Some("Myanmar (Burma)")
+    assert region_name(ru, "DE") == .Some("Германия")
+    assert region_name(ar, "SA") == .Some("المملكة العربية السعودية")
+    assert region_name(en, "ZZ").is_none()
+    assert region_name(en, "").is_none()
+    assert region_name(en, "USA").is_none()
+
+    // Currency names across display locales and all 39 supported ISO 4217 currencies.
+    assert currency_name(en, .USD) == "US Dollar"
+    assert currency_name(de, .USD) == "US-Dollar"
+    assert currency_name(fr, .USD) == "dollar des États-Unis"
+    assert currency_name(es, .USD) == "dólar estadounidense"
+    assert currency_name(pt, .USD) == "Dólar americano"
+    assert currency_name(ja, .USD) == "米ドル"
+    assert currency_name(zh, .USD) == "美元"
+    assert currency_name(ru, .USD) == "доллар США"
+    assert currency_name(ar, .USD) == "دولار أمريكي"
+
+    let all_curs = [
+        CurrencyCode.USD, .EUR, .GBP, .JPY, .CNY, .INR, .BRL, .KRW, .PLN, .RUB,
+        .TRY, .IDR, .VND, .CAD, .AUD, .CHF, .MXN, .SEK, .DKK, .NOK,
+        .CZK, .RON, .UAH, .THB, .SGD, .HKD, .TWD, .NZD, .ZAR, .SAR,
+        .AED, .ILS, .CLP, .ISK, .KWD, .BHD, .OMR, .JOD, .TND,
+    ]
+    for c in all_curs {
+        assert !currency_name(en, c).is_empty()
+    }
+}
+
+test "parse_decimal handles locale separators, whitespace grouping, Indian 3,2, and strict rejections" {
+    let en = Locale.parse("en-US")?
+    let de = Locale.parse("de-DE")?
+    let fr = Locale.parse("fr-FR")?
+    let hi = Locale.parse("hi-IN")?
+    let ch = Locale.parse("de-CH")?
+
+    let want = decimal.Decimal.parse("1234.56")?
+    assert parse_decimal(en, "1,234.56")? == want
+    assert parse_decimal(de, "1.234,56")? == want
+    assert parse_decimal(fr, "1 234,56")? == want
+    assert parse_decimal(fr, "1\u{202F}234,56")? == want
+    assert parse_decimal(fr, "1\u{00A0}234,56")? == want
+    assert parse_decimal(ch, "1'234.56")? == want
+    assert parse_decimal(ch, "1’234.56")? == want
+
+    // Indian lakh/crore 3,2 grouping.
+    assert parse_decimal(hi, "12,34,567.89")? == decimal.Decimal.parse("1234567.89")?
+    assert parse_decimal(hi, "1,23,456")? == decimal.Decimal.from_i64(123456i64)
+    assert parse_decimal(hi, "1,234")? == decimal.Decimal.from_i64(1234i64)
+
+    // Ungrouped, signs (including Unicode minus U+2212), leading decimal, whitespace trimming.
+    assert parse_decimal(en, "  -12345.67  ")? == decimal.Decimal.parse("-12345.67")?
+    assert parse_decimal(de, "−42,5")? == decimal.Decimal.parse("-42.5")?
+    assert parse_decimal(en, "+0.5")? == decimal.Decimal.parse("0.5")?
+    assert parse_decimal(en, ".5")? == decimal.Decimal.parse("0.5")?
+    assert parse_decimal(de, ",5")? == decimal.Decimal.parse("0.5")?
+    assert parse_decimal(fr, "\u{00A0}0\u{202F}")? == decimal.Decimal.ZERO
+
+    // Strict rejection of malformed, misgrouped, or oversized inputs.
+    for bad in ["", "   ", "-", "+", ".", "12.", "1,23", ",123", "1,,234", "1,234.5,6", "1.2.3", "12a3", "--1"] {
+        assert (try parse_decimal(en, bad)).is_err()
+    }
+    assert (try parse_decimal(de, "12,")).is_err()
+    assert (try parse_decimal(hi, "123,456")).is_err()
+    let huge = std.text.repeat("9", MAX_NUMBER_PARSE_LEN + 1u64)
+    assert (try parse_decimal(en, huge)) == .Err(Error.InputTooLong { len: MAX_NUMBER_PARSE_LEN + 1u64, limit: MAX_NUMBER_PARSE_LEN })
+}
+
+test "extended RelativeUnit (Week, Month, Year) and RelativeStyle.Auto match CLDR" {
+    let en = Locale.parse("en-US")?
+    let de = Locale.parse("de-DE")?
+    let fr = Locale.parse("fr-FR")?
+    let es = Locale.parse("es-ES")?
+    let ja = Locale.parse("ja-JP")?
+    let zh_hans = Locale.parse("zh-Hans")?
+    let zh_hant = Locale.parse("zh-Hant")?
+    let ru = Locale.parse("ru-RU")?
+    let pl = Locale.parse("pl-PL")?
+    let ar = Locale.parse("ar")?
+    let he = Locale.parse("he")?
+
+    // Auto style: yesterday / today / tomorrow / now.
+    assert format_relative_time_with(en, -1i64, .Day, .Auto) == "yesterday"
+    assert format_relative_time_with(en, 0i64, .Day, .Auto) == "today"
+    assert format_relative_time_with(en, 1i64, .Day, .Auto) == "tomorrow"
+    assert format_relative_time_with(en, 0i64, .Second, .Auto) == "now"
+    assert format_relative_time_with(de, -1i64, .Day, .Auto) == "gestern"
+    assert format_relative_time_with(fr, -1i64, .Day, .Auto) == "hier"
+    assert format_relative_time_with(ja, -1i64, .Day, .Auto) == "昨日"
+    assert format_relative_time_with(es, -1i64, .Day, .Auto) == "ayer"
+    assert format_relative_time_with(ar, -1i64, .Day, .Auto) == "أمس"
+    assert format_relative_time_with(he, -1i64, .Day, .Auto) == "אתמול"
+
+    // Always style preserves numeric phrasing.
+    assert format_relative_time_with(en, -1i64, .Day, .Always) == "1 day ago"
+    assert format_relative_time_with(de, -1i64, .Day, .Always) == "vor 1 Tag"
+
+    // Auto style for Week, Month, Year.
+    assert format_relative_time_with(en, -1i64, .Week, .Auto) == "last week"
+    assert format_relative_time_with(en, 0i64, .Week, .Auto) == "this week"
+    assert format_relative_time_with(en, 1i64, .Week, .Auto) == "next week"
+    assert format_relative_time_with(en, -1i64, .Month, .Auto) == "last month"
+    assert format_relative_time_with(en, 1i64, .Month, .Auto) == "next month"
+    assert format_relative_time_with(en, -1i64, .Year, .Auto) == "last year"
+    assert format_relative_time_with(en, 1i64, .Year, .Auto) == "next year"
+    assert format_relative_time_with(ja, -1i64, .Year, .Auto) == "昨年"
+    assert format_relative_time_with(zh_hans, 1i64, .Week, .Auto) == "下周"
+    assert format_relative_time_with(zh_hant, 1i64, .Week, .Auto) == "下週"
+    assert format_relative_time_with(Locale.parse("sv")?, -1i64, .Week, .Auto) == "förra veckan"
+    assert format_relative_time_with(Locale.parse("vi")?, -1i64, .Year, .Auto) == "năm ngoái"
+    assert format_relative_time_with(Locale.parse("fi")?, 1i64, .Month, .Auto) == "ensi kuussa"
+    assert format_relative_time_with(Locale.parse("cs")?, 0i64, .Week, .Auto) == "tento týden"
+    assert format_relative_time_with(Locale.parse("ro")?, -1i64, .Month, .Auto) == "luna trecută"
+    assert format_relative_time_with(Locale.parse("th")?, 1i64, .Year, .Auto) == "ปีหน้า"
+
+    // Numeric Week, Month, Year with CLDR plural rules (English, Slavic, Arabic, Hebrew).
+    assert format_relative_time(en, -2i64, .Week) == "2 weeks ago"
+    assert format_relative_time(en, 3i64, .Month) == "in 3 months"
+    assert format_relative_time(en, -5i64, .Year) == "5 years ago"
+    assert format_relative_time(ru, -2i64, .Year) == "2 года назад"
+    assert format_relative_time(ru, -5i64, .Year) == "5 лет назад"
+    assert format_relative_time(pl, 3i64, .Month) == "za 3 miesiące"
+    assert format_relative_time(pl, 5i64, .Month) == "za 5 miesięcy"
+    assert format_relative_time(ar, -2i64, .Day) == "قبل 2 يومين"
+    assert format_relative_time(ar, -5i64, .Day) == "قبل 5 أيام"
+    // Arabic CLDR v48 / ICU 78.3: .Many (11..99) takes accusative singular (يومًا / أسبوعًا / شهرًا),
+    // while .Zero (0) and .Other (100, 200, 1000) take genitive singular (يوم / أسبوع / شهر).
+    assert format_relative_time(ar, 0i64, .Day) == "خلال 0 يوم"
+    assert format_relative_time(ar, -11i64, .Day) == "قبل 11 يومًا"
+    assert format_relative_time(ar, 25i64, .Day) == "خلال 25 يومًا"
+    assert format_relative_time(ar, -100i64, .Day) == "قبل 100 يوم"
+    assert format_relative_time(ar, 100i64, .Day) == "خلال 100 يوم"
+    assert format_relative_time(ar, 0i64, .Week) == "خلال 0 أسبوع"
+    assert format_relative_time(ar, -11i64, .Week) == "قبل 11 أسبوعًا"
+    assert format_relative_time(ar, -100i64, .Week) == "قبل 100 أسبوع"
+    assert format_relative_time(ar, 0i64, .Month) == "خلال 0 شهر"
+    assert format_relative_time(ar, 11i64, .Month) == "خلال 11 شهرًا"
+    assert format_relative_time(ar, 100i64, .Month) == "خلال 100 شهر"
+    assert format_relative_time(ar, -11i64, .Year) == "قبل 11 سنة"
+    assert format_relative_time(ar, -100i64, .Year) == "قبل 100 سنة"
+    assert format_relative_time_with(ar, 0i64, .Year, .Auto) == "السنة الحالية"
+    assert format_relative_time(he, 3i64, .Week) == "בעוד 3 שבועות"
+}

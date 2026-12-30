@@ -1,0 +1,348 @@
+/// Pure algebraic effect `service i18n.Localizer` (`caps: []`), catalog-backed layers
+/// (`Localizer.Catalog`, `Localizer.CatalogWithProviders`, `Localizer.CatalogWithFunctions`),
+/// and additive `needs { Localizer }` helpers for measurements, durations, ranges,
+/// collation, case mapping, scripts, and sentence segmentation.
+namespace i18n
+
+/// Pure algebraic effect providing scoped locale metadata, compiled catalog formatting,
+/// and locale-aware number, currency, unit, date, relative-time, list, and display-name
+/// operations (`caps: []`).
+pub service Localizer {
+    /// Returns the active `Locale` bound in the current `Localizer` scope.
+    fn locale() -> Locale;
+    /// Returns the writing direction (`Ltr` or `Rtl`) of the active locale.
+    fn direction() -> TextDirection;
+    /// Returns `true` when the active locale uses a right-to-left script.
+    fn is_rtl() -> bool;
+
+    /// Looks up and formats translation `key` with `args` into plain text.
+    fn t(key: str, args: [ArgEntry] = []) -> str fails { Error };
+    /// Buffer-reusing writer formatting translation `key` with `args` into `out`.
+    fn t_into(key: str, args: [ArgEntry], mut out: std.bytes.Bytes) -> () fails { Error };
+    /// Fail-soft UI formatter returning `key` if missing or malformed.
+    fn t_or_key(key: str, args: [ArgEntry] = []) -> str;
+
+    /// Looks up and formats translation `key` with `args` into XSS-safe sealed `html.Html`.
+    fn html(key: str, args: [ArgEntry] = []) -> html.Html fails { Error };
+    /// Buffer-reusing writer formatting translation `key` into XSS-safe HTML in `out`.
+    fn html_into(key: str, args: [ArgEntry], mut out: std.bytes.Bytes) -> () fails { Error };
+    /// Looks up and formats translation `key` into structured `MessagePart` segments.
+    fn parts(key: str, args: [ArgEntry] = []) -> Vec<MessagePart> fails { Error };
+
+    /// Formats an exact `decimal.Decimal` using `options`.
+    fn number(value: decimal.Decimal, options: NumberOptions = NumberOptions {}) -> str;
+    /// Formats a signed 64-bit integer with locale grouping.
+    fn int(value: i64) -> str;
+    /// Formats an unsigned 64-bit integer with locale grouping.
+    fn uint(value: u64) -> str;
+    /// Formats an integer percentage value.
+    fn percent(value: i64) -> str;
+    /// Formats a signed integer in CLDR compact notation.
+    fn compact(value: i64) -> str;
+    /// Formats an exact `decimal.Decimal` currency amount.
+    fn currency(amount: decimal.Decimal, code: CurrencyCode, options: CurrencyOptions = CurrencyOptions {}) -> str;
+    /// Formats an integer minor-unit currency amount.
+    fn currency_minor(minor: i64, code: CurrencyCode, options: CurrencyOptions = CurrencyOptions {}) -> str;
+    /// Formats a byte count using decimal SI prefixes.
+    fn bytes(n: u64) -> str;
+    /// Buffer-reusing writer for decimal SI byte counts.
+    fn bytes_into(n: u64, mut out: std.bytes.Bytes);
+
+    /// Formats a civil `std.time.Date` according to `style`.
+    fn date(d: std.time.Date, style: DateStyle = .Medium) -> str;
+    /// Buffer-reusing writer for a civil `std.time.Date`.
+    fn date_into(d: std.time.Date, style: DateStyle, mut out: std.bytes.Bytes);
+    /// Formats a civil `std.time.TimeOfDay` according to `style` and `cycle`.
+    fn time(t: std.time.TimeOfDay, style: TimeStyle = .Short, cycle: ClockCycle = .Auto) -> str;
+    /// Buffer-reusing writer for a civil `std.time.TimeOfDay`.
+    fn time_into(t: std.time.TimeOfDay, style: TimeStyle, cycle: ClockCycle, mut out: std.bytes.Bytes);
+    /// Formats a civil `std.time.DateTime` according to `date_style` and `time_style`.
+    fn datetime(dt: std.time.DateTime, date_style: DateStyle = .Medium, time_style: TimeStyle = .Short) -> str;
+    /// Buffer-reusing writer for a civil `std.time.DateTime`.
+    fn datetime_into(dt: std.time.DateTime, date_style: DateStyle, time_style: TimeStyle, mut out: std.bytes.Bytes);
+    /// Formats a relative offset in `unit` with `style`.
+    fn relative(delta: i64, unit: RelativeUnit, style: RelativeStyle = .Auto) -> str;
+    /// Buffer-reusing writer for relative time.
+    fn relative_into(delta: i64, unit: RelativeUnit, style: RelativeStyle, mut out: std.bytes.Bytes);
+
+    /// Formats `items` as a CLDR list (`Conjunction`, `Disjunction`, or `Unit`).
+    fn list(items: [str], kind: ListType = .Conjunction) -> str;
+    /// Buffer-reusing writer for CLDR lists.
+    fn list_into(items: [str], kind: ListType, mut out: std.bytes.Bytes);
+
+    /// Returns the native endonym of the active locale.
+    fn endonym() -> str;
+    /// Returns the localized display name of `target` in the active locale.
+    fn language_name(target: Locale) -> str;
+    /// Returns the localized display name of ISO 4217 currency `code` in the active locale.
+    fn currency_name(code: CurrencyCode) -> str;
+    /// Returns the localized display name of ISO 3166 / UN M.49 `region_code` in the active locale.
+    fn region_name(region_code: str) -> Option<str>;
+    /// Parses a locale-formatted decimal string using the active locale's rules.
+    fn parse_decimal(input: str) -> decimal.Decimal fails { Error };
+}
+
+priv fn resolve_compiled_msg_id(
+    catalog: CompiledCatalog,
+    lid: Option<u32>,
+    locale: Locale,
+    key: str,
+) -> u32 fails { Error } {
+    let mid_opt = match lid {
+        .Some(id) => lookup_msg_id_by_locale_id(catalog, id, key)
+        .None => lookup_msg_id(catalog, locale, key)
+    }
+    let .Some(mid) = mid_opt else {
+        fail Error.MissingKey { locale: locale.to_bcp47(), key: key.clone() }
+    }
+    mid
+}
+
+/// Zero-clone `Localizer` provider borrowing a pre-compiled `CompiledCatalog` and
+/// pre-resolving `locale`'s bundle index for zero-allocation `t_into`/`html_into`.
+/// Uses baked `--profile core` CLDR tables and `Mf2Functions.Empty`; use
+/// `Localizer.CatalogWithProviders` or `Localizer.CatalogWithFunctions` when stacking
+/// `DataProvider.Blob` or custom `Mf2Functions.Registry`.
+pub layer Localizer.Catalog(locale: Locale, catalog: CompiledCatalog): Localizer {
+    let lid: Option<u32> = resolve_registered_locale_id(catalog, locale)
+
+    fn locale() -> Locale { locale.clone() }
+    fn direction() -> TextDirection { locale.direction() }
+    fn is_rtl() -> bool { locale.is_rtl() }
+
+    fn t(key: str, args: [ArgEntry]) -> str fails { Error } {
+        let mid = resolve_compiled_msg_id(catalog, lid, locale, key)?
+        catalog.messages[mid.to_u64()].format(locale, args)
+    }
+    fn t_into(key: str, args: [ArgEntry], mut out: std.bytes.Bytes) -> () fails { Error } {
+        let mid = resolve_compiled_msg_id(catalog, lid, locale, key)?
+        catalog.messages[mid.to_u64()].format_into(locale, args, mut out)
+    }
+    fn t_or_key(key: str, args: [ArgEntry]) -> str {
+        let .Ok(mid) = (try resolve_compiled_msg_id(catalog, lid, locale, key)) else { return key.clone() }
+        catalog.messages[mid.to_u64()].format(locale, args)
+    }
+    fn html(key: str, args: [ArgEntry]) -> html.Html fails { Error } {
+        let mid = resolve_compiled_msg_id(catalog, lid, locale, key)?
+        catalog.messages[mid.to_u64()].format_html(locale, args)
+    }
+    fn html_into(key: str, args: [ArgEntry], mut out: std.bytes.Bytes) -> () fails { Error } {
+        let mid = resolve_compiled_msg_id(catalog, lid, locale, key)?
+        catalog.messages[mid.to_u64()].format_html_into(locale, args, mut out)
+    }
+    fn parts(key: str, args: [ArgEntry]) -> Vec<MessagePart> fails { Error } {
+        let mid = resolve_compiled_msg_id(catalog, lid, locale, key)?
+        catalog.messages[mid.to_u64()].format_parts(locale, args)
+    }
+
+    fn number(value: decimal.Decimal, options: NumberOptions) -> str { format_decimal(locale, value, options) }
+    fn int(value: i64) -> str { format_i64(locale, value) }
+    fn uint(value: u64) -> str { format_u64(locale, value) }
+    fn percent(value: i64) -> str { format_percent_i64(locale, value) }
+    fn compact(value: i64) -> str { format_compact(locale, value) }
+    fn currency(amount: decimal.Decimal, code: CurrencyCode, options: CurrencyOptions) -> str { format_currency(locale, amount, code, options) }
+    fn currency_minor(minor: i64, code: CurrencyCode, options: CurrencyOptions) -> str { format_currency_minor(locale, minor, code, options) }
+    fn bytes(n: u64) -> str { format_bytes(locale, n) }
+    fn bytes_into(n: u64, mut out: std.bytes.Bytes) { format_bytes_into(locale, n, mut out) }
+    fn date(d: std.time.Date, style: DateStyle) -> str { format_date(locale, d, style) }
+    fn date_into(d: std.time.Date, style: DateStyle, mut out: std.bytes.Bytes) { format_date_into(locale, d, style, mut out) }
+    fn time(t: std.time.TimeOfDay, style: TimeStyle, cycle: ClockCycle) -> str { format_time(locale, t, style, cycle) }
+    fn time_into(t: std.time.TimeOfDay, style: TimeStyle, cycle: ClockCycle, mut out: std.bytes.Bytes) { format_time_into(locale, t, style, cycle, mut out) }
+    fn datetime(dt: std.time.DateTime, date_style: DateStyle, time_style: TimeStyle) -> str { format_datetime(locale, dt, date_style, time_style) }
+    fn datetime_into(dt: std.time.DateTime, date_style: DateStyle, time_style: TimeStyle, mut out: std.bytes.Bytes) { format_datetime_into(locale, dt, date_style, time_style, mut out) }
+    fn relative(delta: i64, unit: RelativeUnit, style: RelativeStyle) -> str { format_relative_time_with(locale, delta, unit, style) }
+    fn relative_into(delta: i64, unit: RelativeUnit, style: RelativeStyle, mut out: std.bytes.Bytes) { format_relative_time_with_into(locale, delta, unit, style, mut out) }
+    fn list(items: [str], kind: ListType) -> str { format_list(locale, items, kind) }
+    fn list_into(items: [str], kind: ListType, mut out: std.bytes.Bytes) { format_list_into(locale, items, kind, mut out) }
+    fn endonym() -> str { endonym(locale) }
+    fn language_name(target: Locale) -> str { language_name(locale, target) }
+    fn currency_name(code: CurrencyCode) -> str { currency_name(locale, code) }
+    fn region_name(region_code: str) -> Option<str> { region_name(locale, region_code) }
+    fn parse_decimal(input: str) -> decimal.Decimal fails { Error } { parse_decimal(locale, input)? }
+}
+
+/// Effect-composing `Localizer` layer borrowing `CompiledCatalog` and routing all
+/// CLDR data queries through `service DataProvider` (e.g. `DataProvider.Blob(full_pack)`)
+/// and custom MF2 `:ns:func` dispatch through `service Mf2Functions`.
+pub layer Localizer.CatalogWithProviders(locale: Locale, catalog: CompiledCatalog): Localizer needs { DataProvider, Mf2Functions } {
+    let lid: Option<u32> = resolve_registered_locale_id(catalog, locale)
+
+    fn locale() -> Locale { locale.clone() }
+    fn direction() -> TextDirection { locale.direction() }
+    fn is_rtl() -> bool { locale.is_rtl() }
+
+    fn t(key: str, args: [ArgEntry]) -> str fails { Error } {
+        let mid = resolve_compiled_msg_id(catalog, lid, locale, key)?
+        catalog.messages[mid.to_u64()].format_with_providers(locale, args)
+    }
+    fn t_into(key: str, args: [ArgEntry], mut out: std.bytes.Bytes) -> () fails { Error } {
+        let mid = resolve_compiled_msg_id(catalog, lid, locale, key)?
+        catalog.messages[mid.to_u64()].format_into_with_providers(locale, args, mut out)
+    }
+    fn t_or_key(key: str, args: [ArgEntry]) -> str {
+        let .Ok(mid) = (try resolve_compiled_msg_id(catalog, lid, locale, key)) else { return key.clone() }
+        catalog.messages[mid.to_u64()].format_with_providers(locale, args)
+    }
+    fn html(key: str, args: [ArgEntry]) -> html.Html fails { Error } {
+        let mid = resolve_compiled_msg_id(catalog, lid, locale, key)?
+        catalog.messages[mid.to_u64()].format_html_with_providers(locale, args)
+    }
+    fn html_into(key: str, args: [ArgEntry], mut out: std.bytes.Bytes) -> () fails { Error } {
+        let mid = resolve_compiled_msg_id(catalog, lid, locale, key)?
+        catalog.messages[mid.to_u64()].format_html_into_with_providers(locale, args, mut out)
+    }
+    fn parts(key: str, args: [ArgEntry]) -> Vec<MessagePart> fails { Error } {
+        let mid = resolve_compiled_msg_id(catalog, lid, locale, key)?
+        catalog.messages[mid.to_u64()].format_parts_with_providers(locale, args)
+    }
+
+    fn number(value: decimal.Decimal, options: NumberOptions) -> str { format_decimal_with_provider(locale, value, options) }
+    fn int(value: i64) -> str { format_i64_with_provider(locale, value) }
+    fn uint(value: u64) -> str { format_u64_with_provider(locale, value) }
+    fn percent(value: i64) -> str { format_percent_i64_with_provider(locale, value) }
+    fn compact(value: i64) -> str { DataProvider.format_compact(locale, value) }
+    fn currency(amount: decimal.Decimal, code: CurrencyCode, options: CurrencyOptions) -> str { format_currency_with_provider(locale, amount, code, options) }
+    fn currency_minor(minor: i64, code: CurrencyCode, options: CurrencyOptions) -> str { format_currency_minor_with_provider(locale, minor, code, options) }
+    fn bytes(n: u64) -> str { format_bytes_with_provider(locale, n) }
+    fn bytes_into(n: u64, mut out: std.bytes.Bytes) { format_bytes_with_provider_into(locale, n, mut out) }
+    fn date(d: std.time.Date, style: DateStyle) -> str { format_date_with_provider(locale, d, style) }
+    fn date_into(d: std.time.Date, style: DateStyle, mut out: std.bytes.Bytes) { format_date_with_provider_into(locale, d, style, mut out) }
+    fn time(t: std.time.TimeOfDay, style: TimeStyle, cycle: ClockCycle) -> str { format_time_with_provider(locale, t, style, cycle) }
+    fn time_into(t: std.time.TimeOfDay, style: TimeStyle, cycle: ClockCycle, mut out: std.bytes.Bytes) { format_time_with_provider_into(locale, t, style, cycle, mut out) }
+    fn datetime(dt: std.time.DateTime, date_style: DateStyle, time_style: TimeStyle) -> str { format_datetime_with_provider(locale, dt, date_style, time_style) }
+    fn datetime_into(dt: std.time.DateTime, date_style: DateStyle, time_style: TimeStyle, mut out: std.bytes.Bytes) { format_datetime_with_provider_into(locale, dt, date_style, time_style, mut out) }
+    fn relative(delta: i64, unit: RelativeUnit, style: RelativeStyle) -> str { format_relative_time_with(locale, delta, unit, style) }
+    fn relative_into(delta: i64, unit: RelativeUnit, style: RelativeStyle, mut out: std.bytes.Bytes) { format_relative_time_with_into(locale, delta, unit, style, mut out) }
+    fn list(items: [str], kind: ListType) -> str { format_list(locale, items, kind) }
+    fn list_into(items: [str], kind: ListType, mut out: std.bytes.Bytes) { format_list_into(locale, items, kind, mut out) }
+    fn endonym() -> str { DataProvider.language_name(locale, locale) }
+    fn language_name(target: Locale) -> str { DataProvider.language_name(locale, target) }
+    fn currency_name(code: CurrencyCode) -> str { DataProvider.currency_name(locale, code) }
+    fn region_name(region_code: str) -> Option<str> { DataProvider.region_name(locale, region_code) }
+    fn parse_decimal(input: str) -> decimal.Decimal fails { Error } { parse_decimal_with_provider(locale, input)? }
+}
+
+/// Effect-composing `Localizer` layer borrowing `CompiledCatalog` with baked CLDR core data
+/// and custom MF2 `:ns:func` dispatch via `service Mf2Functions`.
+pub layer Localizer.CatalogWithFunctions(locale: Locale, catalog: CompiledCatalog): Localizer needs { Mf2Functions } {
+    let lid: Option<u32> = resolve_registered_locale_id(catalog, locale)
+
+    fn locale() -> Locale { locale.clone() }
+    fn direction() -> TextDirection { locale.direction() }
+    fn is_rtl() -> bool { locale.is_rtl() }
+
+    fn t(key: str, args: [ArgEntry]) -> str fails { Error } {
+        let mid = resolve_compiled_msg_id(catalog, lid, locale, key)?
+        catalog.messages[mid.to_u64()].format_with_service(locale, args)
+    }
+    fn t_into(key: str, args: [ArgEntry], mut out: std.bytes.Bytes) -> () fails { Error } {
+        let mid = resolve_compiled_msg_id(catalog, lid, locale, key)?
+        catalog.messages[mid.to_u64()].format_into_with_service(locale, args, mut out)
+    }
+    fn t_or_key(key: str, args: [ArgEntry]) -> str {
+        let .Ok(mid) = (try resolve_compiled_msg_id(catalog, lid, locale, key)) else { return key.clone() }
+        catalog.messages[mid.to_u64()].format_with_service(locale, args)
+    }
+    fn html(key: str, args: [ArgEntry]) -> html.Html fails { Error } {
+        let mid = resolve_compiled_msg_id(catalog, lid, locale, key)?
+        catalog.messages[mid.to_u64()].format_html_with_service(locale, args)
+    }
+    fn html_into(key: str, args: [ArgEntry], mut out: std.bytes.Bytes) -> () fails { Error } {
+        let mid = resolve_compiled_msg_id(catalog, lid, locale, key)?
+        catalog.messages[mid.to_u64()].format_html_into_with_service(locale, args, mut out)
+    }
+    fn parts(key: str, args: [ArgEntry]) -> Vec<MessagePart> fails { Error } {
+        let mid = resolve_compiled_msg_id(catalog, lid, locale, key)?
+        catalog.messages[mid.to_u64()].format_parts_with_service(locale, args)
+    }
+
+    fn number(value: decimal.Decimal, options: NumberOptions) -> str { format_decimal(locale, value, options) }
+    fn int(value: i64) -> str { format_i64(locale, value) }
+    fn uint(value: u64) -> str { format_u64(locale, value) }
+    fn percent(value: i64) -> str { format_percent_i64(locale, value) }
+    fn compact(value: i64) -> str { format_compact(locale, value) }
+    fn currency(amount: decimal.Decimal, code: CurrencyCode, options: CurrencyOptions) -> str { format_currency(locale, amount, code, options) }
+    fn currency_minor(minor: i64, code: CurrencyCode, options: CurrencyOptions) -> str { format_currency_minor(locale, minor, code, options) }
+    fn bytes(n: u64) -> str { format_bytes(locale, n) }
+    fn bytes_into(n: u64, mut out: std.bytes.Bytes) { format_bytes_into(locale, n, mut out) }
+    fn date(d: std.time.Date, style: DateStyle) -> str { format_date(locale, d, style) }
+    fn date_into(d: std.time.Date, style: DateStyle, mut out: std.bytes.Bytes) { format_date_into(locale, d, style, mut out) }
+    fn time(t: std.time.TimeOfDay, style: TimeStyle, cycle: ClockCycle) -> str { format_time(locale, t, style, cycle) }
+    fn time_into(t: std.time.TimeOfDay, style: TimeStyle, cycle: ClockCycle, mut out: std.bytes.Bytes) { format_time_into(locale, t, style, cycle, mut out) }
+    fn datetime(dt: std.time.DateTime, date_style: DateStyle, time_style: TimeStyle) -> str { format_datetime(locale, dt, date_style, time_style) }
+    fn datetime_into(dt: std.time.DateTime, date_style: DateStyle, time_style: TimeStyle, mut out: std.bytes.Bytes) { format_datetime_into(locale, dt, date_style, time_style, mut out) }
+    fn relative(delta: i64, unit: RelativeUnit, style: RelativeStyle) -> str { format_relative_time_with(locale, delta, unit, style) }
+    fn relative_into(delta: i64, unit: RelativeUnit, style: RelativeStyle, mut out: std.bytes.Bytes) { format_relative_time_with_into(locale, delta, unit, style, mut out) }
+    fn list(items: [str], kind: ListType) -> str { format_list(locale, items, kind) }
+    fn list_into(items: [str], kind: ListType, mut out: std.bytes.Bytes) { format_list_into(locale, items, kind, mut out) }
+    fn endonym() -> str { endonym(locale) }
+    fn language_name(target: Locale) -> str { language_name(locale, target) }
+    fn currency_name(code: CurrencyCode) -> str { currency_name(locale, code) }
+    fn region_name(region_code: str) -> Option<str> { region_name(locale, region_code) }
+    fn parse_decimal(input: str) -> decimal.Decimal fails { Error } { parse_decimal(locale, input)? }
+}
+
+/// Formats a CLDR `MeasureUnit` quantity using the active `Localizer` locale.
+pub fn localizer_measure(value: decimal.Decimal, unit: MeasureUnit, options: MeasureOptions = MeasureOptions {}) -> str needs { Localizer } {
+    format_measure(Localizer.locale(), value, unit, options)
+}
+
+/// Buffer-reusing writer formatting a CLDR `MeasureUnit` quantity using the active `Localizer` locale.
+pub fn localizer_measure_into(value: decimal.Decimal, unit: MeasureUnit, options: MeasureOptions, mut out: std.bytes.Bytes) needs { Localizer } {
+    format_measure_into(Localizer.locale(), value, unit, options, mut out)
+}
+
+/// Formats structured `DurationFields` using the active `Localizer` locale.
+pub fn localizer_duration(fields: DurationFields, style: DurationStyle = .Long) -> str needs { Localizer } {
+    format_duration(Localizer.locale(), fields, style)
+}
+
+/// Formats a civil date with a CLDR `DateSkeleton` using the active `Localizer` locale.
+pub fn localizer_date_skeleton(date: std.time.Date, skeleton: DateSkeleton) -> str needs { Localizer } {
+    format_date_skeleton(Localizer.locale(), date, skeleton)
+}
+
+/// Formats a localized numeric range using the active `Localizer` locale.
+pub fn localizer_number_range(start: decimal.Decimal, end: decimal.Decimal, options: NumberOptions = NumberOptions {}) -> str needs { Localizer } {
+    format_number_range(Localizer.locale(), start, end, options)
+}
+
+/// Formats a localized currency range using the active `Localizer` locale.
+pub fn localizer_currency_range(start: decimal.Decimal, end: decimal.Decimal, code: CurrencyCode, options: CurrencyOptions = CurrencyOptions {}) -> str needs { Localizer } {
+    format_currency_range(Localizer.locale(), start, end, code, options)
+}
+
+/// Formats a localized civil date interval using the active `Localizer` locale.
+pub fn localizer_date_range(start: std.time.Date, end: std.time.Date, skeleton: DateRangeSkeleton) -> str needs { Localizer } {
+    format_date_range(Localizer.locale(), start, end, skeleton)
+}
+
+/// Constructs a locale-aware UCA `Collator` for the active `Localizer` locale.
+pub fn localizer_collator(options: CollatorOptions = CollatorOptions {}) -> Collator needs { Localizer } {
+    Collator.new(Localizer.locale(), options)
+}
+
+/// Converts `input` to locale-aware uppercase using the active `Localizer` locale.
+pub fn localizer_to_upper(input: str) -> str needs { Localizer } {
+    to_upper(Localizer.locale(), input)
+}
+
+/// Converts `input` to locale-aware lowercase using the active `Localizer` locale.
+pub fn localizer_to_lower(input: str) -> str needs { Localizer } {
+    to_lower(Localizer.locale(), input)
+}
+
+/// Converts `input` to locale-aware titlecase using the active `Localizer` locale.
+pub fn localizer_to_title(input: str) -> str needs { Localizer } {
+    to_title(Localizer.locale(), input)
+}
+
+/// Returns the localized ISO 15924 display name of `script_code` in the active `Localizer` locale.
+pub fn localizer_script_name(script_code: str) -> Option<str> needs { Localizer } {
+    script_name(Localizer.locale(), script_code)
+}
+
+/// Creates a locale-aware UAX #29 `SentenceSegmenter` for `text` using the active `Localizer` locale.
+pub fn localizer_sentence_segmenter(text: view str) -> SentenceSegmenter needs { Localizer } {
+    SentenceSegmenter { text, pos: 0u64, sup_lang: .Some(Localizer.locale().language), sb8_from: 0u64, sb8_to: 0u64, sb8_lower: false }
+}

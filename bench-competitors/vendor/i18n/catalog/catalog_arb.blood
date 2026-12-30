@@ -1,0 +1,387 @@
+/// Bounded pure-Blood Application Resource Bundle (ARB JSON) catalog importer & exporter
+/// (`Catalog.from_arb`, `Catalog.merge_arb`, `Catalog.to_arb`, `Catalog.to_arb_into`)
+/// supporting `@@locale` / `@@*` globals and `@key` descriptions + typed placeholder
+/// contracts wired directly into `CatalogAudit` and `i18n.gen`.
+namespace i18n
+
+/// Maximum placeholder specifications accepted inside a single ARB `@key` object.
+priv const MAX_ARB_PLACEHOLDERS_PER_KEY: u64 = 64u64
+
+/// Creates a new `Catalog` anchored at `base` and loads an ARB JSON bundle into `locale`.
+pub fn Catalog.from_arb(base: Locale, locale: Locale, arb_str: str) -> Catalog fails { Error } {
+    Catalog.from_arb_with_sip_key(base, locale, arb_str, default_catalog_sip_key())?
+}
+
+/// Creates a SipHash-keyed `Catalog` anchored at `base` and loads an ARB JSON bundle into `locale`.
+pub fn Catalog.from_arb_with_sip_key(
+    base: Locale,
+    locale: Locale,
+    arb_str: str,
+    key: std.crypto.SipKey,
+) -> Catalog fails { Error } {
+    let cat = Catalog.with_sip_key(base, key)
+    cat.merge_arb(locale, arb_str)?
+    cat
+}
+
+/// Inspects a bounded ARB JSON payload and returns its parsed `@@locale` tag when present.
+pub fn Catalog.parse_arb_locale(arb_str: str) -> Option<Locale> fails { Error } {
+    if arb_str.len() > MAX_TMS_CATALOG_LEN {
+        fail Error.InputTooLong { len: arb_str.len(), limit: MAX_TMS_CATALOG_LEN }
+    }
+    let raw: [u8] = arb_str
+    let cur = std.json.Cursor.new(raw)
+    let root_kind = match (try cur.kind()) {
+        .Ok(k) => k
+        .Err(b) => fail Error.InvalidJson { at: b.offset(), detail: b.format() }
+    }
+    if root_kind != .Object {
+        fail Error.InvalidJson { at: cur.offset(), detail: "expected top-level ARB JSON object" }
+    }
+    let found: Option<Locale> = .None
+    loop {
+        let next = match (try cur.next_field()) {
+            .Ok(opt) => opt
+            .Err(b) => fail Error.InvalidJson { at: b.offset(), detail: b.format() }
+        }
+        let .Some(field) = next else { break () }
+        let k = match (try field.key_str()) {
+            .Ok(s) => s
+            .Err(b) => fail Error.InvalidJson { at: b.offset(), detail: b.format() }
+        }
+        let vc = field.value
+        if k == "@@locale" {
+            let loc_s = match (try vc.as_str()) {
+                .Ok(s) => s
+                .Err(b) => fail Error.InvalidJson { at: b.offset(), detail: b.format() }
+            }
+            if !loc_s.trim().is_empty() {
+                found = .Some(Locale.parse(loc_s)?)
+            }
+        } else {
+            match (try vc.skip_value()) {
+                .Ok(_) => ()
+                .Err(b) => fail Error.InvalidJson { at: b.offset(), detail: b.format() }
+            }
+        }
+    }
+    if !cur.at_end() {
+        fail Error.InvalidJson { at: cur.offset(), detail: "unexpected trailing content after ARB JSON object" }
+    }
+    found
+}
+
+/// Atomically parses a bounded UTF-8 ARB JSON document (`<= MAX_TMS_CATALOG_LEN` bytes,
+/// `<= MAX_JSON_CATALOG_KEYS` entries, `<= max_map_bytes` backing `SecureMap` bytes),
+/// loading message entries into `locale` and wiring `@key` descriptions + typed
+/// placeholder specs into `Catalog` metadata for `CatalogAudit` and `i18n.gen`.
+pub fn Catalog.merge_arb(mut c: Catalog, locale: Locale, arb_str: str) -> () fails { Error } {
+    if arb_str.len() > MAX_TMS_CATALOG_LEN {
+        fail Error.InputTooLong { len: arb_str.len(), limit: MAX_TMS_CATALOG_LEN }
+    }
+    let raw: [u8] = arb_str
+    let cur = std.json.Cursor.new(raw)
+    let root_kind = match (try cur.kind()) {
+        .Ok(k) => k
+        .Err(b) => fail Error.InvalidJson { at: b.offset(), detail: b.format() }
+    }
+    if root_kind != .Object {
+        fail Error.InvalidJson { at: cur.offset(), detail: "expected top-level ARB JSON object" }
+    }
+
+    let budget = prepare_merge_budget(c, locale)?
+    let staged = staged_bundle_new(c.sip_key)
+    let staged_meta: Vec<(str, KeyMetadata)> = []
+    let meta_keys: Vec<str> = []
+    let state = FlattenState { parsed_count: 0u64, new_distinct: 0u64, key_bytes: 0u64 }
+    let existing = catalog_bundle_id(c, locale)
+
+    loop {
+        let next = match (try cur.next_field()) {
+            .Ok(opt) => opt
+            .Err(b) => fail Error.InvalidJson { at: b.offset(), detail: b.format() }
+        }
+        let .Some(field) = next else { break () }
+        let k = match (try field.key_str()) {
+            .Ok(s) => s
+            .Err(b) => fail Error.InvalidJson { at: b.offset(), detail: b.format() }
+        }
+        if k.is_empty() {
+            fail Error.InvalidJson { at: field.value.offset(), detail: "ARB key cannot be empty" }
+        }
+        let vc = field.value
+        if k.starts_with("@@") {
+            if k == "@@locale" {
+                let loc_s = match (try vc.as_str()) {
+                    .Ok(s) => s
+                    .Err(b) => fail Error.InvalidJson { at: b.offset(), detail: b.format() }
+                }
+                if !loc_s.trim().is_empty() {
+                    let _ = Locale.parse(loc_s)?
+                }
+            } else {
+                match (try vc.skip_value()) {
+                    .Ok(_) => ()
+                    .Err(b) => fail Error.InvalidJson { at: b.offset(), detail: b.format() }
+                }
+            }
+            continue
+        }
+        if k.starts_with("@") {
+            let target_key = k[1u64..k.len()].clone()
+            if target_key.is_empty() {
+                fail Error.InvalidJson { at: vc.offset(), detail: "ARB metadata key '@' is missing target key name" }
+            }
+            if staged_meta.len() >= MAX_JSON_CATALOG_KEYS {
+                fail Error.InvalidJson { at: vc.offset(), detail: "ARB metadata entry limit exceeded" }
+            }
+            let meta = parse_arb_key_metadata(mut vc)?
+            meta_keys.push(target_key.clone())
+            staged_meta.push((move target_key, move meta))
+            continue
+        }
+
+        if k.len() > MAX_TMS_CATALOG_LEN || state.key_bytes > MAX_TMS_CATALOG_LEN - k.len() {
+            fail Error.InputTooLong { len: state.key_bytes.saturating_add(k.len()), limit: MAX_TMS_CATALOG_LEN }
+        }
+        state.key_bytes = state.key_bytes + k.len()
+        if state.parsed_count >= MAX_JSON_CATALOG_KEYS {
+            fail Error.InvalidJson { at: vc.offset(), detail: "ARB catalog key limit exceeded" }
+        }
+        check_staged_key_budget(budget, c, existing, staged, k, mut state)?
+        let val_str = match (try vc.as_str()) {
+            .Ok(s) => s
+            .Err(b) => fail Error.InvalidJson { at: b.offset(), detail: b.format() }
+        }
+        state.parsed_count = state.parsed_count + 1u64
+        staged_bundle_insert(mut staged, move k, move val_str)
+    }
+
+    if !cur.at_end() {
+        fail Error.InvalidJson { at: cur.offset(), detail: "unexpected trailing content after ARB JSON object" }
+    }
+
+    // Validate every `@key` metadata entry corresponds to a resource key in this payload or bundle.
+    let mi = 0u64
+    while mi < staged_meta.len() {
+        let mk = staged_meta[mi].0
+        let in_staged = staged.entries.contains_str(mk)
+        let in_existing = catalog_bundle_contains(c, existing, mk)
+        if !in_staged && !in_existing {
+            fail Error.InvalidJson { at: 0u64, detail: "orphan ARB metadata '@$mk' has no matching resource key" }
+        }
+        mi = mi + 1u64
+    }
+
+    let proj_bundle_entries = if budget.existing_len == 0u64 { staged.entries.len() } else { budget.existing_len + state.new_distinct }
+    check_staged_metadata_budget(c, budget, proj_bundle_entries, locale, meta_keys.view_of())?
+
+    merge_staged_bundle(mut c, locale, move staged)
+    let ci = 0u64
+    while ci < staged_meta.len() {
+        c.set_metadata_for(locale, staged_meta[ci].0, staged_meta[ci].1.clone())
+        ci = ci + 1u64
+    }
+    ()
+}
+
+/// Exports `locale`'s translations and any attached `@key` metadata into deterministic,
+/// sorted-key ARB JSON (UTF-8).
+pub fn Catalog.to_arb(c: Catalog, locale: Locale) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    c.to_arb_into(locale, mut out)
+    (try out.into_str()).ok() ?? "{}"
+}
+
+/// Exports `locale`'s translations and attached `@key` metadata into `out` as deterministic ARB JSON.
+pub fn Catalog.to_arb_into(c: Catalog, locale: Locale, mut out: std.bytes.Bytes) {
+    let keys = c.locale_keys(locale)
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_str("@@locale", locale.to_bcp47())
+    let i = 0u64
+    while i < keys.len() {
+        let k = keys[i]
+        if c.locale_template(locale, k) is .Some(tpl) {
+            w.field_str(k, tpl)
+            let meta_opt: Option<KeyMetadata> = match c.metadata_for(locale, k) {
+                .Some(m) => .Some(m)
+                .None => if locale == c.base_locale { .None } else { c.metadata(k) }
+            }
+            if meta_opt is .Some(meta) {
+                if meta.description.is_some() || meta.context.is_some() || !meta.placeholders.is_empty() {
+                    w.key("@$k")
+                    w.begin_object()
+                    if meta.description is .Some(desc) { w.field_str("description", desc) }
+                    if meta.context is .Some(ctx) { w.field_str("context", ctx) }
+                    if !meta.placeholders.is_empty() {
+                        w.key("placeholders")
+                        w.begin_object()
+                        let pi = 0u64
+                        while pi < meta.placeholders.len() {
+                            let ph = meta.placeholders[pi]
+                            w.key(ph.name)
+                            w.begin_object()
+                            if ph.type_declared { w.field_str("type", ph.value_type.as_str()) }
+                            if ph.format is .Some(fmt) { w.field_str("format", fmt) }
+                            if ph.example is .Some(ex) { w.field_str("example", ex) }
+                            if ph.description is .Some(pd) { w.field_str("description", pd) }
+                            w.end_object()
+                            pi = pi + 1u64
+                        }
+                        w.end_object()
+                    }
+                    w.end_object()
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    w.end_object()
+    out.push_bytes(w.view_of())
+}
+
+priv fn parse_arb_key_metadata(mut cur: std.json.Cursor) -> KeyMetadata fails { Error } {
+    let kind = match (try cur.kind()) {
+        .Ok(k) => k
+        .Err(b) => fail Error.InvalidJson { at: b.offset(), detail: b.format() }
+    }
+    if kind != .Object {
+        fail Error.InvalidJson { at: cur.offset(), detail: "ARB '@key' metadata must be a JSON object" }
+    }
+    let desc: Option<str> = .None
+    let ctx: Option<str> = .None
+    let phs: Vec<PlaceholderSpec> = []
+
+    loop {
+        let next = match (try cur.next_field()) {
+            .Ok(opt) => opt
+            .Err(b) => fail Error.InvalidJson { at: b.offset(), detail: b.format() }
+        }
+        let .Some(field) = next else { break () }
+        let fk = match (try field.key_str()) {
+            .Ok(s) => s
+            .Err(b) => fail Error.InvalidJson { at: b.offset(), detail: b.format() }
+        }
+        let vc = field.value
+        if fk == "description" {
+            let s = match (try vc.as_str()) {
+                .Ok(v) => v
+                .Err(b) => fail Error.InvalidJson { at: b.offset(), detail: b.format() }
+            }
+            desc = .Some(move s)
+        } else if fk == "context" {
+            let s = match (try vc.as_str()) {
+                .Ok(v) => v
+                .Err(b) => fail Error.InvalidJson { at: b.offset(), detail: b.format() }
+            }
+            ctx = .Some(move s)
+        } else if fk == "placeholders" {
+            parse_arb_placeholders_object(mut vc, mut phs)?
+        } else {
+            match (try vc.skip_value()) {
+                .Ok(_) => ()
+                .Err(b) => fail Error.InvalidJson { at: b.offset(), detail: b.format() }
+            }
+        }
+    }
+    KeyMetadata { description: desc, context: ctx, plural_source: .None, placeholders: move phs }
+}
+
+priv fn parse_arb_placeholders_object(
+    mut cur: std.json.Cursor,
+    mut out: Vec<PlaceholderSpec>,
+) -> () fails { Error } {
+    let kind = match (try cur.kind()) {
+        .Ok(k) => k
+        .Err(b) => fail Error.InvalidJson { at: b.offset(), detail: b.format() }
+    }
+    if kind != .Object {
+        fail Error.InvalidJson { at: cur.offset(), detail: "ARB 'placeholders' field must be a JSON object" }
+    }
+    loop {
+        let next = match (try cur.next_field()) {
+            .Ok(opt) => opt
+            .Err(b) => fail Error.InvalidJson { at: b.offset(), detail: b.format() }
+        }
+        let .Some(field) = next else { break () }
+        let ph_name = match (try field.key_str()) {
+            .Ok(s) => s
+            .Err(b) => fail Error.InvalidJson { at: b.offset(), detail: b.format() }
+        }
+        if ph_name.is_empty() || ph_name.len() > 64u64 {
+            fail Error.InvalidJson { at: field.value.offset(), detail: "invalid ARB placeholder name" }
+        }
+        if out.len() >= MAX_ARB_PLACEHOLDERS_PER_KEY {
+            fail Error.InvalidJson { at: field.value.offset(), detail: "ARB placeholder count per key exceeded" }
+        }
+        let vc = field.value
+        let vkind = match (try vc.kind()) {
+            .Ok(k) => k
+            .Err(b) => fail Error.InvalidJson { at: b.offset(), detail: b.format() }
+        }
+        if vkind != .Object {
+            fail Error.InvalidJson { at: vc.offset(), detail: "ARB placeholder specification must be a JSON object" }
+        }
+        let vtype: PlaceholderType = .Text
+        let type_declared = false
+        let fmt: Option<str> = .None
+        let ex: Option<str> = .None
+        let desc: Option<str> = .None
+        loop {
+            let pnext = match (try vc.next_field()) {
+                .Ok(opt) => opt
+                .Err(b) => fail Error.InvalidJson { at: b.offset(), detail: b.format() }
+            }
+            let .Some(pf) = pnext else { break () }
+            let pk = match (try pf.key_str()) {
+                .Ok(s) => s
+                .Err(b) => fail Error.InvalidJson { at: b.offset(), detail: b.format() }
+            }
+            let pvc = pf.value
+            if pk == "type" {
+                let ts = match (try pvc.as_str()) {
+                    .Ok(s) => s
+                    .Err(b) => fail Error.InvalidJson { at: b.offset(), detail: b.format() }
+                }
+                let .Some(parsed) = PlaceholderType.parse(ts) else {
+                    fail Error.InvalidJson { at: pvc.offset(), detail: "unsupported ARB placeholder type '$ts'" }
+                }
+                vtype = parsed
+                type_declared = true
+            } else if pk == "format" {
+                let fs = match (try pvc.as_str()) {
+                    .Ok(s) => s
+                    .Err(b) => fail Error.InvalidJson { at: b.offset(), detail: b.format() }
+                }
+                fmt = .Some(move fs)
+            } else if pk == "example" {
+                let es = match (try pvc.as_str()) {
+                    .Ok(s) => s
+                    .Err(b) => fail Error.InvalidJson { at: b.offset(), detail: b.format() }
+                }
+                ex = .Some(move es)
+            } else if pk == "description" {
+                let ds = match (try pvc.as_str()) {
+                    .Ok(s) => s
+                    .Err(b) => fail Error.InvalidJson { at: b.offset(), detail: b.format() }
+                }
+                desc = .Some(move ds)
+            } else {
+                match (try pvc.skip_value()) {
+                    .Ok(_) => ()
+                    .Err(b) => fail Error.InvalidJson { at: b.offset(), detail: b.format() }
+                }
+            }
+        }
+        out.push(PlaceholderSpec {
+            name: move ph_name
+            value_type: vtype
+            format: fmt
+            example: ex
+            description: desc
+            type_declared
+        })
+    }
+    ()
+}

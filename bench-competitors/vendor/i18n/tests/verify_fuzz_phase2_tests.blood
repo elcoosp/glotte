@@ -1,0 +1,462 @@
+/// Phase 2 `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` zero-allocation guards
+/// for inline `Locale`, `*_into` writers, `CompiledMessage`, `CompiledCatalog`, and
+/// zero-clone `Translator`, plus `@tag("fuzz")` VM tape targets for BCP 47 `-u-`
+/// extensions and compiled IR differential parity.
+namespace i18n
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation `@budget` Guards (Phase 2 Hot Paths)
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_locale_parse_and_write(tag: str, mut buf: std.bytes.Bytes) -> bool {
+    match (try Locale.parse(tag)) {
+        .Ok(loc) => {
+            buf.clear()
+            loc.to_bcp47_into(mut buf)
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_datetime_and_relative_into(
+    loc: Locale,
+    date: std.time.Date,
+    time: std.time.TimeOfDay,
+    mut buf: std.bytes.Bytes,
+) -> u64 {
+    let total = 0u64
+    buf.clear()
+    format_date_into(loc, date, .Full, mut buf)
+    total = total + buf.len()
+
+    buf.clear()
+    format_time_into(loc, time, .Short, .Auto, mut buf)
+    total = total + buf.len()
+
+    buf.clear()
+    format_datetime_into(loc, std.time.DateTime { date, time }, .Medium, .Short, mut buf)
+    total = total + buf.len()
+
+    buf.clear()
+    format_relative_time_into(loc, -3i64, .Day, mut buf)
+    total = total + buf.len()
+
+    buf.clear()
+    format_relative_time_with_into(loc, -1i64, .Month, .Auto, mut buf)
+    total = total + buf.len()
+
+    buf.clear()
+    format_relative_seconds_into(loc, -120i64, mut buf)
+    total = total + buf.len()
+    total
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_list_bytes_and_number_into(
+    loc: Locale,
+    items: [str],
+    d: decimal.Decimal,
+    pct: decimal.Decimal,
+    mut buf: std.bytes.Bytes,
+) -> u64 {
+    let total = 0u64
+    buf.clear()
+    format_list_into(loc, items, .Conjunction, mut buf)
+    total = total + buf.len()
+
+    buf.clear()
+    format_bytes_into(loc, 12_400_000u64, mut buf)
+    total = total + buf.len()
+
+    buf.clear()
+    format_bytes_auto_into(loc, 12_400_000u64, .Binary, mut buf)
+    total = total + buf.len()
+
+    buf.clear()
+    format_bytes_with_into(loc, 1_536u64, .Binary, 2u8, mut buf)
+    total = total + buf.len()
+
+    buf.clear()
+    format_compact_decimal_into(loc, d, mut buf)
+    total = total + buf.len()
+
+    buf.clear()
+    format_percent_decimal_into(loc, pct, 1u8, mut buf)
+    total = total + buf.len()
+
+    buf.clear()
+    format_percent_decimal_range_into(loc, pct, 0u8, 2u8, mut buf)
+    total = total + buf.len()
+    total
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_compiled_message_into(
+    loc: Locale,
+    msg_icu: CompiledMessage,
+    msg_mf2: CompiledMessage,
+    args: [ArgEntry],
+    mut buf: std.bytes.Bytes,
+) -> u64 {
+    let total = 0u64
+    buf.clear()
+    msg_icu.format_into(loc, args, mut buf)
+    total = total + buf.len()
+
+    buf.clear()
+    msg_icu.format_html_into(loc, args, mut buf)
+    total = total + buf.len()
+
+    buf.clear()
+    msg_mf2.format_into(loc, args, mut buf)
+    total = total + buf.len()
+
+    buf.clear()
+    msg_mf2.format_html_into(loc, args, mut buf)
+    total = total + buf.len()
+    total
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_compiled_catalog_and_translator_into(
+    cat: CompiledCatalog,
+    loc_reg: Locale,
+    loc_fallback: Locale,
+    args: [ArgEntry],
+    date: std.time.Date,
+    time: std.time.TimeOfDay,
+    items: [str],
+    mut buf: std.bytes.Bytes,
+) -> u64 {
+    let total = 0u64
+    buf.clear()
+    if (try cat.format_into(loc_reg, "save", args, mut buf)).is_ok() {
+        total = total + buf.len()
+    }
+    buf.clear()
+    if (try cat.format_html_into(loc_reg, "save", args, mut buf)).is_ok() {
+        total = total + buf.len()
+    }
+    buf.clear()
+    if (try cat.format_into(loc_fallback, "save", args, mut buf)).is_ok() {
+        total = total + buf.len()
+    }
+    buf.clear()
+    if (try cat.format_html_into(loc_fallback, "save", args, mut buf)).is_ok() {
+        total = total + buf.len()
+    }
+
+    let tr = Translator.from_compiled(loc_fallback, cat)
+    buf.clear()
+    if (try tr.t_into("save", args, mut buf)).is_ok() {
+        total = total + buf.len()
+    }
+    buf.clear()
+    if (try tr.html_into("save", args, mut buf)).is_ok() {
+        total = total + buf.len()
+    }
+    buf.clear()
+    tr.date_into(date, .Medium, mut buf)
+    total = total + buf.len()
+    buf.clear()
+    tr.time_into(time, .Short, .Auto, mut buf)
+    total = total + buf.len()
+    buf.clear()
+    tr.datetime_into(std.time.DateTime { date, time }, .Medium, .Short, mut buf)
+    total = total + buf.len()
+    buf.clear()
+    tr.relative_into(-2i64, .Day, .Auto, mut buf)
+    total = total + buf.len()
+    buf.clear()
+    tr.list_into(items, .Conjunction, mut buf)
+    total = total + buf.len()
+    buf.clear()
+    tr.bytes_into(4_096u64, mut buf)
+    total = total + buf.len()
+    total
+}
+
+test "Phase 2 inline Locale, *_into writers, CompiledMessage, CompiledCatalog, and Translator run with zero heap allocs" {
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+
+    assert budget_locale_parse_and_write("en-US-u-ca-gregory-hc-h23-nu-latn", mut buf)
+    assert (try buf.to_str()).ok() == .Some("en-US-u-ca-gregory-hc-h23-nu-latn")
+    assert budget_locale_parse_and_write("zh-Hant-TW-u-ca-islamic-umalqura-ms-metric", mut buf)
+    assert (try buf.to_str()).ok() == .Some("zh-Hant-TW-u-ca-islamic-umalqura-ms-metric")
+
+    let loc_hc = Locale.parse("en-US-u-hc-h23")?
+    let loc_de = Locale.parse("de-DE")?
+    let loc_ru = Locale.parse("ru-RU")?
+    let loc_fa = Locale.parse("fa-IR")?
+    let loc_ch = Locale.parse("de-CH")?
+    let date = std.time.Date { year: 2026i32, month: 4u8, day: 18u8 }
+    let time = std.time.TimeOfDay { hour: 15u8, minute: 7u8, second: 9u8, nano: 0u32 }
+    assert budget_datetime_and_relative_into(loc_hc, date, time, mut buf) > 0u64
+    assert budget_datetime_and_relative_into(loc_de, date, time, mut buf) > 0u64
+    assert budget_datetime_and_relative_into(loc_ru, date, time, mut buf) > 0u64
+
+    let items = ["Alpha", "Beta", "Gamma"]
+    let d1 = decimal.Decimal.parse("1250000")?
+    let pct = decimal.Decimal.parse("78.5")?
+    assert budget_list_bytes_and_number_into(loc_de, items, d1, pct, mut buf) > 0u64
+    assert budget_list_bytes_and_number_into(loc_fa, items, d1, pct, mut buf) > 0u64
+
+    let msg_icu = CompiledMessage.compile(
+        "Saved {count, plural, =0 {no items} one {# item} other {# items}} for {name}."
+    )?
+    let msg_mf2 = CompiledMessage.compile(r#".input {$count :number}
+.match $count
+0 {{No files}}
+one {{Saved {#bold}{$count} file{/bold}}}
+* {{Saved {#bold}{$count} files{/bold} ({$size :bytes})}}"#)?
+    let msg_pct_sel = CompiledMessage.compile(r#".input {$pct :percent minFractionDigits=1}
+.match $pct
+one {{1% ({$pct})}}
+* {{Many ({$pct})}}"#)?
+    let args = [
+        arg_str("name", "Ada"),
+        arg_i64("count", 4200i64),
+        arg_u64("size", 12_400_000u64),
+        arg_decimal("pct", pct),
+    ]
+    assert budget_compiled_message_into(loc_hc, msg_icu, msg_mf2, args, mut buf) > 0u64
+    assert budget_compiled_message_into(loc_ch, msg_icu, msg_mf2, args, mut buf) > 0u64
+    assert budget_compiled_message_into(loc_ch, msg_pct_sel, msg_mf2, args, mut buf) > 0u64
+
+    let en = Locale.parse("en-US")?
+    let es = Locale.parse("es")?
+    let es_mx = Locale.parse("es-MX-u-hc-h23")?
+    let raw_cat = Catalog.new(en)
+    raw_cat.add_locale(en, [("save", r#".input {$count :number}
+.match $count
+one {{Saved {#bold}{$count} file{/bold}}}
+* {{Saved {#bold}{$count} files{/bold} ({$size :bytes})}}"#)])
+    raw_cat.add_locale(es, [("save", r#".input {$count :number}
+.match $count
+one {{Guardado {#bold}{$count} archivo{/bold}}}
+* {{Guardados {#bold}{$count} archivos{/bold} ({$size :bytes})}}"#)])
+    let compiled = raw_cat.compile()?
+    assert budget_compiled_catalog_and_translator_into(
+        compiled, en, es_mx, args, date, time, items, mut buf
+    ) > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Coverage-Guided VM Fuzz Targets (`@tag("fuzz")`)
+// ---------------------------------------------------------------------------
+
+@tag("fuzz")
+test "fuzz BCP 47 -u- Unicode extensions roundtrip and hour cycle never trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let bases = ["en", "en-US", "de-DE", "zh-Hant-TW", "ar-EG", "ja-JP", "sr-Latn-RS", "fr-FR"]
+    let keys = ["ca", "co", "hc", "ms", "nu", "kf", "zz"]
+    let vals = [
+        "h11", "h12", "h23", "h24", "gregory", "islamic-umalqura", "buddhist",
+        "latn", "arab", "deva", "metric", "uksystem", "ussystem", "phonebk", "search",
+    ]
+
+    let tag = if t.pick(2u64) == 0u64 {
+        let b = std.text.Builder.with_capacity(64u64)
+        b.push_str(bases[t.pick(bases.len())])
+        b.push_str("-u")
+        let n_pairs = t.uint_span(0u64, 5u64)
+        let i = 0u64
+        while i < n_pairs {
+            b.push_byte(45u8)
+            b.push_str(keys[t.pick(keys.len())])
+            if t.pick(4u64) != 0u64 {
+                b.push_byte(45u8)
+                b.push_str(vals[t.pick(vals.len())])
+            }
+            i = i + 1u64
+        }
+        b.finish()
+    } else {
+        let alpha: [u8] = [
+            45u8, 95u8, 48u8, 49u8, 50u8, 51u8, 52u8, 97u8, 99u8, 101u8, 104u8,
+            105u8, 108u8, 109u8, 110u8, 111u8, 115u8, 116u8, 117u8, 120u8, 122u8,
+        ]
+        draw_fuzz_utf8_str(mut t, 140u64, alpha)
+    }
+
+    let tod = std.time.TimeOfDay { hour: 15u8, minute: 4u8, second: 5u8, nano: 0u32 }
+    match (try Locale.parse(tag)) {
+        .Ok(loc) => {
+            let bcp = loc.to_bcp47()
+            assert (try Locale.parse(bcp)).ok() == .Some(loc.clone())
+            let buf = std.bytes.Bytes.with_capacity(64u64)
+            loc.to_bcp47_into(mut buf)
+            assert (try buf.to_str()).ok() == .Some(bcp)
+            let chain = loc.fallback_chain()
+            assert chain.first() == loc
+            assert loc.without_extensions().extensions.is_empty()
+            let formatted = format_time(loc, tod, .Short, .Auto)
+            assert !formatted.is_empty()
+        }
+        .Err(e) => {
+            assert (tag.len() > MAX_LOCALE_TAG_LEN) == (e is .InputTooLong { .. })
+        }
+    }
+}
+
+@tag("fuzz")
+test "fuzz CompiledMessage and CompiledCatalog match interpreted formatters and block XSS" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let structured_tpls = [
+        r#"{$n :number minFractionDigits=1 minimumFractionDigits=3}"#,
+        r#"{$n :currency code=EUR currency=JPY}"#,
+        r#"{$c :bytes minimumFractionDigits=2}"#,
+        r#".local $x = {$n :number} .local $y = {$x} .match $y 2 {{two: {$y}}} one {{one}} * {{{#bold}{$y}{/bold}}}"#,
+        r#".input {$n :number} .match $n 0 {{zero}} one {{{#link href=$u target=_blank}{$a}{/link}}} * {{{$n} {#script}{$a}{/script}}}"#,
+        r#"{n, plural, =0 {none} one {# item for {a}} other {# items for {a}}}"#,
+    ]
+    let tpl = if t.pick(3u64) == 0u64 {
+        structured_tpls[t.pick(structured_tpls.len())].clone()
+    } else {
+        let alpha: [u8] = [
+            46u8, 36u8, 58u8, 35u8, 47u8, 123u8, 125u8, 124u8, 61u8, 42u8, 92u8,
+            44u8, 32u8, 10u8, 60u8, 62u8, 34u8, 48u8, 49u8, 97u8, 98u8, 99u8,
+            101u8, 105u8, 108u8, 109u8, 110u8, 111u8, 112u8, 114u8, 115u8, 116u8, 117u8,
+        ]
+        draw_fuzz_utf8_str(mut t, 140u64, alpha)
+    }
+    let locs = [fuzz_loc("en-US"), fuzz_loc("de-CH"), fuzz_loc("it-CH"), fuzz_loc("ar")]
+    let loc = locs[t.pick(locs.len())]
+    let args = [
+        arg_str("a", "<script>alert(1)</script>"),
+        arg_str("u", "javascript:alert(1)"),
+        arg_i64("n", t.int_span(-5i64, 15000i64)),
+        arg_u64("c", t.uint_span(0u64, 20000u64)),
+    ]
+
+    let plain_res = try format_message(loc, tpl, args)
+    let html_res = try format_message_html(loc, tpl, args)
+    match (try CompiledMessage.compile(tpl)) {
+        .Ok(cm) => {
+            assert plain_res.is_ok()
+            assert html_res.is_ok()
+            let want_plain = plain_res.ok() ?? ""
+            assert cm.format(loc, args) == want_plain
+            let buf = std.bytes.Bytes.with_capacity(64u64)
+            cm.format_into(loc, args, mut buf)
+            assert (try buf.to_str()).ok() == .Some(want_plain.clone())
+
+            let compiled_html = cm.format_html(loc, args)
+            let s = compiled_html.as_str()
+            assert !s.contains("<script") && !s.contains("javascript:") && !s.contains("onerror=") && !s.contains("onclick=")
+            if html_res.ok() is .Some(want_html) {
+                assert s == want_html.as_str()
+            }
+            buf.clear()
+            cm.format_html_into(loc, args, mut buf)
+            assert (try buf.to_str()).ok() == .Some(s.to_owned())
+
+            // Differential fallback parity across registered + unregistered locales with variants & -u- extensions.
+            let base_loc = fuzz_loc("pt")
+            let cat = Catalog.new(base_loc)
+            cat.add_locale(base_loc, [("k", tpl.clone())])
+            cat.add_locale(fuzz_loc("pt-BR"), [("other", tpl.clone())])
+            cat.add_locale(fuzz_loc("zh-Hant-TW-1996"), [("k", tpl.clone())])
+            cat.add_locale(fuzz_loc("sr-Cyrl"), [("k", tpl)])
+            let cc = (try cat.compile()).ok()
+            assert cc.is_some()
+            if cc is .Some(compiled_cat) {
+                let q_tags = ["pt", "de-AT", "zh-Hant-1996", "sr-Cyrl-ME-ekavsk-u-hc-h23", "sr-Latn-RS"]
+                let q = fuzz_loc(q_tags[t.pick(q_tags.len())])
+                assert (try compiled_cat.format(q, "k", args)).ok() == (try cat.format(q, "k", args)).ok()
+                assert (try compiled_cat.format(q, "other", args)).ok() == (try cat.format(q, "other", args)).ok()
+            }
+        }
+        .Err(_) => {
+            assert plain_res.is_err() || (try validate_template(tpl)).is_err()
+        }
+    }
+}
+
+@tag("fuzz")
+test "fuzz pseudolocalize and pseudolocalize_parts preserve markup and emit zero term hazards" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let alpha: [u8] = [
+        32u8, 48u8, 49u8, 60u8, 62u8, 47u8, 92u8, 123u8, 125u8, 36u8, 97u8, 98u8,
+        99u8, 101u8, 105u8, 110u8, 111u8, 115u8, 116u8, 65u8, 69u8, 90u8,
+    ]
+    let sample = draw_fuzz_utf8_str(mut t, 96u64, alpha)
+    let mode = if t.pick(2u64) == 0u64 { PseudoMode.EnXa } else { PseudoMode.ArXb }
+    let out = pseudolocalize(mode, sample)
+    assert out.starts_with("[!! ") && out.ends_with(" !!]")
+    let out_bytes: [u8] = out
+    let bi = 0u64
+    while bi < out_bytes.len() {
+        assert std.text.term_hazard_at(out_bytes, bi).is_none()
+        bi = bi + 1u64
+    }
+
+    let parts = [
+        MessagePart.Text(sample.clone()),
+        MessagePart.OpenTag { name: "bold", attrs: [] },
+        MessagePart.Text("Save {n}"),
+        MessagePart.CloseTag { name: "bold" },
+        MessagePart.OpenTag { name: "script", attrs: [] },
+        MessagePart.Text("<xss>"),
+        MessagePart.CloseTag { name: "script" },
+        MessagePart.OpenTag { name: "link", attrs: [TagAttr { name: "href", value: "javascript:alert(1)" }] },
+        MessagePart.Text("click"),
+        MessagePart.CloseTag { name: "link" },
+    ]
+    let p_out = pseudolocalize_parts(mode, parts)
+    if mode == .EnXa {
+        assert parts_to_plain_text(p_out.view_of()) == pseudolocalize(.EnXa, parts_to_plain_text(parts))
+    }
+    let rendered = parts_to_html(p_out.view_of()).as_str().to_owned()
+    assert !rendered.contains("<script") && !rendered.contains("javascript:")
+}
+
+@tag("fuzz")
+test "fuzz CatalogAudit v2 checks and JSON/SARIF serialization always produce valid JSON" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let tpls = [
+        r#"Save {#bold}{$n :number}{/bold}"#,
+        r#"Save {#italic}{$n :number}{/italic}"#,
+        r#"{#script}alert(1){/script}"#,
+        "Hello \u{202E} {$$n}",
+        "Escape \u{001B}[31mred",
+        r#"{$n, plural, one {# item} other {# items}}"#,
+        "Expanded text with extra length to trigger optional expansion limit check",
+        "{unclosed",
+    ]
+    let base_tpl = tpls[t.pick(tpls.len())].clone()
+    let target_tpl = tpls[t.pick(tpls.len())].clone()
+    let en = fuzz_loc("en")
+    let pl = fuzz_loc("pl")
+    let cat = Catalog.new(en)
+    cat.add_locale(en, [("k", base_tpl)])
+    cat.add_locale(pl, [("k", target_tpl)])
+
+    let lim: Option<u64> = if t.pick(2u64) == 0u64 { .None } else { .Some(1500u64) }
+    let audit = CatalogAudit.new(AuditOptions {
+        check_plural_branches: true
+        max_expansion_permille: lim
+        ..AuditOptions.default()
+    })
+    let report = audit.verify(cat)
+    assert report.checked_locales == 2u64
+
+    let json_s = report.to_json()
+    let jb: [u8] = json_s
+    let jcur = std.json.Cursor.new(jb)
+    assert jcur.kind()? == .Object
+    assert jcur.field("clean")?.as_bool()? == report.is_clean()
+    assert jcur.field("issue_count")?.as_u64()? == report.issues.len()
+
+    let sarif_s = report.to_sarif()
+    let sb: [u8] = sarif_s
+    let scur = std.json.Cursor.new(sb)
+    assert scur.kind()? == .Object
+    assert scur.field("version")?.as_str()? == "2.1.0"
+    let run0 = scur.field("runs")?.index(0u64)?
+    let results = run0.field("results")?
+    assert results.kind()? == .Array
+}

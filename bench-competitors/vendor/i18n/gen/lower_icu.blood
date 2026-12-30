@@ -1,0 +1,267 @@
+/// Direct zero-boxing ICU1 message template lowering for `i18n.gen` (`{var}`,
+/// `{var, number[, integer|percent|compact]}`, `{var, currency, CODE}`,
+/// `{var, bytes[, binary|decimal]}`, and 1-level `{var, plural, ...}`).
+namespace i18n.gen
+
+priv fn try_lower_simple_icu_into(
+    tpl: str,
+    params: [GenParam],
+    as_html: bool,
+    indent: str,
+    pound_param: Option<GenParam>,
+    mut out: std.text.Builder,
+) -> bool {
+    let staged = std.text.Builder.with_capacity(tpl.len() * 2u64 + 64u64)
+    let raw: [u8] = tpl
+    let n = raw.len()
+    let i = 0u64
+    let lit_start = 0u64
+
+    while i < n {
+        let b = raw[i]
+        if b == 92u8 { return false }
+        if b == 35u8 && pound_param.is_some() {
+            if i > lit_start {
+                let piece = if as_html { escape_static_html(tpl[lit_start..i]) } else { tpl[lit_start..i].clone() }
+                staged.push_str(indent)
+                staged.push_str("out.push_str(")
+                push_blood_str_literal(piece, mut staged)
+                staged.push_str(")\n")
+            }
+            if pound_param is .Some(pp) {
+                if !emit_param_format_into(pp, as_html, false, indent, mut staged) { return false }
+            }
+            i = i + 1u64
+            lit_start = i
+            continue
+        }
+        if b == 125u8 { return false }
+        if b == 123u8 {
+            if i + 1u64 < n && raw[i + 1u64] == 123u8 { return false }
+            if i > lit_start {
+                let piece = if as_html { escape_static_html(tpl[lit_start..i]) } else { tpl[lit_start..i].clone() }
+                staged.push_str(indent)
+                staged.push_str("out.push_str(")
+                push_blood_str_literal(piece, mut staged)
+                staged.push_str(")\n")
+            }
+            let close = find_balanced_brace(raw, i, n)
+            if close >= n { return false }
+            let inner = tpl[(i + 1u64)..close].trim()
+            if !lower_icu_expr(inner, params, as_html, indent, pound_param.is_some(), mut staged) {
+                return false
+            }
+            i = close + 1u64
+            lit_start = i
+            continue
+        }
+        i = i + 1u64
+    }
+    if n > lit_start {
+        let piece = if as_html { escape_static_html(tpl[lit_start..n]) } else { tpl[lit_start..n].clone() }
+        staged.push_str(indent)
+        staged.push_str("out.push_str(")
+        push_blood_str_literal(piece, mut staged)
+        staged.push_str(")\n")
+    }
+    out.push_str(staged.finish())
+    true
+}
+
+priv fn lower_icu_number_style(
+    p: GenParam,
+    style: str,
+    as_html: bool,
+    indent: str,
+    mut out: std.text.Builder,
+) -> bool {
+    let f = p.field_ident
+    let low = std.text.ascii_lower_str(style)
+    if low == "integer" {
+        match p.value_type {
+            .Int => { emit_html_guarded_stmt("i18n.format_i64_into(loc, args.$f, mut out)", as_html, indent, mut out); return true }
+            .UInt => { emit_html_guarded_stmt("i18n.format_u64_into(loc, args.$f, mut out)", as_html, indent, mut out); return true }
+            .Decimal => { emit_html_guarded_stmt("i18n.format_decimal_into(loc, args.$f, i18n.NumberOptions.fixed(0u8), mut out)", as_html, indent, mut out); return true }
+            _ => return false
+        }
+    }
+    if low == "percent" {
+        match p.value_type {
+            .Int => { emit_html_guarded_stmt("i18n.format_percent_i64_into(loc, args.$f, mut out)", as_html, indent, mut out); return true }
+            .Decimal => { emit_html_guarded_stmt("i18n.format_percent_decimal_into(loc, args.$f, args.$f.scale(), mut out)", as_html, indent, mut out); return true }
+            _ => return false
+        }
+    }
+    if low == "compact" {
+        match p.value_type {
+            .Int => { emit_html_guarded_stmt("i18n.format_compact_into(loc, args.$f, mut out)", as_html, indent, mut out); return true }
+            .Decimal => { emit_html_guarded_stmt("i18n.format_compact_decimal_into(loc, args.$f, mut out)", as_html, indent, mut out); return true }
+            _ => return false
+        }
+    }
+    false
+}
+
+priv fn lower_icu_expr(
+    inner: str,
+    params: [GenParam],
+    as_html: bool,
+    indent: str,
+    in_branch: bool,
+    mut out: std.text.Builder,
+) -> bool {
+    if !inner.contains(",") {
+        let .Some(p) = find_param(params, inner) else { return false }
+        return emit_param_format_into(p, as_html, false, indent, mut out)
+    }
+    let ib: [u8] = inner
+    let c1 = find_byte(ib, 0u64, ib.len(), 44u8)
+    if c1 >= ib.len() { return false }
+    let vname = inner[0u64..c1].trim()
+    let .Some(p) = find_param(params, vname) else { return false }
+    let rest = inner[(c1 + 1u64)..ib.len()].trim()
+    let f = p.field_ident
+
+    if rest == "number" {
+        return emit_param_format_into(p, as_html, false, indent, mut out)
+    }
+    if rest.starts_with("number") {
+        let rb: [u8] = rest
+        let c2 = find_byte(rb, 6u64, rb.len(), 44u8)
+        if c2 < rb.len() {
+            return lower_icu_number_style(p, rest[(c2 + 1u64)..rb.len()].trim(), as_html, indent, mut out)
+        }
+        return false
+    }
+    if rest.starts_with("currency") && p.value_type == .Decimal {
+        let rb: [u8] = rest
+        let c2 = find_byte(rb, 8u64, rb.len(), 44u8)
+        if c2 < rb.len() {
+            let code_s = rest[(c2 + 1u64)..rb.len()].trim()
+            if (try i18n.CurrencyCode.parse(code_s)).ok() is .Some(cc) {
+                let iso = cc.as_str()
+                emit_html_guarded_stmt(
+                    "i18n.format_currency_into(loc, args.$f, .$iso, i18n.CurrencyOptions.default(), mut out)",
+                    as_html, indent, mut out,
+                )
+                return true
+            }
+        }
+        return false
+    }
+    if rest.starts_with("bytes") && p.value_type == .UInt {
+        let rb: [u8] = rest
+        let c2 = find_byte(rb, 5u64, rb.len(), 44u8)
+        let base_lit = if c2 >= rb.len() {
+            ".Decimal"
+        } else {
+            let s = std.text.ascii_lower_str(rest[(c2 + 1u64)..rb.len()].trim())
+            if s == "binary" { ".Binary" } else if s == "decimal" { ".Decimal" } else { return false }
+        }
+        emit_html_guarded_stmt("i18n.format_bytes_auto_into(loc, args.$f, $base_lit, mut out)", as_html, indent, mut out)
+        return true
+    }
+    if in_branch || !rest.starts_with("plural") || p.value_type != .Int { return false }
+    let rb: [u8] = rest
+    let c2 = find_byte(rb, 6u64, rb.len(), 44u8)
+    if c2 >= rb.len() { return false }
+    let body = rest[(c2 + 1u64)..rb.len()]
+    lower_icu_plural_branches(p, body, params, as_html, indent, mut out)
+}
+
+priv fn lower_icu_plural_branches(
+    sel: GenParam,
+    body: str,
+    params: [GenParam],
+    as_html: bool,
+    indent: str,
+    mut out: std.text.Builder,
+) -> bool {
+    let raw: [u8] = body
+    let n = raw.len()
+    let pos = 0u64
+    let exacts: Vec<(i64, str)> = []
+    let cats: Vec<(str, str)> = []
+    let other_body: Option<str> = .None
+
+    while pos < n {
+        while pos < n && is_space(raw[pos]) { pos = pos + 1u64 }
+        if pos >= n { break }
+        let ks = pos
+        while pos < n && !is_space(raw[pos]) && raw[pos] != 123u8 { pos = pos + 1u64 }
+        let key = body[ks..pos].clone()
+        while pos < n && is_space(raw[pos]) { pos = pos + 1u64 }
+        if pos >= n || raw[pos] != 123u8 { return false }
+        let close = find_balanced_brace(raw, pos, n)
+        if close >= n { return false }
+        let btext = body[(pos + 1u64)..close].clone()
+        if key == "other" {
+            other_body = .Some(move btext)
+        } else if key.starts_with("=") {
+            let parsed_ev: Option<i64> = try std.text.parse_i64(key[1u64..key.len()])
+            let .Some(ev) = parsed_ev else { return false }
+            exacts.push((ev, move btext))
+        } else if key == "zero" || key == "one" || key == "two" || key == "few" || key == "many" {
+            cats.push((move key, move btext))
+        } else {
+            return false
+        }
+        pos = close + 1u64
+    }
+    let .Some(ob) = other_body else { return false }
+
+    let ind2 = "$indent    "
+    let ind3 = "$indent        "
+    let match_indent = if exacts.is_empty() { indent } else { ind2 }
+    let arm_indent = if exacts.is_empty() { ind2 } else { ind3 }
+
+    let ei = 0u64
+    while ei < exacts.len() {
+        out.push_str(indent)
+        out.push_str(if ei == 0u64 { "if " } else { "} else if " })
+        out.push_str("args.${sel.field_ident} == ${exacts[ei].0}i64 {\n")
+        if !try_lower_simple_icu_into(exacts[ei].1, params, as_html, ind2, .Some(sel.clone()), mut out) {
+            return false
+        }
+        ei = ei + 1u64
+    }
+    if !exacts.is_empty() {
+        out.push_str(indent)
+        out.push_str("} else {\n")
+    }
+    out.push_str(match_indent)
+    out.push_str("match i18n.plural_cardinal_i64(loc, args.${sel.field_ident}) {\n")
+    let ci = 0u64
+    while ci < cats.len() {
+        let variant = match cats[ci].0 {
+            "zero" => ".Zero"
+            "one" => ".One"
+            "two" => ".Two"
+            "few" => ".Few"
+            "many" => ".Many"
+            _ => return false
+        }
+        out.push_str(arm_indent)
+        out.push_str("$variant => {\n")
+        if !try_lower_simple_icu_into(cats[ci].1, params, as_html, "$arm_indent    ", .Some(sel.clone()), mut out) {
+            return false
+        }
+        out.push_str(arm_indent)
+        out.push_str("}\n")
+        ci = ci + 1u64
+    }
+    out.push_str(arm_indent)
+    out.push_str("_ => {\n")
+    if !try_lower_simple_icu_into(ob, params, as_html, "$arm_indent    ", .Some(sel.clone()), mut out) {
+        return false
+    }
+    out.push_str(arm_indent)
+    out.push_str("}\n")
+    out.push_str(match_indent)
+    out.push_str("}\n")
+    if !exacts.is_empty() {
+        out.push_str(indent)
+        out.push_str("}\n")
+    }
+    true
+}

@@ -1,0 +1,244 @@
+/// Pure-Blood zero-copy Unicode 18.0.0 UAX #29 sentence boundary segmenter (`SentenceSegmenter`)
+/// with optional CLDR 48.2 locale abbreviation suppressions (`Mr.`, `Dr.`, `e.g.`, `z.B.`, `M.`),
+/// returning `(start, end)` UTF-8 byte spans with zero heap allocations.
+namespace i18n
+
+priv const SB_CR: u8 = 1u8
+priv const SB_LF: u8 = 2u8
+priv const SB_EXT: u8 = 3u8
+priv const SB_SEP: u8 = 4u8
+priv const SB_FMT: u8 = 5u8
+priv const SB_SP: u8 = 6u8
+priv const SB_LOW: u8 = 7u8
+priv const SB_UP: u8 = 8u8
+priv const SB_OL: u8 = 9u8
+priv const SB_NUM: u8 = 10u8
+priv const SB_AT: u8 = 11u8
+priv const SB_SC: u8 = 12u8
+priv const SB_ST: u8 = 13u8
+priv const SB_CL: u8 = 14u8
+
+/// Configuration options for `SentenceSegmenter.with_options`.
+@derive(Copy, Eq, Show)
+pub struct SentenceOptions {
+    /// Whether to suppress false sentence breaks after CLDR locale abbreviations (`Mr.`, `Dr.`, `e.g.`).
+    pub suppress_abbreviations: bool = true
+}
+
+/// Returns the default `SentenceOptions` (`suppress_abbreviations: true`).
+pub fn SentenceOptions.default() -> SentenceOptions {
+    SentenceOptions {}
+}
+
+/// Zero-copy Unicode 18.0.0 UAX #29 sentence segmenter yielding `(start, end)` UTF-8 byte spans.
+@derive(Copy)
+pub struct SentenceSegmenter {
+    priv text: view str
+    priv pos: u64
+    priv sup_lang: Option<Language>
+    priv sb8_from: u64
+    priv sb8_to: u64
+    priv sb8_lower: bool
+}
+
+/// Creates a strict UAX #29 `SentenceSegmenter` with no locale abbreviation suppressions.
+pub fn SentenceSegmenter.new(text: view str) -> SentenceSegmenter {
+    SentenceSegmenter { text, pos: 0u64, sup_lang: .None, sb8_from: 0u64, sb8_to: 0u64, sb8_lower: false }
+}
+
+/// Creates a locale-aware UAX #29 `SentenceSegmenter` applying CLDR 48.2 abbreviation suppressions
+/// (`en`, `de`, `fr`, `es`, `it`, `pt`, `ru`) to avoid splitting after honorifics and abbreviations.
+pub fn SentenceSegmenter.for_locale(locale: Locale, text: view str) -> SentenceSegmenter {
+    SentenceSegmenter { text, pos: 0u64, sup_lang: .Some(locale.language), sb8_from: 0u64, sb8_to: 0u64, sb8_lower: false }
+}
+
+/// Creates a `SentenceSegmenter` for `locale` using explicit `options`.
+pub fn SentenceSegmenter.with_options(
+    locale: Locale,
+    text: view str,
+    options: SentenceOptions,
+) -> SentenceSegmenter {
+    let lang_opt: Option<Language> = if options.suppress_abbreviations { .Some(locale.language) } else { .None }
+    SentenceSegmenter { text, pos: 0u64, sup_lang: lang_opt, sb8_from: 0u64, sb8_to: 0u64, sb8_lower: false }
+}
+
+/// Advances the segmenter and returns the next `(start, end)` UTF-8 byte span, or `.None` at end of input.
+pub fn SentenceSegmenter.next(mut segmenter: SentenceSegmenter) -> Option<(u64, u64)>
+    ensures { r => match r { .Some((s, e)) => s < e, .None => true } }
+{
+    let n = segmenter.text.len()
+    let start = segmenter.pos
+    if start >= n {
+        return .None
+    }
+    let first = std.text.decode_char(segmenter.text, start)
+    let cur = start + first.len
+    while cur < n {
+        if sb_is_boundary(mut segmenter, start, cur) {
+            break
+        }
+        let d = std.text.decode_char(segmenter.text, cur)
+        cur = cur + d.len
+    }
+    segmenter.pos = cur
+    .Some((start, cur))
+}
+
+priv fn sb_is_ign(c: u8) -> bool {
+    c == SB_EXT || c == SB_FMT
+}
+
+priv fn sb_is_para(c: u8) -> bool {
+    c == SB_SEP || c == SB_CR || c == SB_LF
+}
+
+priv fn sb_is_sat(c: u8) -> bool {
+    c == SB_ST || c == SB_AT
+}
+
+priv fn sb_class_at(text: str, at: u64) -> u8 {
+    let d = std.text.decode_char(text, at)
+    unicode_sentence_break_class(d.c)
+}
+
+priv fn sb_prev_non_ign_since(text: str, floor: u64, pos: u64) -> Option<(u64, u8)> {
+    let cur = pos
+    while cur > floor {
+        let p = std.text.char_start_before(text, cur)
+        let cls = sb_class_at(text, p)
+        if !sb_is_ign(cls) {
+            return .Some((p, cls))
+        }
+        cur = p
+    }
+    .None
+}
+
+/// Checks whether the token ending at `aterm_end` (immediately after an `ATerm` period)
+/// matches a CLDR sentence-break suppression entry for `lang`.
+priv fn sb_matches_suppression(text: str, aterm_pos: u64, lang: Language) -> bool {
+    let aterm_dec = std.text.decode_char(text, aterm_pos)
+    let tok_end = aterm_pos + aterm_dec.len
+    let scan = aterm_pos
+    let bytes_back = 0u64
+    let raw: [u8] = text
+    while scan > 0u64 && bytes_back < 32u64 {
+        let p = std.text.char_start_before(text, scan)
+        let d = std.text.decode_char(text, p)
+        let cls = unicode_sentence_break_class(d.c)
+        let ok_part = cls == SB_UP || cls == SB_LOW || cls == SB_OL || cls == SB_NUM || cls == SB_AT || d.c == 45u32
+        if !ok_part {
+            break
+        }
+        scan = p
+        bytes_back = tok_end - scan
+        // Check token boundary before `scan` so e.g. "bar." never matches "r.".
+        let at_tok_start = if scan == 0u64 {
+            true
+        } else {
+            let before = std.text.char_start_before(text, scan)
+            let bd = std.text.decode_char(text, before)
+            let bc = unicode_sentence_break_class(bd.c)
+            !(bc == SB_UP || bc == SB_LOW || bc == SB_OL || bc == SB_NUM)
+        }
+        if at_tok_start && cldr_is_sentence_suppression(lang, raw, scan, tok_end - scan) {
+            return true
+        }
+    }
+    false
+}
+
+/// Evaluates UAX #29 SB3..SB998 (plus optional CLDR suppression on SB11) at char boundary `pos`
+/// in O(N) amortized time across arbitrary adversarial inputs.
+priv fn sb_is_boundary(mut seg: SentenceSegmenter, sent_start: u64, pos: u64) -> bool {
+    let text = seg.text
+    let prev_pos = std.text.char_start_before(text, pos)
+    let l = sb_class_at(text, prev_pos)
+    let r_dec = std.text.decode_char(text, pos)
+    let r = unicode_sentence_break_class(r_dec.c)
+
+    // SB3: CR x LF
+    if l == SB_CR && r == SB_LF { return false }
+    // SB4: ParaSep ÷
+    if sb_is_para(l) { return true }
+    // SB5: X (Extend | Format)* -> X
+    if sb_is_ign(r) { return false }
+    // Fast-path SB8a / SB10 / SB998: never breaks before Sp, ParaSep, SContinue, or SATerm.
+    if r == SB_SP || sb_is_para(r) || r == SB_SC || sb_is_sat(r) { return false }
+
+    let .Some((li, lc)) = sb_prev_non_ign_since(text, sent_start, pos) else {
+        return false
+    }
+
+    // Fast-path SB9: SATerm Close* x Close (when no intervening Sp before pos).
+    if r == SB_CL && lc != SB_SP { return false }
+    // SB6: ATerm x Numeric
+    if lc == SB_AT && r == SB_NUM { return false }
+    // SB7: (Upper | Lower) ATerm x Upper
+    if lc == SB_AT && r == SB_UP {
+        if sb_prev_non_ign_since(text, sent_start, li) is .Some((_, pc)) {
+            if pc == SB_UP || pc == SB_LOW { return false }
+        }
+    }
+
+    // Scan back across Sp* then Close* to inspect preceding SATerm (bounded by sent_start).
+    let scan_pos = li
+    let scan_cls = lc
+    let have_term = true
+    while scan_cls == SB_SP {
+        if sb_prev_non_ign_since(text, sent_start, scan_pos) is .Some((p, c)) {
+            scan_pos = p
+            scan_cls = c
+        } else {
+            have_term = false
+            break
+        }
+    }
+    if have_term {
+        while scan_cls == SB_CL {
+            if sb_prev_non_ign_since(text, sent_start, scan_pos) is .Some((p, c)) {
+                scan_pos = p
+                scan_cls = c
+            } else {
+                have_term = false
+                break
+            }
+        }
+    }
+    if !have_term || !sb_is_sat(scan_cls) {
+        return false
+    }
+
+    // SB8: ATerm Close* Sp* x ( ¬(OLetter | Upper | Lower | ParaSep | SATerm) )* Lower
+    // Memoized over [sb8_from..sb8_to) to prevent O(N^2) lookahead on repeated Close/Sp runs.
+    if scan_cls == SB_AT {
+        if pos >= seg.sb8_from && pos < seg.sb8_to {
+            if seg.sb8_lower { return false }
+        } else {
+            let n = text.len()
+            let k = pos
+            let hit_lower = false
+            while k < n {
+                let dk = std.text.decode_char(text, k)
+                let ck = unicode_sentence_break_class(dk.c)
+                if sb_is_ign(ck) { k = k + dk.len; continue }
+                if ck == SB_LOW { hit_lower = true; break }
+                if ck == SB_OL || ck == SB_UP || sb_is_para(ck) || sb_is_sat(ck) { break }
+                k = k + dk.len
+            }
+            seg.sb8_from = pos
+            seg.sb8_to = k
+            seg.sb8_lower = hit_lower
+            if hit_lower { return false }
+        }
+    }
+    // SB11: SATerm Close* Sp* ParaSep? ÷ (with optional CLDR suppression on ATerm)
+    if scan_cls == SB_AT {
+        if seg.sup_lang is .Some(lang) {
+            if sb_matches_suppression(text, scan_pos, lang) {
+                return false
+            }
+        }
+    }
+    true
+}

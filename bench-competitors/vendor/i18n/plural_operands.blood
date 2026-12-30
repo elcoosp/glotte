@@ -5,20 +5,31 @@ namespace i18n
 /// Exact Unicode LDML Part 3 §5.1.1 plural operands (`i`, `v`, `w`, `f`, `t`, `c`).
 @derive(Copy, Eq, Show)
 pub struct PluralOperands {
+    /// Whether the source number is negative.
     pub neg: bool
+    /// Integer digits of the absolute value (`i`).
     pub i: u64
+    /// Count of visible fraction digits including trailing zeros (`v`).
     pub v: u32
+    /// Count of visible fraction digits excluding trailing zeros (`w`).
     pub w: u32
+    /// Visible fraction digits as an integer including trailing zeros (`f`).
     pub f: u64
+    /// Visible fraction digits as an integer excluding trailing zeros (`t`).
     pub t: u64
+    /// Compact decimal exponent (`c` / `e`, e.g. `6` for `"1.2M"`).
     pub c: u32
     priv i_big: bool
     priv i_mod_1m: u64
     priv f_nonzero: bool
+    priv f_mod_100: u8
+    priv t_mod_100: u8
 }
 
 /// Builds exact plural operands from a signed 64-bit integer (overflow-safe for `i64.MIN`).
-pub fn PluralOperands.from_i64(n: i64) -> PluralOperands {
+pub fn PluralOperands.from_i64(n: i64) -> PluralOperands
+    ensures { r => r.v == 0u32 && r.w == 0u32 && r.f == 0u64 && r.t == 0u64 }
+{
     let mag = n.unsigned_abs()
     PluralOperands {
         neg: n < 0i64
@@ -31,11 +42,15 @@ pub fn PluralOperands.from_i64(n: i64) -> PluralOperands {
         i_big: false
         i_mod_1m: mag % 1_000_000u64
         f_nonzero: false
+        f_mod_100: 0u8
+        t_mod_100: 0u8
     }
 }
 
 /// Builds exact plural operands from an unsigned 64-bit integer.
-pub fn PluralOperands.from_u64(n: u64) -> PluralOperands {
+pub fn PluralOperands.from_u64(n: u64) -> PluralOperands
+    ensures { r => !r.neg && r.i == n && r.v == 0u32 && r.w == 0u32 }
+{
     PluralOperands {
         neg: false
         i: n
@@ -47,6 +62,8 @@ pub fn PluralOperands.from_u64(n: u64) -> PluralOperands {
         i_big: false
         i_mod_1m: n % 1_000_000u64
         f_nonzero: false
+        f_mod_100: 0u8
+        t_mod_100: 0u8
     }
 }
 
@@ -59,6 +76,23 @@ pub fn PluralOperands.from_decimal(d: decimal.Decimal) -> PluralOperands {
 /// Builds exact plural operands from a `decimal.Decimal` and compact decimal exponent `c`.
 /// `d` is the significand before multiplying by `10^c` (e.g. `d = 1.2, c = 6` represents `1.2M`).
 pub fn PluralOperands.from_decimal_compact(d: decimal.Decimal, c: u32) -> PluralOperands {
+    if c == 0u32 && d.scale() == 0u8 && d.mantissa_hi() == 0u32 {
+        let mag = d.mantissa_lo()
+        return PluralOperands {
+            neg: mag > 0u64 && d.is_negative()
+            i: mag
+            v: 0u32
+            w: 0u32
+            f: 0u64
+            t: 0u64
+            c: 0u32
+            i_big: false
+            i_mod_1m: mag % 1_000_000u64
+            f_nonzero: false
+            f_mod_100: 0u8
+            t_mod_100: 0u8
+        }
+    }
     let buf = [0u8; 64]
     let n = (try d.format_into(mut buf)).ok() ?? 0u64
     let parsed = (try parse_operands_bytes_with_exp(buf[0u64..n], c)).ok()
@@ -77,44 +111,38 @@ pub fn PluralOperands.parse(s: str) -> PluralOperands fails { Error } {
     parse_operands_bytes_with_exp(raw, 0u32)?
 }
 
-priv fn parse_operands_bytes_with_exp(raw: [u8], base_exp: u32) -> PluralOperands fails { Error } {
+@derive(Copy)
+priv struct OperandSpans {
+    neg: bool
+    int_start: u64
+    int_end: u64
+    frac_start: u64
+    frac_end: u64
+    exp: u32
+}
+
+priv fn parse_operand_spans(raw: [u8], base_exp: u32) -> OperandSpans fails { Error } {
     let n = raw.len()
-    if n == 0u64 {
-        fail Error.InvalidTemplate { at: 0u64, detail: "empty plural operand" }
-    }
+    if n == 0u64 { fail Error.InvalidTemplate { at: 0u64, detail: "empty plural operand" } }
     let idx = 0u64
     let neg = false
-    if raw[idx] == 45u8 {
-        neg = true
-        idx = idx + 1u64
-    } else if raw[idx] == 43u8 {
-        idx = idx + 1u64
-    }
-    if idx >= n {
-        fail Error.InvalidTemplate { at: idx, detail: "missing digits in plural operand" }
-    }
+    if raw[idx] == 45u8 { neg = true; idx = idx + 1u64 }
+    else if raw[idx] == 43u8 { idx = idx + 1u64 }
+    if idx >= n { fail Error.InvalidTemplate { at: idx, detail: "missing digits in plural operand" } }
 
     let int_start = idx
-    while idx < n && is_ascii_digit(raw[idx]) {
-        idx = idx + 1u64
-    }
+    while idx < n && is_ascii_digit(raw[idx]) { idx = idx + 1u64 }
     let int_end = idx
-    if int_end == int_start {
-        fail Error.InvalidTemplate { at: idx, detail: "missing integer digits" }
-    }
+    if int_end == int_start { fail Error.InvalidTemplate { at: idx, detail: "missing integer digits" } }
 
     let frac_start = idx
     let frac_end = idx
     if idx < n && raw[idx] == 46u8 {
         idx = idx + 1u64
         frac_start = idx
-        while idx < n && is_ascii_digit(raw[idx]) {
-            idx = idx + 1u64
-        }
+        while idx < n && is_ascii_digit(raw[idx]) { idx = idx + 1u64 }
         frac_end = idx
-        if frac_end == frac_start {
-            fail Error.InvalidTemplate { at: idx, detail: "trailing decimal point" }
-        }
+        if frac_end == frac_start { fail Error.InvalidTemplate { at: idx, detail: "trailing decimal point" } }
     }
 
     let parsed_c = 0u32
@@ -125,27 +153,27 @@ priv fn parse_operands_bytes_with_exp(raw: [u8], base_exp: u32) -> PluralOperand
         }
         while idx < n && is_ascii_digit(raw[idx]) {
             let d = (raw[idx] - 48u8).to_u32()
-            if parsed_c > 100u32 {
-                fail Error.InvalidTemplate { at: idx, detail: "compact exponent overflow" }
-            }
+            if parsed_c > 100u32 { fail Error.InvalidTemplate { at: idx, detail: "compact exponent overflow" } }
             parsed_c = parsed_c * 10u32 + d
             idx = idx + 1u64
         }
     }
-    if idx != n {
-        fail Error.InvalidTemplate { at: idx, detail: "unexpected trailing bytes in plural operand" }
-    }
+    if idx != n { fail Error.InvalidTemplate { at: idx, detail: "unexpected trailing bytes in plural operand" } }
+    let exp = if base_exp > std.u32.MAX - parsed_c { std.u32.MAX } else { base_exp + parsed_c }
+    OperandSpans { neg, int_start, int_end, frac_start, frac_end, exp }
+}
 
-    let c = if base_exp > std.u32.MAX - parsed_c { std.u32.MAX } else { base_exp + parsed_c }
-    let frac_len = frac_end - frac_start
-    let shift = std.num.min<u64>(c.to_u64(), frac_len)
-    let pad_zeros = c.to_u64() - shift
+priv fn parse_operands_bytes_with_exp(raw: [u8], base_exp: u32) -> PluralOperands fails { Error } {
+    let sp = parse_operand_spans(raw, base_exp)?
+    let frac_len = sp.frac_end - sp.frac_start
+    let shift = std.num.min<u64>(sp.exp.to_u64(), frac_len)
+    let pad_zeros = sp.exp.to_u64() - shift
 
     let acc = IntAcc { val: 0u64, big: false, mod_1m: 0u64 }
-    let p = int_start
-    while p < int_end { push_int_digit(mut acc, (raw[p] - 48u8).to_u64()); p = p + 1u64 }
+    let p = sp.int_start
+    while p < sp.int_end { push_int_digit(mut acc, (raw[p] - 48u8).to_u64()); p = p + 1u64 }
     let si = 0u64
-    while si < shift { push_int_digit(mut acc, (raw[frac_start + si] - 48u8).to_u64()); si = si + 1u64 }
+    while si < shift { push_int_digit(mut acc, (raw[sp.frac_start + si] - 48u8).to_u64()); si = si + 1u64 }
     if pad_zeros >= 20u64 {
         if acc.big || acc.val > 0u64 { acc.big = true; acc.val = std.u64.MAX; acc.mod_1m = 0u64 }
     } else {
@@ -153,38 +181,30 @@ priv fn parse_operands_bytes_with_exp(raw: [u8], base_exp: u32) -> PluralOperand
         while zi < pad_zeros { push_int_digit(mut acc, 0u64); zi = zi + 1u64 }
     }
 
-    // Remaining fraction digits [frac_start + shift .. frac_end].
-    let rem_start = frac_start + shift
-    let v = 0u32
-    let w = 0u32
-    let f = 0u64
-    let t = 0u64
-    let f_nonzero = false
+    let rem_start = sp.frac_start + shift
+    let v = 0u32; let w = 0u32; let f = 0u64; let t = 0u64
+    let f_nonzero = false; let f_mod_100 = 0u64; let t_mod_100 = 0u64
     let fp = rem_start
-    while fp < frac_end {
+    while fp < sp.frac_end {
         let d = (raw[fp] - 48u8).to_u64()
         v = v + 1u32
-        if d != 0u64 {
-            f_nonzero = true
-            w = v
-        }
-        if f <= (std.u64.MAX - d) / 10u64 {
-            f = f * 10u64 + d
-        }
+        f_mod_100 = (f_mod_100 * 10u64 + d) % 100u64
+        if d != 0u64 { f_nonzero = true; w = v; t_mod_100 = f_mod_100 }
+        if f <= (std.u64.MAX - d) / 10u64 { f = f * 10u64 + d }
         fp = fp + 1u64
     }
     let ti = 0u32
     while ti < w {
         let d = (raw[rem_start + ti.to_u64()] - 48u8).to_u64()
-        if t <= (std.u64.MAX - d) / 10u64 {
-            t = t * 10u64 + d
-        }
+        if t <= (std.u64.MAX - d) / 10u64 { t = t * 10u64 + d }
         ti = ti + 1u32
     }
 
     PluralOperands {
-        neg, i: acc.val, v, w, f, t, c,
+        neg: sp.neg, i: acc.val, v, w, f, t, c: sp.exp,
         i_big: acc.big, i_mod_1m: acc.mod_1m, f_nonzero,
+        f_mod_100: f_mod_100.to_u8(),
+        t_mod_100: t_mod_100.to_u8(),
     }
 }
 

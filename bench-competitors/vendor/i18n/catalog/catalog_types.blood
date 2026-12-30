@@ -1,0 +1,367 @@
+/// Template placeholder type inference, markup detection, and ARB typed contract auditing.
+namespace i18n
+
+/// Returns `true` when `template` contains Unicode MessageFormat 2.0 inline markup tags
+/// (`{#bold}`, `{#link ...}`, `{#br/}`, etc.).
+pub fn template_has_markup(template: str) -> bool {
+    match (try extract_mf2_markup_audit(template)) {
+        .Ok((tags, _)) => !tags.is_empty()
+        .Err(_) => false
+    }
+}
+
+/// Parses `template` (ICU1 or MF2) and returns sorted placeholder specifications with
+/// inferred `PlaceholderType` values based on inline formatters and selectors.
+pub fn infer_placeholder_types(template: str) -> Vec<PlaceholderSpec> fails { Error } {
+    let names = extract_placeholders(template)?
+    let constraints = extract_template_constraints(template)?
+    let out: Vec<PlaceholderSpec> = Vec.with_capacity<PlaceholderSpec>(names.len())
+    let i = 0u64
+    while i < names.len() {
+        let name = names[i]
+        let inferred = infer_type_for_name(name, constraints.view_of())
+        out.push(PlaceholderSpec { name: name.clone(), value_type: inferred })
+        i = i + 1u64
+    }
+    out
+}
+
+@derive(Copy, Eq)
+priv enum ConstraintKind {
+    NumericInt
+    NumericDecimal
+    Currency
+    Bytes
+    Date
+    Time
+    DateTime
+    List
+    UnitDynamic
+    UnitFixed
+}
+
+priv struct PlaceholderConstraint {
+    name: str
+    kind: ConstraintKind
+}
+
+priv fn constraint_compatible(declared: PlaceholderType, kind: ConstraintKind) -> bool {
+    match kind {
+        .NumericInt | .NumericDecimal | .Currency | .Bytes | .UnitFixed => {
+            declared == .Int || declared == .UInt || declared == .Decimal
+        }
+        .Date => declared == .Date || declared == .DateTime
+        .Time => declared == .Time || declared == .DateTime
+        .DateTime => declared == .DateTime
+        .List => declared == .List
+        .UnitDynamic => declared == .Unit
+    }
+}
+
+priv fn infer_type_for_name(name: str, constraints: [PlaceholderConstraint]) -> PlaceholderType {
+    let best: Option<PlaceholderType> = .None
+    let i = 0u64
+    while i < constraints.len() {
+        if constraints[i].name == name {
+            let cand: PlaceholderType = match constraints[i].kind {
+                .NumericInt => .Int
+                .NumericDecimal | .Currency | .UnitFixed => .Decimal
+                .Bytes => .UInt
+                .Date => .Date
+                .Time => .Time
+                .DateTime => .DateTime
+                .List => .List
+                .UnitDynamic => .Unit
+            }
+            best = match best {
+                .None => .Some(cand)
+                .Some(.Int) if cand == .Decimal => .Some(.Decimal)
+                .Some(prev) => .Some(prev)
+            }
+        }
+        i = i + 1u64
+    }
+    best ?? .Text
+}
+
+priv fn extract_template_constraints(tpl: str) -> Vec<PlaceholderConstraint> fails { Error } {
+    check_template_len(tpl)?
+    let out: Vec<PlaceholderConstraint> = []
+    if is_mf2_template(tpl) {
+        let msg = parse_mf2_message_allow_custom(tpl)?
+        let raw: [u8] = tpl
+        let locals: Map<str, str> = Map.new<str, str>()
+        let di = 0u64
+        while di < msg.decls.len() {
+            let d = msg.decls[di]
+            if d.is_local {
+                if d.expr.operand is .Var(src_v) {
+                    let root_v = match locals.get_view(src_v) { .Some(rv) => rv.to_owned(), .None => src_v.clone() }
+                    locals.insert(d.name.clone(), root_v.clone())
+                    record_mf2_expr_constraint(d.expr, root_v, mut out)
+                }
+            } else if d.expr.operand is .Var(v) {
+                record_mf2_expr_constraint(d.expr, v, mut out)
+            }
+            di = di + 1u64
+        }
+        if !msg.selectors.is_empty() {
+            let vi = 0u64
+            while vi < msg.variants.len() {
+                scan_mf2_pattern_constraints(tpl, raw, msg.variants[vi].body_start, msg.variants[vi].body_end, locals, mut out)?
+                vi = vi + 1u64
+            }
+        } else {
+            scan_mf2_pattern_constraints(tpl, raw, msg.pattern_start, msg.pattern_end, locals, mut out)?
+        }
+        return out
+    }
+    let raw: [u8] = tpl
+    scan_icu_constraints(tpl, raw, 0u64, raw.len(), 0u64, mut out)?
+    out
+}
+
+priv fn record_mf2_expr_constraint(expr: Mf2Expr, var_name: str, mut out: Vec<PlaceholderConstraint>) {
+    let .Some(fname) = expr.func else { return }
+    let kind_opt: Option<ConstraintKind> = match fname {
+        "integer" | "ordinal" | "offset" => .Some(.NumericInt)
+        "decimal" => .Some(.NumericDecimal)
+        "number" => {
+            let has_frac = false
+            let oi = 0u64
+            while oi < expr.options.len() {
+                let oname = expr.options[oi].name
+                if oname == "minFractionDigits" || oname == "maxFractionDigits"
+                    || oname == "minimumFractionDigits" || oname == "maximumFractionDigits"
+                    || oname == "decimals"
+                {
+                    has_frac = true
+                }
+                oi = oi + 1u64
+            }
+            if has_frac { .Some(.NumericDecimal) } else { .Some(.NumericInt) }
+        }
+        "percent" => {
+            let needs_dec = false
+            let oi = 0u64
+            while oi < expr.options.len() {
+                let opt = expr.options[oi]
+                if (opt.name == "input" && !opt.is_var && opt.value == "ratio")
+                    || opt.name == "minFractionDigits" || opt.name == "maxFractionDigits"
+                    || opt.name == "minimumFractionDigits" || opt.name == "maximumFractionDigits"
+                {
+                    needs_dec = true
+                }
+                oi = oi + 1u64
+            }
+            if needs_dec { .Some(.NumericDecimal) } else { .Some(.NumericInt) }
+        }
+        "compact" => .Some(.NumericInt)
+        "currency" => .Some(.Currency)
+        "bytes" => .Some(.Bytes)
+        "date" => .Some(.Date)
+        "time" => .Some(.Time)
+        "datetime" => .Some(.DateTime)
+        "list" => .Some(.List)
+        "unit" => {
+            let has_unit_opt = false
+            let oi = 0u64
+            while oi < expr.options.len() {
+                if expr.options[oi].name == "unit" { has_unit_opt = true }
+                oi = oi + 1u64
+            }
+            if has_unit_opt { .Some(.UnitFixed) } else { .Some(.UnitDynamic) }
+        }
+        _ => .None
+    }
+    if kind_opt is .Some(k) {
+        out.push(PlaceholderConstraint { name: var_name.clone(), kind: k })
+    }
+}
+
+priv fn scan_mf2_pattern_constraints(
+    src: str,
+    raw: [u8],
+    start: u64,
+    end: u64,
+    locals: Map<str, str>,
+    mut out: Vec<PlaceholderConstraint>,
+) -> () fails { Error } {
+    let empty_env: Vec<Mf2Binding> = []
+    let empty_args: Vec<ArgEntry> = []
+    let dummy: Vec<str> = []
+    let i = start
+    while i < end {
+        let b = raw[i]
+        if b == 92u8 { i = if i + 1u64 < end { i + 2u64 } else { end }; continue }
+        if b == 123u8 {
+            let after_ws = skip_ws(raw, i + 1u64, end)
+            if after_ws >= end { break }
+            if raw[after_ws] == 35u8 {
+                let (_, _, _, after_tag) = parse_mf2_open_markup(
+                    src, raw, after_ws, end, empty_env.view_of(), empty_args.view_of(), false, mut dummy,
+                )?
+                i = after_tag
+                continue
+            }
+            if raw[after_ws] == 47u8 {
+                let (_, after_tag) = parse_mf2_close_markup(src, raw, after_ws, end)?
+                i = after_tag
+                continue
+            }
+            let (expr, after_expr) = match parse_mf2_expr_inner(src, raw, i, end, false) {
+                .Ok(r) => r
+                .Err(e) => {
+                    let fe = mf2_err_to_format_error(e)
+                    fail Error.InvalidTemplate { at: fe.at, detail: move fe.detail }
+                }
+            }
+            if expr.operand is .Var(v) {
+                let root_v = match locals.get_view(v) { .Some(rv) => rv.to_owned(), .None => v.clone() }
+                record_mf2_expr_constraint(expr, root_v, mut out)
+            }
+            i = after_expr
+            continue
+        }
+        i = i + 1u64
+    }
+    ()
+}
+
+priv fn scan_icu_constraints(
+    src: str,
+    raw: [u8],
+    start: u64,
+    end: u64,
+    depth: u64,
+    mut out: Vec<PlaceholderConstraint>,
+) -> () fails { Error } {
+    if depth > MAX_TEMPLATE_DEPTH { fail Error.TemplateDepthExceeded { max_depth: MAX_TEMPLATE_DEPTH } }
+    let i = start
+    while i < end {
+        let b = raw[i]
+        if b == 92u8 { i = if i + 1u64 < end { i + 2u64 } else { end }; continue }
+        if b == 123u8 {
+            if i + 1u64 < end && raw[i + 1u64] == 123u8 { i = i + 2u64; continue }
+            let pos = skip_ws(raw, i + 1u64, end)
+            let ns = pos
+            while pos < end && is_ident_byte(raw[pos], pos == ns) { pos = pos + 1u64 }
+            let vname = src[ns..pos].clone()
+            pos = skip_ws(raw, pos, end)
+            if pos >= end || raw[pos] == 125u8 { i = if pos < end { pos + 1u64 } else { end }; continue }
+            if raw[pos] != 44u8 { i = pos + 1u64; continue }
+            pos = skip_ws(raw, pos + 1u64, end)
+            let ks = pos
+            while pos < end && is_ascii_alpha(raw[pos]) { pos = pos + 1u64 }
+            let kind = src[ks..pos]
+            if kind == "number" {
+                out.push(PlaceholderConstraint { name: vname, kind: .NumericInt })
+                i = find_matching_brace(raw, i, end)? + 1u64
+            } else if kind == "currency" {
+                out.push(PlaceholderConstraint { name: vname, kind: .Currency })
+                i = find_matching_brace(raw, i, end)? + 1u64
+            } else if kind == "bytes" {
+                out.push(PlaceholderConstraint { name: vname, kind: .Bytes })
+                i = find_matching_brace(raw, i, end)? + 1u64
+            } else if kind == "plural" || kind == "selectordinal" || kind == "select" {
+                if kind == "plural" || kind == "selectordinal" {
+                    out.push(PlaceholderConstraint { name: vname, kind: .NumericInt })
+                }
+                let close_pos = find_matching_brace(raw, i, end)?
+                pos = skip_ws(raw, pos, close_pos)
+                if pos < close_pos && raw[pos] == 44u8 { pos = pos + 1u64 }
+                while pos < close_pos {
+                    pos = skip_ws(raw, pos, close_pos)
+                    while pos < close_pos && !is_ws(raw[pos]) && raw[pos] != 123u8 { pos = pos + 1u64 }
+                    pos = skip_ws(raw, pos, close_pos)
+                    if pos >= close_pos || raw[pos] != 123u8 { break }
+                    let b_end = find_matching_brace(raw, pos, close_pos)?
+                    scan_icu_constraints(src, raw, pos + 1u64, b_end, depth + 1u64, mut out)?
+                    pos = b_end + 1u64
+                }
+                i = close_pos + 1u64
+            } else {
+                i = find_matching_brace(raw, i, end)? + 1u64
+            }
+            continue
+        }
+        i = i + 1u64
+    }
+    ()
+}
+
+priv fn audit_placeholder_types(
+    tag: str,
+    key: str,
+    tpl: str,
+    tpl_placeholders: [str],
+    base_meta: Option<KeyMetadata>,
+    target_meta: Option<KeyMetadata>,
+    mut issues: Vec<AuditIssue>,
+) {
+    let constraints = (try extract_template_constraints(tpl)).ok() ?? []
+    if base_meta is .Some(bm) {
+        let i = 0u64
+        while i < bm.placeholders.len() {
+            let spec = bm.placeholders[i]
+            let found_ph = false
+            let pi = 0u64
+            while pi < tpl_placeholders.len() {
+                if tpl_placeholders[pi] == spec.name { found_ph = true; break }
+                pi = pi + 1u64
+            }
+            if !found_ph {
+                push_issue(
+                    mut issues, tag, key, .PlaceholderMismatch,
+                    "ARB metadata declares placeholder '${spec.name}' absent from template",
+                )
+            }
+            if spec.type_declared {
+                let ci = 0u64
+                while ci < constraints.len() {
+                    if constraints[ci].name == spec.name && !constraint_compatible(spec.value_type, constraints[ci].kind) {
+                        push_issue(
+                            mut issues, tag, key, .PlaceholderTypeMismatch,
+                            "placeholder '${spec.name}' declared as '${spec.value_type.as_str()}' is incompatible with template formatter",
+                        )
+                        break
+                    }
+                    ci = ci + 1u64
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    if target_meta is .Some(tm) {
+        let ti = 0u64
+        while ti < tm.placeholders.len() {
+            let tspec = tm.placeholders[ti]
+            if tspec.type_declared {
+                if base_meta is .Some(bm2) {
+                    let bi = 0u64
+                    while bi < bm2.placeholders.len() {
+                        if bm2.placeholders[bi].name == tspec.name && bm2.placeholders[bi].type_declared && bm2.placeholders[bi].value_type != tspec.value_type {
+                            push_issue(
+                                mut issues, tag, key, .PlaceholderTypeMismatch,
+                                "placeholder '${tspec.name}' type '${tspec.value_type.as_str()}' conflicts with base ARB type '${bm2.placeholders[bi].value_type.as_str()}'",
+                            )
+                        }
+                        bi = bi + 1u64
+                    }
+                }
+                let ci2 = 0u64
+                while ci2 < constraints.len() {
+                    if constraints[ci2].name == tspec.name && !constraint_compatible(tspec.value_type, constraints[ci2].kind) {
+                        push_issue(
+                            mut issues, tag, key, .PlaceholderTypeMismatch,
+                            "placeholder '${tspec.name}' declared as '${tspec.value_type.as_str()}' is incompatible with template formatter",
+                        )
+                        break
+                    }
+                    ci2 = ci2 + 1u64
+                }
+            }
+            ti = ti + 1u64
+        }
+    }
+}

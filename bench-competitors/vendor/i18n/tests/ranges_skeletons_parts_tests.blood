@@ -1,0 +1,305 @@
+/// Comprehensive tests for localized number/percent/currency/measure/date/time ranges
+/// (collapsing identical endpoints & CLDR `plural_range`), CLDR `DateSkeleton`s (`yMMMd`,
+/// `MMMEd`, `yMMMM`, `yQQQ`, `jm`, `yMMMdjm`, `-u-hc-*`), and `format_to_parts`
+/// (`NumberPart`, `DatePart`, `ListPart`).
+namespace i18n
+
+test "number, percent, currency, and pluralized measure ranges collapse identical endpoints" {
+    let en = Locale.parse("en-US")?
+    let de = Locale.parse("de-DE")?
+    let fr = Locale.parse("fr-FR")?
+    let es = Locale.parse("es-ES")?
+    let ja = Locale.parse("ja-JP")?
+    let ko = Locale.parse("ko-KR")?
+    let tr = Locale.parse("tr-TR")?
+    let pl = Locale.parse("pl-PL")?
+    let sl = Locale.parse("sl-SI")?
+    let ar = Locale.parse("ar")?
+
+    // Number ranges across locale range separators.
+    let n0 = NumberOptions.fixed(0u8)
+    let n2 = NumberOptions.fixed(2u8)
+    assert format_number_range(en, decimal.Decimal.from_i64(10i64), decimal.Decimal.from_i64(20i64), n0) == "10\u{2013}20"
+    assert format_number_range(es, decimal.Decimal.from_i64(10i64), decimal.Decimal.from_i64(20i64), n0) == "10-20"
+    assert format_number_range(ja, decimal.Decimal.from_i64(10i64), decimal.Decimal.from_i64(20i64), n0) == "10\u{FF5E}20"
+    assert format_number_range(ko, decimal.Decimal.from_i64(10i64), decimal.Decimal.from_i64(20i64), n0) == "10~20"
+    // Identical formatted endpoints collapse (including rounding-induced equality).
+    assert format_number_range(en, decimal.Decimal.parse("10.004")?, decimal.Decimal.parse("10.002")?, n2) == "10.00"
+
+    // Percent ranges.
+    assert format_percent_range(en, decimal.Decimal.from_i64(10i64), decimal.Decimal.from_i64(20i64), 0u8) == "10\u{2013}20%"
+    assert format_percent_range(fr, decimal.Decimal.from_i64(10i64), decimal.Decimal.from_i64(20i64), 0u8) == "10\u{2013}20\u{00A0}%"
+    assert format_percent_range(tr, decimal.Decimal.from_i64(10i64), decimal.Decimal.from_i64(20i64), 0u8) == "%10\u{2013}20"
+    assert format_percent_range(en, decimal.Decimal.from_i64(15i64), decimal.Decimal.from_i64(15i64), 0u8) == "15%"
+
+    // Currency ranges.
+    let c_opts = CurrencyOptions.default()
+    assert format_currency_range(en, decimal.Decimal.from_i64(10i64), decimal.Decimal.from_i64(25i64), .USD, c_opts) == "$10.00\u{2013}$25.00"
+    assert format_currency_range(de, decimal.Decimal.from_i64(10i64), decimal.Decimal.from_i64(25i64), .EUR, c_opts) == "10,00\u{00A0}€\u{2013}25,00\u{00A0}€"
+    assert format_currency_range(en, decimal.Decimal.parse("10.001")?, decimal.Decimal.parse("10.004")?, .USD, c_opts) == "$10.00"
+
+    // Measure ranges wired directly to CLDR plural_range!
+    let m_long = MeasureOptions.default().with_width(.Long).with_number(n0)
+    assert plural_range_decimal(en, decimal.Decimal.from_i64(0i64), decimal.Decimal.from_i64(1i64)) == .Other
+    assert format_measure_range(en, decimal.Decimal.from_i64(0i64), decimal.Decimal.from_i64(1i64), .Length(.Kilometer), m_long) == "0\u{2013}1 kilometers"
+    assert format_measure_range(en, decimal.Decimal.from_i64(1i64), decimal.Decimal.from_i64(1i64), .Length(.Kilometer), m_long) == "1 kilometer"
+    assert format_measure_range(pl, decimal.Decimal.from_i64(1i64), decimal.Decimal.from_i64(2i64), .Length(.Kilometer), m_long) == "1\u{2013}2 kilometry"
+    assert format_measure_range(pl, decimal.Decimal.from_i64(1i64), decimal.Decimal.from_i64(5i64), .Length(.Kilometer), m_long) == "1\u{2013}5 kilometrów"
+    assert format_measure_range(pl, decimal.Decimal.from_i64(1i64), decimal.Decimal.from_i64(1i64), .Length(.Kilometer), m_long) == "1 kilometr"
+    assert plural_range_decimal(sl, decimal.Decimal.from_i64(1i64), decimal.Decimal.from_i64(101i64)) == .Few
+    assert format_measure_range(sl, decimal.Decimal.from_i64(1i64), decimal.Decimal.from_i64(101i64), .Length(.Kilometer), m_long) == "1\u{2013}101 kilometri"
+    assert format_measure_range(ar, decimal.Decimal.from_i64(1i64), decimal.Decimal.from_i64(5i64), .Length(.Kilometer), m_long) == "1\u{2013}5 كيلومترات"
+    // French NNBSP (prefix code 4) preserved identically across baked and DataProvider measure ranges.
+    let m_short = MeasureOptions.default().with_width(.Short).with_number(n0)
+    assert format_measure_range(fr, decimal.Decimal.from_i64(1i64), decimal.Decimal.from_i64(5i64), .Length(.Kilometer), m_short) == "1\u{2013}5\u{202F}km"
+    provide { DataProvider.Baked } {
+        assert format_measure_range_with_provider(fr, decimal.Decimal.from_i64(1i64), decimal.Decimal.from_i64(5i64), .Length(.Kilometer), m_short) == "1\u{2013}5\u{202F}km"
+        assert format_percent_range_with_provider(fr, decimal.Decimal.from_i64(10i64), decimal.Decimal.from_i64(20i64), 0u8) == "10\u{2013}20\u{00A0}%"
+    }
+}
+
+test "CLDR DateSkeleton honors locale field order, standalone months, and -u-hc-* hour cycles" {
+    let en = Locale.parse("en-US")?
+    let en_h23 = Locale.parse("en-US-u-hc-h23")?
+    let en_h11 = Locale.parse("en-US-u-hc-h11")?
+    let de = Locale.parse("de-DE")?
+    let de_h24 = Locale.parse("de-DE-u-hc-h24")?
+    let es = Locale.parse("es-ES")?
+    let pl = Locale.parse("pl-PL")?
+    let ru = Locale.parse("ru-RU")?
+    let ja = Locale.parse("ja-JP")?
+    let zh = Locale.parse("zh-Hans")?
+    let ko = Locale.parse("ko-KR")?
+    let fi = Locale.parse("fi-FI")?
+
+    // Parse & as_str roundtrip.
+    for sk in ["yMd", "yMMMd", "MMMd", "MMMEd", "yMMM", "yMMMM", "yQQQ", "jm", "jms", "yMMMdjm"] {
+        let .Some(parsed) = DateSkeleton.parse(sk) else { assert false; return () }
+        assert parsed.as_str() == sk
+    }
+    assert DateSkeleton.parse("invalid").is_none()
+
+    let dec26 = std.time.date(2026i32, 12u8, 26u8)?
+    let tod = std.time.TimeOfDay { hour: 15u8, minute: 30u8, second: 45u8, nano: 0u32 }
+    let midnight = std.time.TimeOfDay { hour: 0u8, minute: 5u8, second: 0u8, nano: 0u32 }
+    let dt = std.time.DateTime { date: dec26, time: tod }
+
+    // yMMMd, MMMEd, yMMMM (including LLLL standalone in Polish/Russian!), yQQQ across locales.
+    assert format_date_skeleton(en, dec26, .YMMMd) == "Dec 26, 2026"
+    assert format_date_skeleton(de, dec26, .YMMMd) == "26. Dez. 2026"
+    assert format_date_skeleton(ja, dec26, .YMMMd) == "2026年12月26日"
+    assert format_date_skeleton(zh, dec26, .YMMMd) == "2026年12月26日"
+    assert format_date_skeleton(ru, dec26, .YMMMd) == "26 дек. 2026\u{202F}г."
+
+    assert format_date_skeleton(en, dec26, .MMMEd) == "Sat, Dec 26"
+    assert format_date_skeleton(de, dec26, .MMMEd) == "Sa., 26. Dez."
+    assert format_date_skeleton(ja, dec26, .MMMEd) == "12月26日(土)"
+
+    assert format_date_skeleton(en, dec26, .YMMMM) == "December 2026"
+    assert format_date_skeleton(es, dec26, .YMMMM) == "diciembre de 2026"
+    assert format_date_skeleton(pl, dec26, .YMMMM) == "grudzień 2026"
+    assert format_date_skeleton(ru, dec26, .YMMMM) == "декабрь 2026\u{202F}г."
+
+    assert format_date_skeleton(en, dec26, .YQQQ) == "Q4 2026"
+    assert format_date_skeleton(ja, dec26, .YQQQ) == "2026/Q4"
+    assert format_date_skeleton(zh, dec26, .YQQQ) == "2026年第4季度"
+
+    // jm, jms, yMMMdjm honoring locale clock defaults and BCP 47 -u-hc-* extensions.
+    assert format_datetime_skeleton(en, dt, .Jm) == "3:30\u{202F}PM"
+    assert format_datetime_skeleton(en_h23, dt, .Jm) == "15:30"
+    assert format_datetime_skeleton(de, dt, .Jm) == "15:30"
+    assert format_datetime_skeleton(fi, dt, .Jm) == "15.30"
+    assert format_datetime_skeleton(en_h11, std.time.DateTime { date: dec26, time: midnight }, .Jm) == "0:05\u{202F}AM"
+    assert format_datetime_skeleton(de_h24, std.time.DateTime { date: dec26, time: midnight }, .Jm) == "24:05"
+    assert format_datetime_skeleton(en, dt, .YMMMdJm) == "Dec 26, 2026, 3:30\u{202F}PM"
+    assert format_datetime_skeleton(en_h23, dt, .YMMMdJm) == "Dec 26, 2026, 15:30"
+    assert format_datetime_skeleton(ja, dt, .YMMMdJm) == "2026年12月26日 15:30"
+    assert format_datetime_skeleton(ko, dt, .YMMMdJm) == "2026년 12월 26일 오후 3:30"
+}
+
+test "CLDR date and time interval ranges collapse identical endpoints and honor -u-hc-*" {
+    let en = Locale.parse("en-US")?
+    let en_h23 = Locale.parse("en-US-u-hc-h23")?
+    let de = Locale.parse("de-DE")?
+    let ja = Locale.parse("ja-JP")?
+
+    let dec26 = std.time.date(2026i32, 12u8, 26u8)?
+    let dec28 = std.time.date(2026i32, 12u8, 28u8)?
+    let jan3 = std.time.date(2027i32, 1u8, 3u8)?
+    let nov10 = std.time.date(2026i32, 11u8, 10u8)?
+
+    // Same-month, cross-month, cross-year, and identical collapsing.
+    assert format_date_range(en, dec26, dec28, .YMMMd) == "Dec 26\u{2009}\u{2013}\u{2009}28, 2026"
+    assert format_date_range(en, nov10, dec28, .YMMMd) == "Nov 10\u{2009}\u{2013}\u{2009}Dec 28, 2026"
+    assert format_date_range(en, dec28, jan3, .YMMMd) == "Dec 28, 2026\u{2009}\u{2013}\u{2009}Jan 3, 2027"
+    assert format_date_range(en, dec26, dec26, .YMMMd) == "Dec 26, 2026"
+    assert format_date_range(de, dec26, dec28, .YMMMd) == "26.\u{2013}28. Dez. 2026"
+    assert format_date_range(ja, dec26, dec28, .YMMMd) == "2026年12月26日\u{FF5E}28日"
+
+    // YMMMM collapses when year & month match even if day differs; TimeShort collapses Date endpoints.
+    assert format_date_range(en, dec26, dec28, .YMMMM) == "December 2026"
+    assert format_date_range(en, dec26, dec28, .TimeShort) == "12:00\u{202F}AM"
+    let leap1 = std.time.date(2024i32, 2u8, 28u8)?
+    let leap2 = std.time.date(2024i32, 2u8, 29u8)?
+    assert format_date_range(en, leap1, leap2, .YMMMd) == "Feb 28\u{2009}\u{2013}\u{2009}29, 2024"
+    let zh_hant = Locale.parse("zh-Hant")?
+    provide { DataProvider.Baked } {
+        assert DataProvider.date_interval_pattern(zh_hant, .YMMMd, .Fallback) == "{0}\u{2009}\u{2013}\u{2009}{1}"
+    }
+
+    // Time ranges honoring AM/PM collapse, midnight crossing, and -u-hc-h23.
+    let t9 = std.time.TimeOfDay { hour: 9u8, minute: 0u8, second: 0u8, nano: 0u32 }
+    let t11 = std.time.TimeOfDay { hour: 11u8, minute: 30u8, second: 0u8, nano: 0u32 }
+    let t14 = std.time.TimeOfDay { hour: 14u8, minute: 30u8, second: 0u8, nano: 0u32 }
+    let t2355 = std.time.TimeOfDay { hour: 23u8, minute: 55u8, second: 0u8, nano: 0u32 }
+    let t0005 = std.time.TimeOfDay { hour: 0u8, minute: 5u8, second: 0u8, nano: 0u32 }
+    assert format_time_range(en, t9, t11) == "9:00\u{2009}\u{2013}\u{2009}11:30\u{202F}AM"
+    assert format_time_range(en, t9, t14) == "9:00\u{202F}AM\u{2009}\u{2013}\u{2009}2:30\u{202F}PM"
+    assert format_time_range(en, t2355, t0005) == "11:55\u{202F}PM\u{2009}\u{2013}\u{2009}12:05\u{202F}AM"
+    assert format_time_range(en, t9, t9) == "9:00\u{202F}AM"
+    assert format_time_range(en_h23, t9, t11) == "09:00\u{2009}\u{2013}\u{2009}11:30"
+    assert format_time_range(de, t9, t11) == "09:00\u{2013}11:30 Uhr"
+}
+
+test "structured format_to_parts (NumberPart, DatePart, ListPart) matches format_* byte-for-byte" {
+    let en = Locale.parse("en-US")?
+    let de = Locale.parse("de-DE")?
+    let fr = Locale.parse("fr-FR")?
+    let pl = Locale.parse("pl-PL")?
+    let hi = Locale.parse("hi-IN")?
+    let zh = Locale.parse("zh-Hans")?
+
+    // NumberPart: decimal, currency (Standard + Accounting), percent, compact, MeasureUnit.
+    let val = decimal.Decimal.parse("-1234567.89")?
+    let d_parts = format_decimal_to_parts(hi, val, NumberOptions.fixed(2u8))
+    assert number_parts_to_str(d_parts.view_of()) == format_decimal(hi, val, NumberOptions.fixed(2u8))
+    assert d_parts[0u64].kind == .MinusSign
+    assert d_parts[1u64].kind == .Integer && d_parts[1u64].value == "12"
+    assert d_parts[2u64].kind == .Group && d_parts[2u64].value == ","
+    assert d_parts[d_parts.len() - 2u64].kind == .Decimal
+    assert d_parts[d_parts.len() - 1u64].kind == .Fraction && d_parts[d_parts.len() - 1u64].value == "89"
+
+    let acct = CurrencyOptions { style: .Accounting, display: .NarrowSymbol, rounding: .HalfEven, fraction_digits: .None }
+    let c_parts = format_currency_to_parts(en, decimal.Decimal.parse("-19.99")?, .USD, acct)
+    assert number_parts_to_str(c_parts.view_of()) == format_currency(en, decimal.Decimal.parse("-19.99")?, .USD, acct)
+    assert c_parts[0u64] == NumberPart { kind: .Literal, value: "(" }
+    assert c_parts[1u64] == NumberPart { kind: .Currency, value: "$" }
+    assert c_parts[c_parts.len() - 1u64] == NumberPart { kind: .Literal, value: ")" }
+
+    let p_parts = format_percent_to_parts(fr, decimal.Decimal.parse("78.5")?, 1u8)
+    assert number_parts_to_str(p_parts.view_of()) == format_percent_decimal(fr, decimal.Decimal.parse("78.5")?, 1u8)
+    assert p_parts[p_parts.len() - 1u64] == NumberPart { kind: .PercentSign, value: "%" }
+
+    let k_parts = format_compact_to_parts(de, decimal.Decimal.from_i64(1_200_000i64))
+    assert number_parts_to_str(k_parts.view_of()) == format_compact_decimal(de, decimal.Decimal.from_i64(1_200_000i64))
+    assert k_parts[k_parts.len() - 1u64].kind == .Compact
+
+    let m_opts = MeasureOptions.default().with_width(.Long).with_number(NumberOptions.fixed(0u8))
+    let u_parts = format_measure_to_parts(pl, decimal.Decimal.from_i64(5i64), .Length(.Kilometer), m_opts)
+    assert number_parts_to_str(u_parts.view_of()) == format_measure(pl, decimal.Decimal.from_i64(5i64), .Length(.Kilometer), m_opts)
+    assert u_parts[0u64] == NumberPart { kind: .Integer, value: "5" }
+    assert u_parts[u_parts.len() - 1u64] == NumberPart { kind: .Unit, value: "kilometrów" }
+
+    let per_parts = format_measure_to_parts(zh, decimal.Decimal.from_i64(5i64), .Per(.Volume(.Liter), .Length(.Kilometer)), m_opts)
+    assert number_parts_to_str(per_parts.view_of()) == format_measure(zh, decimal.Decimal.from_i64(5i64), .Per(.Volume(.Liter), .Length(.Kilometer)), m_opts)
+
+    // Leading unit prefix with trailing whitespace splits cleanly into Unit + Literal + Integer + Literal + Unit.
+    let ja = Locale.parse("ja-JP")?
+    let ja_c_parts = format_measure_to_parts(ja, decimal.Decimal.from_i64(22i64), .Temperature(.Celsius), m_opts)
+    assert number_parts_to_str(ja_c_parts.view_of()) == "摂氏 22 度"
+    assert ja_c_parts.len() == 5u64
+    assert ja_c_parts[0u64] == NumberPart { kind: .Unit, value: "摂氏" }
+    assert ja_c_parts[1u64] == NumberPart { kind: .Literal, value: " " }
+    assert ja_c_parts[2u64] == NumberPart { kind: .Integer, value: "22" }
+    assert ja_c_parts[3u64] == NumberPart { kind: .Literal, value: " " }
+    assert ja_c_parts[4u64] == NumberPart { kind: .Unit, value: "度" }
+
+    // LDML week-year 'Y', escaped single quotes ('' and '''K'''), and 'K'/'k' hour symbols in DateSkeleton + DatePart.
+    let mid_dt = std.time.DateTime { date: std.time.date(2026i32, 12u8, 26u8)?, time: std.time.TimeOfDay { hour: 0u8, minute: 5u8, second: 0u8, nano: 0u32 } }
+    let q_parts = provide { DataProvider.Baked } {
+        render_ldml_pattern_to_parts_provider(en, mid_dt, "LLL Y '''K''' K:mm k:mm ''")
+    }
+    assert date_parts_to_str(q_parts.view_of()) == "Dec 2026 'K' 0:05 24:05 '"
+    assert q_parts[0u64] == DatePart { kind: .Month, value: "Dec" }
+    assert q_parts[2u64] == DatePart { kind: .Year, value: "2026" }
+    assert q_parts[3u64] == DatePart { kind: .Literal, value: " 'K' " }
+    assert q_parts[4u64] == DatePart { kind: .Hour, value: "0" }
+    assert q_parts[8u64] == DatePart { kind: .Hour, value: "24" }
+    assert q_parts[q_parts.len() - 1u64] == DatePart { kind: .Literal, value: " '" }
+
+    // DatePart: DateStyle, TimeStyle, DateTime, DateSkeleton.
+    let dec26 = std.time.date(2026i32, 12u8, 26u8)?
+    let tod = std.time.TimeOfDay { hour: 15u8, minute: 30u8, second: 45u8, nano: 0u32 }
+    let dt = std.time.DateTime { date: dec26, time: tod }
+    let test_locs = [en.clone(), de.clone(), pl.clone(), zh.clone()]
+    for st in [DateStyle.Short, .Medium, .Long, .Full] {
+        for loc in test_locs {
+            let dp = format_date_to_parts(loc, dec26, st)
+            assert date_parts_to_str(dp.view_of()) == format_date(loc, dec26, st)
+        }
+    }
+    let tp = format_time_to_parts(en, tod, .Medium, .Auto)
+    assert date_parts_to_str(tp.view_of()) == format_time(en, tod, .Medium, .Auto)
+    assert tp[0u64] == DatePart { kind: .Hour, value: "3" }
+    assert tp[tp.len() - 1u64] == DatePart { kind: .DayPeriod, value: "PM" }
+
+    let dtp = format_datetime_to_parts(en, dt, .Medium, .Short)
+    assert date_parts_to_str(dtp.view_of()) == format_datetime(en, dt, .Medium, .Short)
+
+    let skp = format_date_skeleton_to_parts(en, dt, .YQQQ)
+    assert date_parts_to_str(skp.view_of()) == format_datetime_skeleton(en, dt, .YQQQ)
+    assert skp[0u64] == DatePart { kind: .Quarter, value: "Q4" }
+    assert skp[skp.len() - 1u64] == DatePart { kind: .Year, value: "2026" }
+
+    // ListPart: empty, 1, 2, 3+ across Conjunction, Disjunction, Unit.
+    let empty: Vec<str> = []
+    assert format_list_to_parts(en, empty.view_of(), .Conjunction).is_empty()
+    let three = ["PNG", "JPEG", "WebP"]
+    let lp_en = format_list_to_parts(en, three, .Conjunction)
+    assert list_parts_to_str(lp_en.view_of()) == format_list(en, three, .Conjunction)
+    assert lp_en[0u64] == ListPart { kind: .Element, value: "PNG" }
+    assert lp_en[3u64] == ListPart { kind: .Literal, value: ", and " }
+    assert lp_en[4u64] == ListPart { kind: .Element, value: "WebP" }
+
+    let lp_fr = format_list_to_parts(fr, three, .Conjunction)
+    assert list_parts_to_str(lp_fr.view_of()) == format_list(fr, three, .Conjunction)
+    let lp_zh = format_list_to_parts(zh, three, .Unit)
+    assert list_parts_to_str(lp_zh.view_of()) == format_list(zh, three, .Unit)
+}
+
+test "all Phase 6 *_with_provider range, skeleton, and format_to_parts APIs work with Baked and Blob DataProvider" {
+    let en = Locale.parse("en-US")?
+    let pl = Locale.parse("pl-PL")?
+    let haw = Locale.parse("haw")?
+    let d1 = std.time.date(2026i32, 12u8, 26u8)?
+    let t1 = std.time.TimeOfDay { hour: 9u8, minute: 0u8, second: 0u8, nano: 0u32 }
+    let t2 = std.time.TimeOfDay { hour: 11u8, minute: 30u8, second: 0u8, nano: 0u32 }
+    let dt = std.time.DateTime { date: d1, time: t1 }
+
+    let raw = make_test_bdat_pack_v15()
+    let blob = BlobProvider.from_bytes(move raw)?
+
+    provide { DataProvider.Blob(blob) } {
+        let n0 = NumberOptions.fixed(0u8)
+        let m_opts = MeasureOptions.default().with_width(.Long).with_number(n0)
+        assert format_currency_range_with_provider(haw, decimal.Decimal.from_i64(10i64), decimal.Decimal.from_i64(25i64), .USD, CurrencyOptions.default()) == "$10.00..$25.00"
+        let pbuf = std.bytes.Bytes.with_capacity(32u64)
+        format_percent_range_with_provider_into(haw, decimal.Decimal.from_i64(10i64), decimal.Decimal.from_i64(20i64), 0u8, mut pbuf)
+        assert (try pbuf.to_str()).ok() == .Some("10..20%")
+        assert format_measure_range_with_provider(haw, decimal.Decimal.from_i64(1i64), decimal.Decimal.from_i64(5i64), .Length(.Kilometer), m_opts) == "1..5 kilomitas"
+        assert format_datetime_skeleton_with_provider(haw, dt, .YMMMd) == "26 Dec 2026 HAW"
+        assert format_time_range_with_provider(en, t1, t2) == "9:00\u{2009}\u{2013}\u{2009}11:30\u{202F}AM"
+
+        let dp = format_decimal_to_parts_with_provider(en, decimal.Decimal.parse("1234.56")?, NumberOptions.fixed(2u8))
+        assert number_parts_to_str(dp.view_of()) == "1,234.56"
+        let cp = format_currency_to_parts_with_provider(en, decimal.Decimal.parse("19.99")?, .USD, CurrencyOptions.default())
+        assert number_parts_to_str(cp.view_of()) == "$19.99"
+        let mp = format_measure_to_parts_with_provider(haw, decimal.Decimal.from_i64(5i64), .Length(.Kilometer), m_opts)
+        assert number_parts_to_str(mp.view_of()) == "5 kilomitas"
+
+        let dtp = format_date_to_parts_with_provider(pl, d1, .Long)
+        assert date_parts_to_str(dtp.view_of()) == format_date(pl, d1, .Long)
+        let tp = format_time_to_parts_with_provider(en, t2, .Short, .Auto)
+        assert date_parts_to_str(tp.view_of()) == "11:30\u{00A0}AM"
+    }
+}

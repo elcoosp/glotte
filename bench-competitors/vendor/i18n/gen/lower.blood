@@ -1,0 +1,341 @@
+/// Direct zero-boxing Blood template lowering for `i18n.gen`, compiling static literals,
+/// typed placeholders, and simple MF2 patterns/formatters/allowlisted markup into direct
+/// native Blood code (with infallible static-template fallback for complex MF2).
+namespace i18n.gen
+
+/// Returns `true` when `tpl` is a pure literal with zero braces, escapes, or markup.
+priv fn is_pure_literal_template(tpl: str) -> bool {
+    let raw: [u8] = tpl
+    let i = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if b == 123u8 || b == 125u8 || b == 92u8 { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+/// HTML-escapes a compile-time constant literal string while lowering BiDi isolates to `<bdi>`.
+priv fn escape_static_html(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16u64)
+    i18n.escape_html_bdi_into(s, mut out)
+    (try out.into_str()).ok() ?? ""
+}
+
+/// Attempts to lower a single ICU1 or MF2 template directly into zero-boxing Blood
+/// statements writing to `mut out: std.bytes.Bytes`.
+/// Returns `true` on success; `false` triggers the infallible `i18n.format_message*` fallback.
+priv fn try_lower_template_into(
+    tpl: str,
+    params: [GenParam],
+    as_html: bool,
+    indent: str,
+    mut out: std.text.Builder,
+) -> bool {
+    if is_pure_literal_template(tpl) {
+        let lit = if as_html { escape_static_html(tpl) } else { tpl.clone() }
+        if !lit.is_empty() {
+            out.push_str(indent)
+            out.push_str("out.push_str(")
+            push_blood_str_literal(lit, mut out)
+            out.push_str(")\n")
+        }
+        return true
+    }
+    if i18n.is_mf2_template(tpl) {
+        return try_lower_simple_mf2_into(tpl, params, as_html, indent, mut out)
+    }
+    try_lower_simple_icu_into(tpl, params, as_html, indent, .None, mut out)
+}
+
+priv fn find_param(params: [GenParam], raw_name: str) -> Option<GenParam> {
+    let i = 0u64
+    while i < params.len() {
+        if params[i].raw_name == raw_name { return .Some(params[i].clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Emits a zero-alloc write statement for a numeric/date formatter, escaping any HTML-significant
+/// bytes (including Swiss `de-CH`/`it-CH` `'` -> `&#39;`) in-place when `as_html` is `true`.
+priv fn emit_html_guarded_stmt(stmt: str, as_html: bool, indent: str, mut out: std.text.Builder) {
+    if as_html {
+        out.push_str(indent)
+        out.push_str("{ let h0 = out.len(); ")
+        out.push_str(stmt)
+        out.push_str("; i18n.escape_html_tail_into(mut out, h0) }\n")
+    } else {
+        out.push_str(indent)
+        out.push_str(stmt)
+        out.push_byte(10u8)
+    }
+}
+
+priv fn emit_param_format_into(
+    p: GenParam,
+    as_html: bool,
+    mf2_bidi: bool,
+    indent: str,
+    mut out: std.text.Builder,
+) -> bool {
+    let f = p.field_ident
+    match p.value_type {
+        .Text => {
+            if mf2_bidi {
+                out.push_str(indent)
+                out.push_str("if i18n.TextDirection.detect(args.$f) is .Some(dir) {\n")
+                out.push_str(indent)
+                out.push_str("    if dir != loc.direction() {\n")
+                if as_html {
+                    out.push_str(indent)
+                    out.push_str("        out.push_str(\"<bdi>\")\n")
+                    out.push_str(indent)
+                    out.push_str("        i18n.escape_html_bdi_into(args.$f, mut out)\n")
+                    out.push_str(indent)
+                    out.push_str("        out.push_str(\"</bdi>\")\n")
+                } else {
+                    out.push_str(indent)
+                    out.push_str("        out.push_str(i18n.BIDI_FSI)\n")
+                    out.push_str(indent)
+                    out.push_str("        out.push_str(args.$f)\n")
+                    out.push_str(indent)
+                    out.push_str("        out.push_str(i18n.BIDI_PDI)\n")
+                }
+                out.push_str(indent)
+                out.push_str("    } else {\n")
+                out.push_str(indent)
+                if as_html {
+                    out.push_str("        i18n.escape_html_bdi_into(args.$f, mut out)\n")
+                } else {
+                    out.push_str("        out.push_str(args.$f)\n")
+                }
+                out.push_str(indent)
+                out.push_str("    }\n")
+                out.push_str(indent)
+                out.push_str("} else {\n")
+                out.push_str(indent)
+                if as_html {
+                    out.push_str("    i18n.escape_html_bdi_into(args.$f, mut out)\n")
+                } else {
+                    out.push_str("    out.push_str(args.$f)\n")
+                }
+                out.push_str(indent)
+                out.push_str("}\n")
+            } else {
+                out.push_str(indent)
+                if as_html {
+                    out.push_str("i18n.escape_html_bdi_into(args.$f, mut out)\n")
+                } else {
+                    out.push_str("out.push_str(args.$f)\n")
+                }
+            }
+            true
+        }
+        .Int => { emit_html_guarded_stmt("i18n.format_i64_into(loc, args.$f, mut out)", as_html, indent, mut out); true }
+        .UInt => { emit_html_guarded_stmt("i18n.format_u64_into(loc, args.$f, mut out)", as_html, indent, mut out); true }
+        .Decimal => { emit_html_guarded_stmt("i18n.format_decimal_into(loc, args.$f, i18n.NumberOptions.default(), mut out)", as_html, indent, mut out); true }
+        .Date => { emit_html_guarded_stmt("i18n.format_date_into(loc, args.$f, .Medium, mut out)", as_html, indent, mut out); true }
+        .Time => { emit_html_guarded_stmt("i18n.format_time_into(loc, args.$f, .Short, .Auto, mut out)", as_html, indent, mut out); true }
+        .DateTime => { emit_html_guarded_stmt("i18n.format_datetime_into(loc, args.$f, .Medium, .Short, mut out)", as_html, indent, mut out); true }
+        .List => {
+            if as_html {
+                out.push_str(indent)
+                out.push_str("i18n.escape_html_bdi_into(i18n.format_list(loc, args.$f.view_of(), .Conjunction), mut out)\n")
+            } else {
+                out.push_str(indent)
+                out.push_str("i18n.format_list_into(loc, args.$f.view_of(), .Conjunction, mut out)\n")
+            }
+            true
+        }
+        .Unit => false
+    }
+}
+
+/// Lowers simple single-pattern MF2 templates (`Hello, {$name}!`, `Save {#bold}{$n} files{/bold}`)
+/// with no `.local` and direct zero-boxing formatters/allowlisted markup tags.
+priv fn try_lower_simple_mf2_into(
+    tpl: str,
+    params: [GenParam],
+    as_html: bool,
+    indent: str,
+    mut out: std.text.Builder,
+) -> bool {
+    let trimmed = tpl.trim()
+    if trimmed.starts_with(".input") || trimmed.starts_with(".match") {
+        return try_lower_mf2_plural_match_into(tpl, params, as_html, indent, mut out)
+    }
+    if trimmed.starts_with(".local") { return false }
+    try_lower_mf2_pattern_into(tpl, params, as_html, indent, mut out)
+}
+
+priv fn try_lower_mf2_expr_into(
+    inner: str,
+    params: [GenParam],
+    as_html: bool,
+    indent: str,
+    mut out: std.text.Builder,
+) -> bool {
+    if !inner.starts_with("$") || inner.contains("@") { return false }
+    if !inner.contains(" ") && !inner.contains("\t") && !inner.contains(":") {
+        let .Some(p) = find_param(params, inner[1u64..inner.len()]) else { return false }
+        return emit_param_format_into(p, as_html, true, indent, mut out)
+    }
+    let raw: [u8] = inner
+    let n = raw.len()
+    let pos = 1u64
+    while pos < n && !is_space(raw[pos]) && raw[pos] != 58u8 { pos = pos + 1u64 }
+    if pos == 1u64 { return false }
+    let .Some(p) = find_param(params, inner[1u64..pos]) else { return false }
+    let rest = inner[pos..n].trim()
+    let f = p.field_ident
+
+    if rest == ":number" || rest == ":decimal" {
+        if p.value_type == .Int || p.value_type == .UInt || p.value_type == .Decimal {
+            return emit_param_format_into(p, as_html, true, indent, mut out)
+        }
+        return false
+    }
+    if rest == ":integer" {
+        match p.value_type {
+            .Int => { emit_html_guarded_stmt("i18n.format_i64_into(loc, args.$f, mut out)", as_html, indent, mut out); return true }
+            .UInt => { emit_html_guarded_stmt("i18n.format_u64_into(loc, args.$f, mut out)", as_html, indent, mut out); return true }
+            .Decimal => { emit_html_guarded_stmt("i18n.format_decimal_into(loc, args.$f, i18n.NumberOptions.fixed(0u8), mut out)", as_html, indent, mut out); return true }
+            _ => return false
+        }
+    }
+    if rest == ":percent" {
+        match p.value_type {
+            .Int => { emit_html_guarded_stmt("i18n.format_percent_i64_into(loc, args.$f, mut out)", as_html, indent, mut out); return true }
+            .Decimal => { emit_html_guarded_stmt("i18n.format_percent_decimal_into(loc, args.$f, args.$f.scale(), mut out)", as_html, indent, mut out); return true }
+            _ => return false
+        }
+    }
+    if rest == ":compact" {
+        match p.value_type {
+            .Int => { emit_html_guarded_stmt("i18n.format_compact_into(loc, args.$f, mut out)", as_html, indent, mut out); return true }
+            .Decimal => { emit_html_guarded_stmt("i18n.format_compact_decimal_into(loc, args.$f, mut out)", as_html, indent, mut out); return true }
+            _ => return false
+        }
+    }
+    if (rest == ":bytes" || rest == ":bytes base=decimal" || rest == ":bytes base=binary") && p.value_type == .UInt {
+        let base_lit = if rest.ends_with("binary") { ".Binary" } else { ".Decimal" }
+        emit_html_guarded_stmt("i18n.format_bytes_auto_into(loc, args.$f, $base_lit, mut out)", as_html, indent, mut out)
+        return true
+    }
+    if rest.starts_with(":currency ") && p.value_type == .Decimal {
+        let opt = rest[10u64..rest.len()].trim()
+        let raw_code = if opt.starts_with("currency=") {
+            opt[9u64..opt.len()].trim()
+        } else if opt.starts_with("code=") {
+            opt[5u64..opt.len()].trim()
+        } else {
+            ""
+        }
+        if !raw_code.is_empty() && !raw_code.contains(" ") && !raw_code.contains("\t") {
+            if (try i18n.CurrencyCode.parse(raw_code)).ok() is .Some(cc) {
+                let iso = cc.as_str()
+                emit_html_guarded_stmt(
+                    "i18n.format_currency_into(loc, args.$f, .$iso, i18n.CurrencyOptions.default(), mut out)",
+                    as_html, indent, mut out,
+                )
+                return true
+            }
+        }
+        return false
+    }
+    if rest.starts_with(":unit ") && p.value_type == .Decimal {
+        let opt = rest[6u64..rest.len()].trim()
+        if opt.starts_with("unit=") {
+            let uid = opt[5u64..opt.len()].trim()
+            if !uid.is_empty() && !uid.contains(" ") && !uid.contains("\t") && !uid.contains("\"") && !uid.contains("\\") {
+                if i18n.MeasureUnit.parse(uid).is_some() {
+                    emit_html_guarded_stmt(
+                        "if i18n.MeasureUnit.parse(\"$uid\") is .Some(u) { i18n.format_measure_into(loc, args.$f, u, i18n.MeasureOptions.default(), mut out) }",
+                        as_html, indent, mut out,
+                    )
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    if rest == ":date" && p.value_type == .Date { return emit_param_format_into(p, as_html, true, indent, mut out) }
+    if rest == ":time" && p.value_type == .Time { return emit_param_format_into(p, as_html, true, indent, mut out) }
+    if rest == ":datetime" && p.value_type == .DateTime { return emit_param_format_into(p, as_html, true, indent, mut out) }
+    if rest == ":list" && p.value_type == .List { return emit_param_format_into(p, as_html, true, indent, mut out) }
+    false
+}
+
+priv fn try_lower_mf2_pattern_into(
+    tpl: str,
+    params: [GenParam],
+    as_html: bool,
+    indent: str,
+    mut out: std.text.Builder,
+) -> bool {
+    let staged = std.text.Builder.with_capacity(tpl.len() * 2u64 + 64u64)
+    let raw: [u8] = tpl
+    let n = raw.len()
+    let i = 0u64
+    let lit_start = 0u64
+
+    while i < n {
+        let b = raw[i]
+        if b == 92u8 || b == 125u8 { return false }
+        if b == 123u8 {
+            if i > lit_start {
+                let piece = if as_html { escape_static_html(tpl[lit_start..i]) } else { tpl[lit_start..i].clone() }
+                staged.push_str(indent)
+                staged.push_str("out.push_str(")
+                push_blood_str_literal(piece, mut staged)
+                staged.push_str(")\n")
+            }
+            let close = find_balanced_brace(raw, i, n)
+            if close >= n { return false }
+            let inner = tpl[(i + 1u64)..close].trim()
+            if inner.starts_with("#") {
+                if inner.contains(" ") || inner.contains("\t") || inner.contains("=") || inner.contains("@") {
+                    return false
+                }
+                let standalone = inner.ends_with("/")
+                let tname = if standalone { inner[1u64..(inner.len() - 1u64)] } else { inner[1u64..inner.len()] }
+                let tag_html = static_allowlisted_tag(tname, standalone)
+                if tag_html.is_empty() { return false }
+                if as_html {
+                    staged.push_str(indent)
+                    staged.push_str("out.push_str(\"<$tag_html>\")\n")
+                }
+            } else if inner.starts_with("/") {
+                if inner.contains(" ") || inner.contains("@") { return false }
+                let tname = inner[1u64..inner.len()]
+                let tag_html = static_allowlisted_tag(tname, false)
+                if tag_html.is_empty() { return false }
+                if as_html {
+                    staged.push_str(indent)
+                    staged.push_str("out.push_str(\"</$tag_html>\")\n")
+                }
+            } else if !try_lower_mf2_expr_into(inner, params, as_html, indent, mut staged) {
+                return false
+            }
+            i = close + 1u64
+            lit_start = i
+            continue
+        }
+        i = i + 1u64
+    }
+    if n > lit_start {
+        let piece = if as_html { escape_static_html(tpl[lit_start..n]) } else { tpl[lit_start..n].clone() }
+        staged.push_str(indent)
+        staged.push_str("out.push_str(")
+        push_blood_str_literal(piece, mut staged)
+        staged.push_str(")\n")
+    }
+    out.push_str(staged.finish())
+    true
+}
+
+priv fn static_allowlisted_tag(name: str, standalone: bool) -> str {
+    let .Some(tag) = i18n.allowlisted_html_tag(name, standalone) else { return "" }
+    if tag == "a" { "" } else { tag }
+}

@@ -1,0 +1,419 @@
+/// Catalog key metadata (`KeyMetadata`, `PlaceholderSpec`, `PlaceholderType`),
+/// template placeholder type inference, ARB contract auditing, and zero-allocation
+/// static locale resolution for `i18n.gen`.
+namespace i18n
+
+/// Declared or inferred value type for a message placeholder parameter.
+@derive(Copy, Eq, Show)
+pub enum PlaceholderType {
+    /// UTF-8 text string (`str`, `MessageArg.Text`).
+    Text
+    /// Signed 64-bit integer (`i64`, `MessageArg.Int`).
+    Int
+    /// Unsigned 64-bit integer (`u64`, `MessageArg.UInt`).
+    UInt
+    /// Exact decimal number (`decimal.Decimal`, `MessageArg.Decimal`).
+    Decimal
+    /// Civil calendar date (`std.time.Date`, `MessageArg.Date`).
+    Date
+    /// Civil time of day (`std.time.TimeOfDay`, `MessageArg.Time`).
+    Time
+    /// Civil date and time (`std.time.DateTime`, `MessageArg.DateTime`).
+    DateTime
+    /// List of strings (`Vec<str>`, `MessageArg.List`).
+    List
+    /// Exact decimal quantity paired with a CLDR unit identifier (`UnitValue`, `MessageArg.Unit`).
+    Unit
+}
+
+/// Returns the canonical lowercase ARB/codegen type name for `t`.
+pub fn PlaceholderType.as_str(t: PlaceholderType) -> str {
+    match t {
+        .Text => "str"
+        .Int => "i64"
+        .UInt => "u64"
+        .Decimal => "Decimal"
+        .Date => "Date"
+        .Time => "Time"
+        .DateTime => "DateTime"
+        .List => "List"
+        .Unit => "Unit"
+    }
+}
+
+/// Parses a case-insensitive ARB or Blood placeholder type string (e.g. `"String"`,
+/// `"str"`, `"int"`, `"i64"`, `"u64"`, `"num"`, `"double"`, `"Decimal"`, `"Date"`,
+/// `"Time"`, `"DateTime"`, `"List"`, `"Unit"`).
+pub fn PlaceholderType.parse(raw: str) -> Option<PlaceholderType> {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "str" | "string" | "text" => .Some(.Text)
+        "int" | "i64" | "i32" | "integer" => .Some(.Int)
+        "uint" | "u64" | "u32" | "usize" => .Some(.UInt)
+        "decimal" | "double" | "num" | "number" | "currency" => .Some(.Decimal)
+        "date" => .Some(.Date)
+        "time" | "timeofday" => .Some(.Time)
+        "datetime" => .Some(.DateTime)
+        "list" | "list<str>" | "vec<str>" | "[str]" => .Some(.List)
+        "unit" | "unitvalue" => .Some(.Unit)
+        _ => .None
+    }
+}
+
+/// Returns the canonical Blood type expression used by `i18n.gen` for `t`.
+pub fn PlaceholderType.blood_type(t: PlaceholderType) -> str {
+    match t {
+        .Text => "str"
+        .Int => "i64"
+        .UInt => "u64"
+        .Decimal => "decimal.Decimal"
+        .Date => "std.time.Date"
+        .Time => "std.time.TimeOfDay"
+        .DateTime => "std.time.DateTime"
+        .List => "Vec<str>"
+        .Unit => "i18n.UnitValue"
+    }
+}
+
+/// Returns `true` when the Blood type for `t` implements `Copy`.
+pub fn PlaceholderType.is_copy(t: PlaceholderType) -> bool {
+    match t {
+        .Text | .List | .Unit => false
+        _ => true
+    }
+}
+
+/// Strongly-typed measurement quantity pairing an exact `decimal.Decimal` with a CLDR unit
+/// identifier (used by `i18n.gen` for dynamic `:unit` placeholders).
+@derive(Eq, Show)
+pub struct UnitValue {
+    /// Exact numeric quantity.
+    pub value: decimal.Decimal
+    /// CLDR unit identifier (e.g. `"kilometer"`, `"celsius"`, `"liter-per-100-kilometer"`).
+    pub unit: str
+}
+
+/// Typed placeholder contract declared by ARB `@key` metadata or inferred from a template.
+@derive(Eq, Show)
+pub struct PlaceholderSpec {
+    /// Placeholder variable name.
+    pub name: str
+    /// Expected Blood/ARB value type.
+    pub value_type: PlaceholderType
+    /// Optional ARB format hint (e.g. `"compact"`, `"currency"`, `"yMd"`).
+    pub format: Option<str> = .None
+    /// Optional translator example value.
+    pub example: Option<str> = .None
+    /// Optional translator note for this placeholder.
+    pub description: Option<str> = .None
+    /// Whether `value_type` was explicitly declared (`false` when an ARB entry omitted `"type"`).
+    pub type_declared: bool = true
+}
+
+/// Translator metadata and typed placeholder contracts attached to a catalog entry.
+@derive(Eq, Show)
+pub struct KeyMetadata {
+    /// Human-readable translator description (e.g. ARB `@key.description`, XLIFF `<note>`, PO `#.`).
+    pub description: Option<str> = .None
+    /// Optional disambiguation context (e.g. Gettext `msgctxt` or ARB `@key.context`).
+    pub context: Option<str> = .None
+    /// Optional original plural source string (e.g. Gettext `msgid_plural`).
+    pub plural_source: Option<str> = .None
+    /// Declared typed placeholder contracts for this key.
+    pub placeholders: Vec<PlaceholderSpec> = []
+}
+
+/// Returns the sorted list of all message keys present in the catalog's `base_locale`.
+pub fn Catalog.keys(c: Catalog) -> Vec<str> {
+    c.locale_keys(c.base_locale)
+}
+
+/// Returns the sorted list of all message keys explicitly stored in `locale` (without fallback).
+pub fn Catalog.locale_keys(c: Catalog, locale: Locale) -> Vec<str> {
+    let out: Vec<str> = []
+    if locale_index_find(c.locale_index.view_of(), locale) is .Some(bid) {
+        let raw_keys = c.bundles[bid.to_u64()].entries.keys_view()
+        let i = 0u64
+        while i < raw_keys.len() {
+            out.push(raw_keys[i].clone())
+            i = i + 1u64
+        }
+        out.sort()
+    }
+    out
+}
+
+/// Returns the exact template stored for `(locale, key)` without walking fallback locales.
+pub fn Catalog.locale_template(c: Catalog, locale: Locale, key: str) -> Option<str> {
+    if locale_index_find(c.locale_index.view_of(), locale) is .Some(bid) {
+        if c.bundles[bid.to_u64()].entries.get_view_str(key) is .Some(tid) {
+            return .Some(c.templates[tid.to_u64()].clone())
+        }
+    }
+    .None
+}
+
+/// Attaches `metadata` (description, context, typed placeholder contracts) to `key`
+/// on the catalog's `base_locale`.
+pub fn Catalog.set_metadata(mut c: Catalog, key: str, metadata: KeyMetadata) {
+    c.set_metadata_for(c.base_locale, key, metadata)
+}
+
+/// Attaches `metadata` to `(locale, key)`.
+pub fn Catalog.set_metadata_for(mut c: Catalog, locale: Locale, key: str, metadata: KeyMetadata) {
+    let skey = meta_store_key(locale, key)
+    let encoded = encode_key_metadata(metadata)
+    let store = match move c.metadata_store {
+        .Some(m) => m
+        .None => std.SecureMap.with_key<str, u32>(c.sip_key)
+    }
+    if store.get_view_str(skey) is .Some(mid) {
+        c.metadata_values[mid.to_u64()] = move encoded
+    } else {
+        let mid = c.metadata_values.len().to_u32()
+        c.metadata_values.push(move encoded)
+        store.insert(move skey, mid)
+    }
+    c.metadata_store = .Some(move store)
+}
+
+/// Returns the `KeyMetadata` attached to `key` on the catalog's `base_locale`, if any.
+pub fn Catalog.metadata(c: Catalog, key: str) -> Option<KeyMetadata> {
+    c.metadata_for(c.base_locale, key)
+}
+
+/// Returns the `KeyMetadata` attached to `(locale, key)`, if any.
+pub fn Catalog.metadata_for(c: Catalog, locale: Locale, key: str) -> Option<KeyMetadata> {
+    let store = match c.metadata_store {
+        .Some(m) => m
+        .None => return .None
+    }
+    let skey = meta_store_key(locale, key)
+    match store.get_view_str(skey) {
+        .Some(mid) => decode_key_metadata(c.metadata_values[mid.to_u64()])
+        .None => .None
+    }
+}
+
+/// Resolves `locale` against a static slice of canonical BCP 47 `supported_tags` using
+/// the exact script-safe BCP 47 + likely-subtag fallback algorithm of `Catalog.lookup`,
+/// returning the 0-based index of the best match or `base_index` as final fallback.
+/// Performs zero heap allocations on variant-free locales.
+pub fn resolve_static_locale(
+    locale: Locale,
+    supported_tags: [str],
+    base_index: u64,
+) -> u64
+    ensures { r => supported_tags.is_empty() || r < supported_tags.len() || r == base_index }
+{
+    if supported_tags.is_empty() {
+        return base_index
+    }
+    let req_script = effective_script_subtag(locale)
+    let bare_lang = Locale { language: locale.language }
+    let defer_bare = locale.script.is_some() && effective_script_subtag(bare_lang) != req_script
+
+    if locale.variants.is_empty() {
+        if find_tag_no_variants(locale.language, locale.script, locale.r#region, req_script, defer_bare, supported_tags) is .Some(idx) {
+            return idx
+        }
+    } else {
+        let chain = locale.fallback_chain()
+        for step in chain.as_slice() {
+            if defer_bare && step.script.is_none() && step.r#region.is_none() && step.variants.is_empty() && step.extensions.is_empty() {
+                continue
+            }
+            if find_exact_supported_tag(step, req_script, supported_tags) is .Some(idx) {
+                return idx
+            }
+        }
+    }
+
+    if locale.script.is_none() || locale.r#region.is_none() {
+        let (exp_s, exp_r) = likely_subtags_lookup(locale.language, locale.script, locale.r#region)
+        if exp_s != locale.script || exp_r != locale.r#region {
+            if find_tag_no_variants(locale.language, exp_s, exp_r, req_script, defer_bare, supported_tags) is .Some(idx) {
+                return idx
+            }
+        }
+    }
+
+    if defer_bare {
+        if find_exact_supported_tag(bare_lang, req_script, supported_tags) is .Some(idx) {
+            return idx
+        }
+    }
+
+    // Script-safe canonical language fallback (e.g. `de-AT` -> `de-DE`, `es-MX` -> `es-ES`),
+    // strictly guarded by `scripts_compatible` so `zh-TW`/`sr-Latn` never cross scripts.
+    let (lang_s, lang_r) = likely_subtags_lookup(locale.language, .None, .None)
+    if lang_r.is_some() {
+        if find_tag_no_variants(locale.language, lang_s, lang_r, req_script, true, supported_tags) is .Some(idx) {
+            return idx
+        }
+    }
+    base_index
+}
+
+priv fn find_exact_supported_tag(cand: Locale, req_script: Option<Script>, supported_tags: [str]) -> Option<u64> {
+    if !scripts_compatible(req_script, effective_script_subtag(cand)) {
+        return .None
+    }
+    let i = 0u64
+    while i < supported_tags.len() {
+        if (try Locale.parse(supported_tags[i])).ok() is .Some(sup) {
+            if sup.language == cand.language
+                && sup.script == cand.script
+                && sup.r#region == cand.r#region
+                && sup.variants.len() == cand.variants.len()
+            {
+                let v_ok = true
+                let vi = 0u64
+                while vi < sup.variants.len() {
+                    if sup.variants[vi] != cand.variants[vi] { v_ok = false; break }
+                    vi = vi + 1u64
+                }
+                if v_ok { return .Some(i) }
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn find_tag_no_variants(
+    lang: Language,
+    script: Option<Script>,
+    reg: Option<Region>,
+    req_script: Option<Script>,
+    defer_bare: bool,
+    supported_tags: [str],
+) -> Option<u64> {
+    if script.is_some() && reg.is_some() {
+        if find_exact_supported_tag(Locale { language: lang, script, r#region: reg }, req_script, supported_tags) is .Some(i) { return .Some(i) }
+        if find_exact_supported_tag(Locale { language: lang, r#region: reg }, req_script, supported_tags) is .Some(i) { return .Some(i) }
+        if find_exact_supported_tag(Locale { language: lang, script }, req_script, supported_tags) is .Some(i) { return .Some(i) }
+    } else if reg.is_some() {
+        if find_exact_supported_tag(Locale { language: lang, r#region: reg }, req_script, supported_tags) is .Some(i) { return .Some(i) }
+    } else if script.is_some() {
+        if find_exact_supported_tag(Locale { language: lang, script }, req_script, supported_tags) is .Some(i) { return .Some(i) }
+    }
+    if !defer_bare {
+        if find_exact_supported_tag(Locale { language: lang }, req_script, supported_tags) is .Some(i) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn meta_store_key(locale: Locale, key: str) -> str {
+    let tag = locale.to_bcp47()
+    let b = std.text.Builder.with_capacity(tag.len() + 1u64 + key.len())
+    b.push_str(tag)
+    b.push_byte(0u8)
+    b.push_str(key)
+    b.finish()
+}
+
+priv fn merge_staged_bundle(mut c: Catalog, locale: Locale, move staged: StagedBundle) {
+    let bid = ensure_locale_bucket(mut c, locale)
+    let sk = staged.entries.keys_view()
+    let i = 0u64
+    while i < sk.len() {
+        let k = sk[i]
+        if staged.entries.get_view_str(k) is .Some(vid) {
+            catalog_put_in_bundle(mut c, bid, k.clone(), staged.values[vid.to_u64()].clone())
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn encode_key_metadata(meta: KeyMetadata) -> str {
+    let w = std.json.Writer.with_capacity(128u64)
+    w.begin_object()
+    if meta.description is .Some(d) { w.field_str("d", d) }
+    if meta.context is .Some(cx) { w.field_str("c", cx) }
+    if meta.plural_source is .Some(ps) { w.field_str("ps", ps) }
+    if !meta.placeholders.is_empty() {
+        w.key("p")
+        w.begin_array()
+        let i = 0u64
+        while i < meta.placeholders.len() {
+            let ph = meta.placeholders[i]
+            w.begin_object()
+            w.field_str("n", ph.name)
+            w.field_str("t", ph.value_type.as_str())
+            if !ph.type_declared { w.field_bool("td", false) }
+            if ph.format is .Some(f) { w.field_str("f", f) }
+            if ph.example is .Some(ex) { w.field_str("e", ex) }
+            if ph.description is .Some(pd) { w.field_str("d", pd) }
+            w.end_object()
+            i = i + 1u64
+        }
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn decode_key_metadata(raw: str) -> Option<KeyMetadata> {
+    let bytes: [u8] = raw
+    let cur = std.json.Cursor.new(bytes)
+    if (try cur.kind()).ok() != .Some(.Object) { return .None }
+    let desc: Option<str> = .None
+    let ctx: Option<str> = .None
+    let plural_src: Option<str> = .None
+    let phs: Vec<PlaceholderSpec> = []
+    loop {
+        let .Ok(.Some(field)) = (try cur.next_field()) else { break () }
+        let .Ok(fk) = (try field.key_str()) else { return .None }
+        let vc = field.value
+        if fk == "d" {
+            desc = (try vc.as_str()).ok()
+        } else if fk == "c" {
+            ctx = (try vc.as_str()).ok()
+        } else if fk == "ps" {
+            plural_src = (try vc.as_str()).ok()
+        } else if fk == "p" && (try vc.kind()).ok() == .Some(.Array) {
+            loop {
+                let .Ok(.Some(elem)) = (try vc.next_elem()) else { break () }
+                if decode_placeholder_spec(mut elem) is .Some(sp) { phs.push(move sp) }
+            }
+        } else {
+            if (try vc.skip_value()).is_err() { return .None }
+        }
+    }
+    .Some(KeyMetadata { description: desc, context: ctx, plural_source: plural_src, placeholders: move phs })
+}
+
+priv fn decode_placeholder_spec(mut cur: std.json.Cursor) -> Option<PlaceholderSpec> {
+    if (try cur.kind()).ok() != .Some(.Object) { return .None }
+    let name: Option<str> = .None
+    let vtype: PlaceholderType = .Text
+    let type_decl = true
+    let fmt: Option<str> = .None
+    let ex: Option<str> = .None
+    let desc: Option<str> = .None
+    loop {
+        let .Ok(.Some(f)) = (try cur.next_field()) else { break () }
+        let .Ok(fk) = (try f.key_str()) else { return .None }
+        let vc = f.value
+        if fk == "n" {
+            name = (try vc.as_str()).ok()
+        } else if fk == "t" {
+            if (try vc.as_str()).ok() is .Some(ts) {
+                vtype = PlaceholderType.parse(ts) ?? .Text
+            }
+        } else if fk == "td" {
+            type_decl = (try vc.as_bool()).ok() ?? true
+        } else if fk == "f" {
+            fmt = (try vc.as_str()).ok()
+        } else if fk == "e" {
+            ex = (try vc.as_str()).ok()
+        } else if fk == "d" {
+            desc = (try vc.as_str()).ok()
+        } else {
+            if (try vc.skip_value()).is_err() { return .None }
+        }
+    }
+    let .Some(n) = name else { return .None }
+    .Some(PlaceholderSpec { name: move n, value_type: vtype, format: fmt, example: ex, description: desc, type_declared: type_decl })
+}
+

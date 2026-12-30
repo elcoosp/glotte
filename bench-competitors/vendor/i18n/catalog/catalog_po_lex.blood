@@ -1,0 +1,258 @@
+/// Bounded GNU Gettext `.po` line lexer, C-string escape decoder, and plural index parser.
+namespace i18n
+
+priv struct PoEntry {
+    at: u64
+    comment: Option<str>
+    fuzzy: bool
+    msgctxt: Option<str>
+    msgid: str
+    has_msgid: bool
+    msgid_plural: Option<str>
+    msgstr: Option<str>
+    plurals: Vec<(u64, str)>
+}
+
+priv fn new_po_entry(at: u64) -> PoEntry {
+    PoEntry {
+        at
+        comment: .None
+        fuzzy: false
+        msgctxt: .None
+        msgid: ""
+        has_msgid: false
+        msgid_plural: .None
+        msgstr: .None
+        plurals: []
+    }
+}
+
+priv fn push_po_entry_bounded(mut entries: Vec<PoEntry>, move entry: PoEntry, at: u64) -> () fails { Error } {
+    if entries.len() >= MAX_JSON_CATALOG_KEYS + 1u64 {
+        fail Error.InvalidPo { at, detail: "Gettext .po entry limit exceeded" }
+    }
+    entries.push(move entry)
+    ()
+}
+
+priv fn parse_po_comment_line(
+    po_str: str,
+    raw: [u8],
+    p: u64,
+    trim_end: u64,
+    line_start: u64,
+    mut cur: PoEntry,
+    mut active_field: u8,
+    active_idx: u64,
+    mut active_chunks: u64,
+    mut active_buf: std.bytes.Bytes,
+    mut entries: Vec<PoEntry>,
+) -> () fails { Error } {
+    if cur.has_msgid && (cur.msgstr.is_some() || !cur.plurals.is_empty() || active_field == 4u8 || active_field == 5u8) {
+        flush_po_active_field(mut cur, active_field, active_idx, mut active_buf)?
+        active_field = 0u8
+        active_chunks = 0u64
+        let prev = move cur
+        cur = new_po_entry(line_start)
+        push_po_entry_bounded(mut entries, move prev, line_start)?
+    }
+    if p + 1u64 < trim_end && raw[p + 1u64] == 46u8 {
+        let cs = skip_hws(raw, p + 2u64, trim_end)
+        let piece = po_str[cs..trim_end].clone()
+        if !piece.is_empty() {
+            cur.comment = match cur.comment {
+                .Some(prev) => .Some("$prev\n$piece")
+                .None => .Some(move piece)
+            }
+        }
+    } else if p + 1u64 < trim_end && raw[p + 1u64] == 44u8 {
+        let flags = po_str[(p + 2u64)..trim_end]
+        if po_has_flag(flags, "fuzzy") { cur.fuzzy = true }
+    }
+    ()
+}
+
+priv fn parse_po_directive_kind(po_str: str, raw: [u8], start: u64, trim_end: u64) -> (u8, u64, u64) fails { Error } {
+    let p = start
+    while p < trim_end && (is_ascii_alpha(raw[p]) || raw[p] == 95u8) { p = p + 1u64 }
+    let kw = po_str[start..p]
+    if kw == "msgctxt" { return (1u8, 0u64, p) }
+    if kw == "msgid" { return (2u8, 0u64, p) }
+    if kw == "msgid_plural" { return (3u8, 0u64, p) }
+    if kw == "msgstr" {
+        if p < trim_end && raw[p] == 91u8 {
+            let (idx, after_br) = parse_po_plural_index(raw, p, trim_end)?
+            return (5u8, idx, after_br)
+        }
+        return (4u8, 0u64, p)
+    }
+    fail Error.InvalidPo { at: start, detail: "unknown Gettext .po directive '$kw'" }
+}
+
+priv fn parse_po_entries(po_str: str) -> Vec<PoEntry> fails { Error } {
+    let raw: [u8] = po_str
+    let n = raw.len()
+    let pos = if n >= 3u64 && raw[0u64] == 0xEFu8 && raw[1u64] == 0xBBu8 && raw[2u64] == 0xBFu8 { 3u64 } else { 0u64 }
+    let entries: Vec<PoEntry> = []
+    let cur = new_po_entry(pos)
+    let active_field: u8 = 0u8
+    let active_idx = 0u64
+    let active_chunks = 0u64
+    let active_buf = std.bytes.Bytes.new()
+
+    while pos < n {
+        let line_start = pos
+        let line_end = pos
+        while line_end < n && raw[line_end] != 10u8 { line_end = line_end + 1u64 }
+        let next_pos = if line_end < n { line_end + 1u64 } else { n }
+        let trim_end = if line_end > line_start && raw[line_end - 1u64] == 13u8 { line_end - 1u64 } else { line_end }
+        let p = skip_hws(raw, line_start, trim_end)
+
+        if p >= trim_end {
+            flush_po_active_field(mut cur, active_field, active_idx, mut active_buf)?
+            active_field = 0u8; active_chunks = 0u64
+            if cur.has_msgid { push_po_entry_bounded(mut entries, move cur, line_start)? }
+            cur = new_po_entry(next_pos)
+        } else if raw[p] == 35u8 {
+            parse_po_comment_line(po_str, raw, p, trim_end, line_start, mut cur, mut active_field, active_idx, mut active_chunks, mut active_buf, mut entries)?
+        } else if raw[p] == 34u8 {
+            if active_field == 0u8 { fail Error.InvalidPo { at: p, detail: "unexpected quoted string without preceding .po keyword" } }
+            if active_chunks >= MAX_PO_LINE_CONTINUATIONS { fail Error.InvalidPo { at: p, detail: "Gettext .po string continuation limit exceeded" } }
+            decode_po_quoted_into(raw, p, trim_end, mut active_buf)?
+            active_chunks = active_chunks + 1u64
+        } else {
+            let (new_field, new_idx, after_kw) = parse_po_directive_kind(po_str, raw, p, trim_end)?
+            flush_po_active_field(mut cur, active_field, active_idx, mut active_buf)?
+            active_field = 0u8; active_chunks = 0u64
+            if (new_field == 1u8 || new_field == 2u8) && cur.has_msgid && (cur.msgstr.is_some() || !cur.plurals.is_empty()) {
+                push_po_entry_bounded(mut entries, move cur, p)?
+                cur = new_po_entry(p)
+            }
+            let qp = skip_hws(raw, after_kw, trim_end)
+            if qp >= trim_end || raw[qp] != 34u8 {
+                fail Error.InvalidPo { at: qp, detail: "expected quoted string after Gettext directive" }
+            }
+            decode_po_quoted_into(raw, qp, trim_end, mut active_buf)?
+            active_field = new_field; active_idx = new_idx; active_chunks = 1u64
+        }
+        pos = next_pos
+    }
+
+    flush_po_active_field(mut cur, active_field, active_idx, mut active_buf)?
+    if cur.has_msgid {
+        let cur_at = cur.at
+        push_po_entry_bounded(mut entries, move cur, cur_at)?
+    }
+    entries
+}
+
+priv fn flush_po_active_field(
+    mut cur: PoEntry,
+    field: u8,
+    idx: u64,
+    mut buf: std.bytes.Bytes,
+) -> () fails { Error } {
+    if field == 0u8 { return () }
+    let val = match (try buf.to_str()) {
+        .Ok(s) => s
+        .Err(_) => fail Error.InvalidPo { at: cur.at, detail: "decoded Gettext string is not valid UTF-8" }
+    }
+    buf.clear()
+    match field {
+        1u8 => cur.msgctxt = .Some(move val)
+        2u8 => { cur.msgid = move val; cur.has_msgid = true }
+        3u8 => cur.msgid_plural = .Some(move val)
+        4u8 => cur.msgstr = .Some(move val)
+        5u8 => cur.plurals.push((idx, move val))
+        _ => ()
+    }
+    ()
+}
+
+priv fn decode_po_quoted_into(
+    raw: [u8],
+    open_quote: u64,
+    limit: u64,
+    mut out: std.bytes.Bytes,
+) -> () fails { Error } {
+    let i = open_quote + 1u64
+    while i < limit {
+        let b = raw[i]
+        if b == 34u8 { // closing '"'
+            let tail = skip_hws(raw, i + 1u64, limit)
+            if tail < limit {
+                fail Error.InvalidPo { at: tail, detail: "unexpected trailing tokens after Gettext string literal" }
+            }
+            return ()
+        }
+        if b == 92u8 { // '\'
+            if i + 1u64 >= limit { fail Error.InvalidPo { at: i, detail: "truncated escape sequence in Gettext string" } }
+            let esc = raw[i + 1u64]
+            if esc == 110u8 { out.push_byte(10u8); i = i + 2u64 }
+            else if esc == 114u8 { out.push_byte(13u8); i = i + 2u64 }
+            else if esc == 116u8 { out.push_byte(9u8); i = i + 2u64 }
+            else if esc == 34u8 { out.push_byte(34u8); i = i + 2u64 }
+            else if esc == 92u8 { out.push_byte(92u8); i = i + 2u64 }
+            else if esc == 97u8 { out.push_byte(7u8); i = i + 2u64 }
+            else if esc == 98u8 { out.push_byte(8u8); i = i + 2u64 }
+            else if esc == 102u8 { out.push_byte(12u8); i = i + 2u64 }
+            else if esc == 118u8 { out.push_byte(11u8); i = i + 2u64 }
+            else if esc == 120u8 { // \xHH
+                if i + 3u64 >= limit { fail Error.InvalidPo { at: i, detail: "truncated hex escape in Gettext string" } }
+                let hi = hex_nibble(raw[i + 2u64])
+                let lo = hex_nibble(raw[i + 3u64])
+                if hi >= 16u8 || lo >= 16u8 { fail Error.InvalidPo { at: i, detail: "invalid hex escape in Gettext string" } }
+                out.push_byte((hi << 4u8) | lo)
+                i = i + 4u64
+            } else if esc >= 48u8 && esc <= 55u8 { // octal \OOO
+                let v = (esc - 48u8).to_u32()
+                let k = i + 2u64
+                let steps = 1u64
+                while steps < 3u64 && k < limit && raw[k] >= 48u8 && raw[k] <= 55u8 {
+                    v = v * 8u32 + (raw[k] - 48u8).to_u32()
+                    k = k + 1u64
+                    steps = steps + 1u64
+                }
+                if v > 255u32 { fail Error.InvalidPo { at: i, detail: "octal escape out of byte range" } }
+                out.push_byte(v.to_u8())
+                i = k
+            } else {
+                fail Error.InvalidPo { at: i, detail: "unsupported escape sequence in Gettext string" }
+            }
+            continue
+        }
+        out.push_byte(b)
+        i = i + 1u64
+    }
+    fail Error.InvalidPo { at: open_quote, detail: "unterminated Gettext string literal" }
+}
+
+priv fn parse_po_plural_index(raw: [u8], open_br: u64, limit: u64) -> (u64, u64) fails { Error } {
+    let p = open_br + 1u64
+    if p >= limit || raw[p] < 48u8 || raw[p] > 57u8 {
+        fail Error.InvalidPo { at: open_br, detail: "expected plural index digit after 'msgstr['" }
+    }
+    let idx = 0u64
+    while p < limit && raw[p] >= 48u8 && raw[p] <= 57u8 {
+        idx = idx * 10u64 + (raw[p] - 48u8).to_u64()
+        if idx >= MAX_PO_PLURAL_FORMS {
+            fail Error.InvalidPo { at: open_br, detail: "Gettext plural index exceeds maximum 6 CLDR forms" }
+        }
+        p = p + 1u64
+    }
+    if p >= limit || raw[p] != 93u8 {
+        fail Error.InvalidPo { at: p, detail: "expected ']' after Gettext plural index" }
+    }
+    (idx, p + 1u64)
+}
+
+priv fn validate_po_header(header: str) -> () fails { Error } {
+    let lower = std.text.ascii_lower_str(header)
+    if lower.contains("charset=") {
+        if !lower.contains("charset=utf-8") && !lower.contains("charset=utf8") && !lower.contains("charset=ascii") && !lower.contains("charset=us-ascii") && !lower.contains("charset=charset") {
+            fail Error.InvalidPo { at: 0u64, detail: "unsupported Gettext .po charset (only UTF-8/ASCII supported)" }
+        }
+    }
+    ()
+}
+

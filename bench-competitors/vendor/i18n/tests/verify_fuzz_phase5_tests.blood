@@ -1,0 +1,149 @@
+/// Phase 5 `@budget(max_heap_allocs: 0)` zero-allocation guards and `@tag("fuzz")`
+/// VM tape fuzzers for `TextDirection.detect`, Unicode MF2 `:date`/`:time`/`:datetime`/
+/// `:unit`/`:list`/`:offset`, custom `:ns:func`, `FormatResult`, and `<bdi>` XSS safety.
+namespace i18n
+
+priv fn fuzz_p5_custom_fmt(context: Mf2FunctionContext) -> Result<str, FormatErrorKind> {
+    let prefix = context.option("p") ?? ""
+    match context.operand {
+        .Some(.Text(s)) => .Ok("$prefix$s")
+        .Some(.Int(n)) => .Ok("$prefix$n")
+        _ => .Err(.BadOperand)
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_phase5_bidi_and_compiled(
+    c_date: CompiledMessage,
+    c_bidi: CompiledMessage,
+    en: Locale,
+    args_d: [ArgEntry],
+    args_b: [ArgEntry],
+    mut buf: std.bytes.Bytes,
+) -> u64 {
+    let acc = 0u64
+    if TextDirection.detect("Hello world") == .Some(.Ltr) { acc = acc + 1u64 }
+    if TextDirection.detect("123 שלום") == .Some(.Rtl) { acc = acc + 1u64 }
+    if TextDirection.detect("${BIDI_FSI}مرحبا${BIDI_PDI} Ada") == .Some(.Ltr) { acc = acc + 1u64 }
+    if TextDirection.detect("\u{1E900}") == .Some(.Rtl) { acc = acc + 1u64 }
+    buf.clear()
+    c_date.format_into(en, args_d, mut buf)
+    acc = acc + buf.len()
+    buf.clear()
+    c_bidi.format_html_into(en, args_b, mut buf)
+    acc = acc + buf.len()
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_blob_from_bytes_zero_copy(move raw: std.bytes.Bytes) -> u64 {
+    match (try BlobProvider.from_bytes(move raw)) {
+        .Ok(b) => b.len_bytes()
+        .Err(_) => 0u64
+    }
+}
+
+test "Phase 5 BiDi detection, zero-copy BlobProvider.from_bytes, and compiled :date/<bdi> run with zero heap allocs" {
+    let en = Locale.parse("en-US")?
+    let c_date = CompiledMessage.compile(r#"{$d :date dateStyle=medium}"#)?
+    let c_bidi = CompiledMessage.compile(r#"Hi {$u}!"#)?
+    let d = std.time.date(2026i32, 12u8, 28u8)?
+    let args_d = [arg_date("d", d)]
+    let args_b = [arg_str("u", "יוסי")]
+    let buf = std.bytes.Bytes.with_capacity(128u64)
+    assert budget_phase5_bidi_and_compiled(c_date, c_bidi, en, args_d, args_b, mut buf) > 4u64
+
+    let raw_pack = make_test_bdat_pack()
+    let expected_pack_len = raw_pack.len()
+    assert budget_blob_from_bytes_zero_copy(move raw_pack) == expected_pack_len
+}
+
+@tag("fuzz")
+test "fuzz TextDirection.detect never traps on arbitrary UTF-8 and honors UAX #9 P2 isolate-skipping" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let pieces = [
+        "", " ", "0", "9", "!", "-", "A", "z", "é", "Привет", "日本語", "한국어",
+        "א", "שלום", "ع", "مرحبا", "\u{0710}", "\u{0780}", "\u{07CA}",
+        "\u{FB1D}", "\u{FE70}", "\u{10900}", "\u{1E900}",
+        BIDI_LRI, BIDI_RLI, BIDI_FSI, BIDI_PDI, "\u{200E}", "\u{200F}", "\u{061C}",
+    ]
+    let count = t.uint_span(0u64, 18u64)
+    let b = std.text.Builder.with_capacity(96u64)
+    let i = 0u64
+    while i < count {
+        b.push_str(pieces[t.pick(pieces.len())])
+        i = i + 1u64
+    }
+    let s = b.finish()
+    let d1 = TextDirection.detect(s)
+    // Purely isolated spans followed by a strong char must detect that strong char's direction.
+    let wrapped_ltr = "${BIDI_FSI}שלום${BIDI_PDI}123 A"
+    assert TextDirection.detect(wrapped_ltr) == .Some(.Ltr)
+    let wrapped_rtl = "${BIDI_LRI}Hello${BIDI_PDI}123 שלום"
+    assert TextDirection.detect(wrapped_rtl) == .Some(.Rtl)
+    let _ = d1
+}
+
+@tag("fuzz")
+test "fuzz MF2 Phase 5 format_mf2_result, :date/:time/:datetime/:unit/:list/:offset, :ns:func, and <bdi> XSS" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let loc_tags = ["en-US", "de-DE", "ar", "he-IL", "ja-JP", "fr-FR"]
+    let loc = fuzz_loc(loc_tags[t.pick(loc_tags.len())])
+
+    let tokens = [
+        "Hello ", "مرحبا ", r#"{$u}"#, r#"{$d :date dateStyle=short}"#, r#"{$d :date fields=year-month}"#,
+        r#"{$t :time timeStyle=short hourCycle=h23}"#, r#"{$dt :datetime dateStyle=medium timeStyle=short}"#,
+        r#"{$r :unit minFractionDigits=1 width=long}"#, r#"{$xs :list type=disjunction}"#,
+        r#"{$n :offset subtract=1}"#, r#"{$p :currency code=USD minFractionDigits=0 maxFractionDigits=0}"#,
+        r#"{$u :acme:echo p=|x:| @u:dir=rtl @u:id=id1}"#, r#"{$u :string u:dir=auto}"#,
+        r#"{$u :string u:dir=inherit}"#, "{#bdi}", "{/bdi}", "{#script}", "{/script}",
+        "{#a href=javascript:alert(1)}", "{/a}", r#".local $k = {1 :offset add=1} "#,
+        r#".match $k 2 {{two}} * {{other}}"#, "<script>alert(1)</script>", "<שלום>", BIDI_FSI, BIDI_PDI,
+    ]
+    let count = t.uint_span(1u64, 10u64)
+    let b = std.text.Builder.with_capacity(160u64)
+    let i = 0u64
+    while i < count {
+        b.push_str(tokens[t.pick(tokens.len())])
+        i = i + 1u64
+    }
+    let tpl = b.finish()
+
+    let d = (try std.time.date(2026i32, 12u8, 28u8)).ok() ?? std.time.Date { year: 2026i32, month: 12u8, day: 28u8 }
+    let tod = std.time.TimeOfDay { hour: 14u8, minute: 5u8, second: 9u8, nano: 0u32 }
+    let dt = std.time.DateTime { date: d, time: tod }
+    let rate = (try decimal.Decimal.parse("42.5")).ok() ?? decimal.Decimal.ZERO
+    let price = (try decimal.Decimal.parse("19.99")).ok() ?? decimal.Decimal.ZERO
+    let args = [
+        arg_str("u", "יוסי <img onerror=alert(1)>"),
+        arg_date("d", d),
+        arg_time("t", tod),
+        arg_datetime("dt", dt),
+        arg_unit("r", rate, "ms"),
+        arg_decimal("p", price),
+        arg_list("xs", ["<a>", "b", "c"]),
+        arg_i64("n", t.int_span(-10i64, 50i64)),
+    ]
+
+    let reg = FunctionRegistry.new()
+    reg.register_formatter("acme:echo", fuzz_p5_custom_fmt)
+
+    let opts = if t.pick(2u64) == 0u64 { Mf2Options.default() } else { Mf2Options.ldml_default() }
+    let res = format_mf2_result_with_registry(loc, tpl, args, opts, reg)
+    let html_s = res.to_html().as_str()
+    assert !html_s.contains("<script")
+    assert !html_s.contains("<img")
+    assert !html_s.contains("javascript:")
+
+    if (try CompiledMessage.compile(tpl)).ok() is .Some(compiled) {
+        provide { Mf2Functions.Registry(reg) } {
+            let ch = compiled.format_html_with_service(loc, args).as_str()
+            assert !ch.contains("<script")
+            assert !ch.contains("<img")
+            assert !ch.contains("javascript:")
+            if opts == Mf2Options.default() && res.is_ok() {
+                assert compiled.format_with_service(loc, args) == res.output
+            }
+        }
+    }
+}

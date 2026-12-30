@@ -1,0 +1,392 @@
+/// Structured numeric `format_to_parts` (`Intl.NumberFormat.formatToParts` parity)
+/// for decimals, currencies, percentages, compact numbers, and `MeasureUnit` values.
+namespace i18n
+
+/// Semantic token category for `NumberPart`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum NumberPartKind {
+    /// Localized minus sign (e.g. `"-"`, `"−"`).
+    MinusSign
+    /// Integer digit group segment (e.g. `"1"`, `"234"`).
+    Integer
+    /// Digit grouping separator (e.g. `","`, `"."`, `"\u{202F}"`, `"٬"`).
+    Group
+    /// Decimal separator (e.g. `"."`, `","`, `"٫"`).
+    Decimal
+    /// Fractional digit run (e.g. `"56"`).
+    Fraction
+    /// Localized percent sign (e.g. `"%"`, `"٪"`).
+    PercentSign
+    /// Currency symbol or ISO 4217 code (e.g. `"$"`, `"€"`, `"USD"`).
+    Currency
+    /// Compact scale suffix (e.g. `"K"`, `"Mio."`, `"万"`, `"ألف"`).
+    Compact
+    /// Measurement unit label or word (e.g. `"km"`, `"kilometers"`, `"°C"`).
+    Unit
+    /// Whitespace, punctuation, or literal glue text (e.g. `"\u{00A0}"`, `"("`, `")"`).
+    Literal
+}
+
+/// A single typed text segment emitted by numeric `*_to_parts` formatters.
+@derive(Eq, Show)
+pub struct NumberPart {
+    /// Semantic token category.
+    pub kind: NumberPartKind
+    /// Exact localized UTF-8 substring for this token.
+    pub value: str
+}
+
+/// Concatenates all `NumberPart` segments into a single string (guaranteed identical to `format_*`).
+pub fn number_parts_to_str(parts: [NumberPart]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for p in parts { out.push_str(p.value) }
+    (try out.into_str()).ok() ?? ""
+}
+
+priv fn push_num_part(mut parts: Vec<NumberPart>, kind: NumberPartKind, move value: str) {
+    if !value.is_empty() {
+        parts.push(NumberPart { kind, value: move value })
+    }
+}
+
+priv fn push_decimal_parts(
+    value: decimal.Decimal,
+    options: NumberOptions,
+    syms: NumberSymbols,
+    mut parts: Vec<NumberPart>,
+) {
+    let min_dp = std.num.min<u8>(options.min_fraction_digits, decimal.Decimal.MAX_SCALE)
+    let max_dp = std.num.min<u8>(std.num.max<u8>(options.max_fraction_digits, min_dp), decimal.Decimal.MAX_SCALE)
+    let rounded = if value.scale() > max_dp {
+        (try value.round_dp_with(max_dp, options.rounding)).ok() ?? value
+    } else {
+        value
+    }
+    let buf = [0u8; 64]
+    let len = (try rounded.format_into(mut buf)).ok() ?? 0u64
+    if len == 0u64 {
+        let z = std.bytes.Bytes.with_capacity(4u64)
+        push_localized_digit_into(48u8, syms.numbering_system, mut z)
+        push_num_part(mut parts, .Integer, (try z.into_str()).ok() ?? "0")
+        return
+    }
+    let neg = buf[0u64] == 45u8
+    let start = if neg { 1u64 } else { 0u64 }
+    let dot = len
+    let i = start
+    while i < len { if buf[i] == 46u8 { dot = i; break }; i = i + 1u64 }
+    let int_slice = buf[start..dot]
+    let raw_f_start = if dot < len { dot + 1u64 } else { len }
+    let keep_end = len
+    while keep_end > raw_f_start && (keep_end - raw_f_start) > min_dp.to_u64() && buf[keep_end - 1u64] == 48u8 {
+        keep_end = keep_end - 1u64
+    }
+    let have_frac = keep_end - raw_f_start
+    let pad_zeros = if have_frac < min_dp.to_u64() { min_dp.to_u64() - have_frac } else { 0u64 }
+    let all_zero = is_all_zero_ascii(int_slice) && is_all_zero_ascii(buf[raw_f_start..keep_end])
+    if neg && !all_zero {
+        push_num_part(mut parts, .MinusSign, syms.minus_sign.clone())
+    }
+
+    let n = int_slice.len()
+    let prim = syms.grouping.primary.to_u64()
+    let sec = if syms.grouping.secondary > 0u8 { syms.grouping.secondary.to_u64() } else { prim }
+    let min_g = syms.grouping.min_digits.to_u64()
+    let do_group = options.use_grouping && prim > 0u64 && n >= prim + min_g
+    let ns = syms.numbering_system
+
+    let grp = std.bytes.Bytes.with_capacity(24u64)
+    let ii = 0u64
+    while ii < n {
+        push_localized_digit_into(int_slice[ii], ns, mut grp)
+        let emit_sep = if do_group {
+            let rem_after = n - 1u64 - ii
+            rem_after > 0u64 && (rem_after == prim || (rem_after > prim && (rem_after - prim) % sec == 0u64))
+        } else { false }
+        if emit_sep {
+            push_num_part(mut parts, .Integer, (try grp.to_str()).ok() ?? "")
+            grp.clear()
+            push_num_part(mut parts, .Group, syms.group_sep.clone())
+        }
+        ii = ii + 1u64
+    }
+    if grp.len() > 0u64 {
+        push_num_part(mut parts, .Integer, (try grp.into_str()).ok() ?? "")
+    }
+
+    if have_frac > 0u64 || pad_zeros > 0u64 {
+        push_num_part(mut parts, .Decimal, syms.decimal_sep.clone())
+        let frac = std.bytes.Bytes.with_capacity(have_frac * 3u64 + pad_zeros * 3u64)
+        let fi = raw_f_start
+        while fi < keep_end {
+            push_localized_digit_into(buf[fi], ns, mut frac)
+            fi = fi + 1u64
+        }
+        let z = 0u64
+        while z < pad_zeros {
+            push_localized_digit_into(48u8, ns, mut frac)
+            z = z + 1u64
+        }
+        push_num_part(mut parts, .Fraction, (try frac.into_str()).ok() ?? "")
+    }
+}
+
+/// Formats an exact `decimal.Decimal` into structured `NumberPart` segments.
+pub fn format_decimal_to_parts(
+    locale: Locale,
+    value: decimal.Decimal,
+    options: NumberOptions,
+) -> Vec<NumberPart> {
+    let parts: Vec<NumberPart> = []
+    push_decimal_parts(value, options, number_symbols(locale), mut parts)
+    parts
+}
+
+/// Formats an exact `decimal.Decimal` into `NumberPart` segments via `service DataProvider`.
+pub fn format_decimal_to_parts_with_provider(
+    locale: Locale,
+    value: decimal.Decimal,
+    options: NumberOptions,
+) -> Vec<NumberPart> needs { DataProvider } {
+    let parts: Vec<NumberPart> = []
+    push_decimal_parts(value, options, DataProvider.number_symbols(locale), mut parts)
+    parts
+}
+
+priv fn format_currency_parts_with_data(
+    locale: Locale,
+    amount: decimal.Decimal,
+    currency: CurrencyCode,
+    options: CurrencyOptions,
+    meta: CurrencyMeta,
+    home: CurrencyCode,
+    syms: NumberSymbols,
+) -> Vec<NumberPart> {
+    let dp = match options.fraction_digits {
+        .Some(v) => std.num.min<u8>(v, decimal.Decimal.MAX_SCALE)
+        .None => meta.minor_units
+    }
+    let rounded = if amount.scale() > dp { (try amount.round_dp_with(dp, options.rounding)).ok() ?? amount } else { amount }
+    let is_neg = rounded.is_negative() && !rounded.is_zero()
+    let abs_val = rounded.abs()
+    let num_opts = NumberOptions { min_fraction_digits: dp, max_fraction_digits: dp, use_grouping: true, rounding: options.rounding }
+    let label = match options.display {
+        .Code => meta.iso
+        .NarrowSymbol => meta.narrow_symbol
+        .Symbol => if currency == home { meta.narrow_symbol } else { meta.symbol }
+    }
+    let layout = currency_layout(locale, options.display == .Code)
+    let use_parens = is_neg && options.style == .Accounting && layout.accounting_parens
+    let parts: Vec<NumberPart> = []
+    if use_parens {
+        push_num_part(mut parts, .Literal, "(")
+    } else if is_neg {
+        push_num_part(mut parts, .MinusSign, syms.minus_sign.clone())
+    }
+    if layout.prefix {
+        push_num_part(mut parts, .Currency, label.clone())
+        if !layout.sep.is_empty() { push_num_part(mut parts, .Literal, layout.sep.clone()) }
+        push_decimal_parts(abs_val, num_opts, syms, mut parts)
+    } else {
+        push_decimal_parts(abs_val, num_opts, syms, mut parts)
+        if !layout.sep.is_empty() { push_num_part(mut parts, .Literal, layout.sep.clone()) }
+        push_num_part(mut parts, .Currency, label.clone())
+    }
+    if use_parens { push_num_part(mut parts, .Literal, ")") }
+    parts
+}
+
+/// Formats an ISO 4217 currency amount into structured `NumberPart` segments.
+pub fn format_currency_to_parts(
+    locale: Locale,
+    amount: decimal.Decimal,
+    currency: CurrencyCode,
+    options: CurrencyOptions,
+) -> Vec<NumberPart> {
+    let meta = currency_meta(currency)
+    let syms = number_symbols(locale)
+    let home = if options.display == .Symbol { default_currency(locale) } else { currency }
+    format_currency_parts_with_data(locale, amount, currency, options, meta, home, syms)
+}
+
+/// Formats an ISO 4217 currency amount into `NumberPart` segments via `service DataProvider`.
+pub fn format_currency_to_parts_with_provider(
+    locale: Locale,
+    amount: decimal.Decimal,
+    currency: CurrencyCode,
+    options: CurrencyOptions,
+) -> Vec<NumberPart> needs { DataProvider } {
+    let meta = DataProvider.currency_meta(currency)
+    let syms = DataProvider.number_symbols(locale)
+    let home = if options.display == .Symbol { DataProvider.default_currency(locale) } else { currency }
+    format_currency_parts_with_data(locale, amount, currency, options, meta, home, syms)
+}
+
+/// Formats a percentage (`0..100` scale) into structured `NumberPart` segments.
+pub fn format_percent_to_parts(
+    locale: Locale,
+    percent: decimal.Decimal,
+    fraction_digits: u8,
+) -> Vec<NumberPart> {
+    let syms = number_symbols(locale)
+    let dp = std.num.min<u8>(fraction_digits, decimal.Decimal.MAX_SCALE)
+    let rounded = if percent.scale() > dp { (try percent.round_dp_with(dp, .HalfEven)).ok() ?? percent } else { percent }
+    let neg = rounded.is_negative() && !rounded.is_zero()
+    let opts = NumberOptions.fixed(dp)
+    let parts: Vec<NumberPart> = []
+    if neg { push_num_part(mut parts, .MinusSign, syms.minus_sign.clone()) }
+    match syms.percent_placement {
+        .Prefix => {
+            push_num_part(mut parts, .PercentSign, syms.percent_sign.clone())
+            push_decimal_parts(rounded.abs(), opts, syms, mut parts)
+        }
+        .Suffix => {
+            push_decimal_parts(rounded.abs(), opts, syms, mut parts)
+            push_num_part(mut parts, .PercentSign, syms.percent_sign.clone())
+        }
+        .SuffixSpaced => {
+            push_decimal_parts(rounded.abs(), opts, syms, mut parts)
+            push_num_part(mut parts, .Literal, syms.percent_sep.clone())
+            push_num_part(mut parts, .PercentSign, syms.percent_sign.clone())
+        }
+    }
+    parts
+}
+
+/// Formats an exact `decimal.Decimal` in CLDR compact notation into structured `NumberPart` segments.
+pub fn format_compact_to_parts(locale: Locale, value: decimal.Decimal) -> Vec<NumberPart> {
+    let syms = number_symbols(locale)
+    let c = resolve_compact_decimal(locale, value)
+    let opts = NumberOptions { min_fraction_digits: 0u8, max_fraction_digits: c.max_dp, use_grouping: true, rounding: .HalfEven }
+    let parts: Vec<NumberPart> = []
+    push_decimal_parts(c.scaled, opts, syms, mut parts)
+    if !c.suffix.is_empty() {
+        let raw: [u8] = c.suffix
+        let ws_end = raw.len() - trim_leading_unit_ws(raw).len()
+        if ws_end > 0u64 {
+            push_num_part(mut parts, .Literal, c.suffix[0u64..ws_end].clone())
+        }
+        if ws_end < raw.len() {
+            push_num_part(mut parts, .Compact, c.suffix[ws_end..raw.len()].clone())
+        }
+    }
+    parts
+}
+
+priv fn push_unit_text_as_parts(text: str, mut parts: Vec<NumberPart>) {
+    if text.is_empty() { return }
+    let raw: [u8] = text
+    let n = raw.len()
+    let lead_end = n - trim_leading_unit_ws(raw).len()
+    if lead_end > 0u64 {
+        push_num_part(mut parts, .Literal, text[0u64..lead_end].clone())
+    }
+    if lead_end >= n { return }
+    let mid_end = lead_end + trim_trailing_unit_ws(raw[lead_end..n]).len()
+    if mid_end > lead_end {
+        push_num_part(mut parts, .Unit, text[lead_end..mid_end].clone())
+    }
+    if mid_end < n {
+        push_num_part(mut parts, .Literal, text[mid_end..n].clone())
+    }
+}
+
+priv fn push_measure_single_parts(
+    value: decimal.Decimal,
+    num_opts: NumberOptions,
+    syms: NumberSymbols,
+    pat: str,
+    mut parts: Vec<NumberPart>,
+) {
+    let pb: [u8] = pat
+    let pos = find_placeholder_bytes(pb, 48u8)
+    if pos + 3u64 <= pb.len() {
+        push_unit_text_as_parts(pat[0u64..pos].clone(), mut parts)
+        push_decimal_parts(value, num_opts, syms, mut parts)
+        push_unit_text_as_parts(pat[(pos + 3u64)..pb.len()].clone(), mut parts)
+    } else if !pat.is_empty() {
+        push_unit_text_as_parts(pat, mut parts)
+    } else {
+        push_decimal_parts(value, num_opts, syms, mut parts)
+    }
+}
+
+priv fn format_measure_parts_with_data(
+    value: decimal.Decimal,
+    num_opts: NumberOptions,
+    syms: NumberSymbols,
+    num_pat: str,
+    den_pat_opt: Option<str>,
+    per_pat: str,
+) -> Vec<NumberPart> {
+    let parts: Vec<NumberPart> = []
+    let .Some(den_pat) = den_pat_opt else {
+        push_measure_single_parts(value, num_opts, syms, num_pat, mut parts)
+        return parts
+    }
+    let db: [u8] = den_pat
+    let stem_b = extract_unit_stem_bytes(0u8, db)
+    let stem = (try std.bytes.to_str(stem_b)).ok() ?? ""
+    let pb: [u8] = per_pat
+    let p0 = find_placeholder_bytes(pb, 48u8)
+    let p1 = find_placeholder_bytes(pb, 49u8)
+    let plen = pb.len()
+    if p0 + 3u64 <= plen && p1 + 3u64 <= plen {
+        if p0 < p1 {
+            push_num_part(mut parts, .Literal, per_pat[0u64..p0].clone())
+            push_measure_single_parts(value, num_opts, syms, num_pat, mut parts)
+            push_num_part(mut parts, .Literal, per_pat[(p0 + 3u64)..p1].clone())
+            push_num_part(mut parts, .Unit, move stem)
+            push_num_part(mut parts, .Literal, per_pat[(p1 + 3u64)..plen].clone())
+        } else {
+            push_num_part(mut parts, .Literal, per_pat[0u64..p1].clone())
+            push_num_part(mut parts, .Unit, move stem)
+            push_num_part(mut parts, .Literal, per_pat[(p1 + 3u64)..p0].clone())
+            push_measure_single_parts(value, num_opts, syms, num_pat, mut parts)
+            push_num_part(mut parts, .Literal, per_pat[(p0 + 3u64)..plen].clone())
+        }
+    } else {
+        push_measure_single_parts(value, num_opts, syms, num_pat, mut parts)
+        push_num_part(mut parts, .Literal, "/")
+        push_num_part(mut parts, .Unit, move stem)
+    }
+    parts
+}
+
+/// Formats a CLDR `MeasureUnit` measurement into structured `NumberPart` segments.
+pub fn format_measure_to_parts(
+    locale: Locale,
+    value: decimal.Decimal,
+    unit: MeasureUnit,
+    options: MeasureOptions,
+) -> Vec<NumberPart> {
+    let syms = number_symbols(locale)
+    let cat = plural_cardinal(locale, plural_operands_for_number(value, options.number))
+    let (num_u, den_opt) = resolve_measure_unit(unit)
+    let num_pat = cldr_baked_unit_pattern_str(locale, num_u, options.width, cat)
+    let den_pat: Option<str> = match den_opt {
+        .Some(du) => .Some(cldr_baked_unit_pattern_str(locale, du, options.width, .One))
+        .None => .None
+    }
+    let per_pat = if den_opt.is_some() { cldr_unit_per_str(locale, unit_width_id(options.width)) } else { "" }
+    format_measure_parts_with_data(value, options.number, syms, num_pat, den_pat, per_pat)
+}
+
+/// Formats a CLDR `MeasureUnit` measurement into `NumberPart` segments via `service DataProvider`.
+pub fn format_measure_to_parts_with_provider(
+    locale: Locale,
+    value: decimal.Decimal,
+    unit: MeasureUnit,
+    options: MeasureOptions,
+) -> Vec<NumberPart> needs { DataProvider } {
+    let syms = DataProvider.number_symbols(locale)
+    let cat = DataProvider.plural_cardinal(locale, plural_operands_for_number(value, options.number))
+    let (num_u, den_opt) = resolve_measure_unit(unit)
+    let num_pat = DataProvider.unit_pattern(locale, num_u, options.width, cat)
+    let den_pat: Option<str> = match den_opt {
+        .Some(du) => .Some(DataProvider.unit_pattern(locale, du, options.width, .One))
+        .None => .None
+    }
+    let per_pat = if den_opt.is_some() { DataProvider.unit_per_pattern(locale, options.width) } else { "" }
+    format_measure_parts_with_data(value, options.number, syms, num_pat, den_pat, per_pat)
+}

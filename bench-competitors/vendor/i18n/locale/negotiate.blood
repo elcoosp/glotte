@@ -1,0 +1,457 @@
+/// RFC 9110 `Accept-Language` parser and RFC 4647 language negotiation (Lookup & Filtering).
+namespace i18n
+
+/// A parsed language range from an HTTP `Accept-Language` header.
+/// `quality` is stored in exact fixed-point thousandths (`0..=1000`, where `1000` = `1.0`).
+@derive(Eq, Show)
+pub struct LanguageRange {
+    /// Canonicalized language range tag (or `"*"` for the wildcard range).
+    pub tag: str
+    /// Parsed `Locale` for concrete tags, or `.None` for wildcard `"*"`.
+    pub locale: Option<Locale>
+    /// Preference weight in exact thousandths (`0..=1000`; `0` explicitly excludes the tag).
+    pub quality: u16
+}
+
+priv struct RankedRange {
+    range: LanguageRange
+    order: u64
+}
+
+/// Parses an HTTP `Accept-Language` header into canonical ranges sorted descending
+/// by `q`-value (preserving client order on ties). Bounded to `MAX_ACCEPT_LANGUAGE_LEN`
+/// bytes and `MAX_ACCEPT_LANGUAGE_ITEMS` entries; malformed items are skipped safely.
+pub fn parse_accept_language(header: str) -> Vec<LanguageRange> {
+    let raw: [u8] = header
+    let limit = std.num.min<u64>(raw.len(), MAX_ACCEPT_LANGUAGE_LEN)
+    let ranked: Vec<RankedRange> = []
+    let pos = 0u64
+    let order = 0u64
+
+    while pos < limit && ranked.len() < MAX_ACCEPT_LANGUAGE_ITEMS {
+        let comma = find_ascii_byte(raw, pos, limit, 44u8) // ','
+        if parse_accept_item(raw, header, pos, comma) is .Some(item) {
+            ranked.push(RankedRange { range: move item, order })
+            order = order + 1u64
+        }
+        if comma >= limit {
+            break
+        }
+        pos = comma + 1u64
+    }
+
+    // Sort descending by quality, ascending by original client order.
+    let _ = ranked.sort_by { (a: RankedRange, b: RankedRange) -> Ordering =>
+        if a.range.quality > b.range.quality {
+            Ordering.Less
+        } else if a.range.quality < b.range.quality {
+            Ordering.Greater
+        } else {
+            a.order.cmp(b.order)
+        }
+    }
+
+    let out = Vec.with_capacity<LanguageRange>(ranked.len())
+    for item in move ranked {
+        out.push(move item.range)
+    }
+    out
+}
+
+/// RFC 4647 Lookup: selects the single best-matching supported locale for an
+/// `Accept-Language` header, falling back to `default_locale`.
+pub fn negotiate_lookup(header: str, supported: [Locale], default_locale: Locale) -> Locale {
+    let ranges = parse_accept_language(header)
+    negotiate_lookup_ranges(ranges.view_of(), supported, default_locale)
+}
+
+/// RFC 4647 Lookup returning `.Some(locale)` when `header` matches a supported locale
+/// (honoring `;q=0` exclusions, script compatibility, and wildcard `*`) or `.None` if no match.
+pub fn negotiate_lookup_opt(header: str, supported: [Locale]) -> Option<Locale> {
+    let ranges = parse_accept_language(header)
+    negotiate_lookup_ranges_opt(ranges.view_of(), supported)
+}
+
+/// RFC 4647 Lookup operating on pre-parsed `LanguageRange` values, returning `.None`
+/// when no explicit language range matches `supported` (wildcard `*` yields `.None`
+/// so layered negotiators such as HTTP middleware can fall through to `.Default`).
+pub fn negotiate_lookup_ranges_opt(
+    ranges: [LanguageRange],
+    supported: [Locale],
+) -> Option<Locale> {
+    negotiate_lookup_ranges_core(ranges, supported, .None)
+}
+
+/// RFC 4647 Lookup operating on pre-parsed `LanguageRange` values.
+pub fn negotiate_lookup_ranges(
+    ranges: [LanguageRange],
+    supported: [Locale],
+    default_locale: Locale,
+) -> Locale {
+    negotiate_lookup_ranges_core(ranges, supported, .Some(default_locale.clone())) ?? default_locale.clone()
+}
+
+priv fn negotiate_lookup_ranges_core(
+    ranges: [LanguageRange],
+    supported: [Locale],
+    prefer_default: Option<Locale>,
+) -> Option<Locale> {
+    if supported.is_empty() {
+        return .None
+    }
+
+    let i = 0u64
+    while i < ranges.len() {
+        let r = ranges[i]
+        if r.quality == 0u16 {
+            i = i + 1u64
+            continue
+        }
+        match r.locale {
+            .None => {
+                // Wildcard '*': only resolves when a caller default is supplied (`negotiate_lookup_ranges`).
+                // In `_opt` mode, wildcard yields no explicit match so layered callers fall back to `.Default`.
+                if prefer_default is .Some(def_loc) {
+                    if is_in_supported(def_loc, supported) && !is_excluded_for_wildcard(def_loc, ranges) {
+                        return .Some(def_loc.clone())
+                    }
+                    let j = 0u64
+                    while j < supported.len() {
+                        if !is_excluded_for_wildcard(supported[j], ranges) {
+                            return .Some(supported[j].clone())
+                        }
+                        j = j + 1u64
+                    }
+                }
+            }
+            .Some(req) => {
+                if match_single_range(req, supported, ranges) is .Some(found) {
+                    return .Some(found)
+                }
+            }
+        }
+        i = i + 1u64
+    }
+
+    .None
+}
+
+/// RFC 4647 Filtering: returns the ranked, deduplicated subset of `supported`
+/// locales matching an `Accept-Language` header.
+pub fn negotiate_filter(header: str, supported: [Locale]) -> Vec<Locale> {
+    let ranges = parse_accept_language(header)
+    negotiate_filter_ranges(ranges.view_of(), supported)
+}
+
+/// RFC 4647 Filtering operating on pre-parsed `LanguageRange` values.
+pub fn negotiate_filter_ranges(ranges: [LanguageRange], supported: [Locale]) -> Vec<Locale> {
+    let out: Vec<Locale> = []
+    if supported.is_empty() {
+        return out
+    }
+
+    let i = 0u64
+    while i < ranges.len() {
+        let r = ranges[i]
+        if r.quality == 0u16 {
+            i = i + 1u64
+            continue
+        }
+        match r.locale {
+            .None => {
+                let j = 0u64
+                while j < supported.len() {
+                    let cand = supported[j]
+                    if !is_excluded_for_wildcard(cand, ranges) && !out.contains(cand) {
+                        out.push(cand.clone())
+                    }
+                    j = j + 1u64
+                }
+            }
+            .Some(req) => {
+                // First add exact and RFC 4647 prefix matches (e.g. `en` matches `en`, `en-US`, `en-GB`).
+                let req_spec = locale_specificity(req)
+                let j = 0u64
+                while j < supported.len() {
+                    let cand = supported[j]
+                    if !is_excluded_for_range(req_spec, cand, ranges) && !out.contains(cand) {
+                        if locale_matches_filter(req, cand) {
+                            out.push(cand.clone())
+                        }
+                    }
+                    j = j + 1u64
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn match_single_range(
+    req: Locale,
+    supported: [Locale],
+    all_ranges: [LanguageRange],
+) -> Option<Locale> {
+    // Pass 1: Exact canonical match.
+    let req_spec = locale_specificity(req)
+    let i = 0u64
+    while i < supported.len() {
+        let cand = supported[i]
+        if cand == req && !is_excluded_for_range(req_spec, cand, all_ranges) {
+            return .Some(cand.clone())
+        }
+        i = i + 1u64
+    }
+
+    // Pass 2: RFC 4647 progressive subtag stripping on requested locale (`es-MX` -> `es`,
+    // `zh-Hans-CN` -> `zh-Hans`), refusing steps that cross into an incompatible script
+    // (e.g. `zh-Hant` / `zh-TW` never strips to Simplified `zh`; `sr-Latn` / `sr-ME` never strips to Cyrillic `sr`).
+    let req_script = effective_script_subtag(req)
+    let chain = req.fallback_chain()
+    let chain_slice = chain.as_slice()
+    let ci = 1u64
+    while ci < chain_slice.len() {
+        let step = chain_slice[ci]
+        if !scripts_compatible(req_script, effective_script_subtag(step)) {
+            ci = ci + 1u64
+            continue
+        }
+        let step_spec = locale_specificity(step)
+        let j = 0u64
+        while j < supported.len() {
+            let cand = supported[j]
+            if cand == step && !is_excluded_for_range(step_spec, cand, all_ranges) {
+                return .Some(cand.clone())
+            }
+            j = j + 1u64
+        }
+        ci = ci + 1u64
+    }
+
+    // Pass 3: Script & region affinity (`pt` -> `pt-BR`, `zh` -> `zh-Hans`, `en-AU` -> `en-US`).
+    let req_region = effective_region_subtag(req)
+    let affinity_spec: u8 = if req.script.is_some() { 2u8 } else { 1u8 }
+    let tier_b: Option<Locale> = .None
+
+    let j = 0u64
+    while j < supported.len() {
+        let cand = supported[j]
+        if cand.language == req.language && !is_excluded_for_range(affinity_spec, cand, all_ranges) {
+            let cand_script = effective_script_subtag(cand)
+            if scripts_compatible(req_script, cand_script) {
+                let cand_region = effective_region_subtag(cand)
+                if req_region == cand_region {
+                    return .Some(cand.clone())
+                }
+                if tier_b.is_none() {
+                    tier_b = .Some(cand.clone())
+                }
+            }
+        }
+        j = j + 1u64
+    }
+
+    tier_b
+}
+
+priv fn scripts_compatible(a: Option<Script>, b: Option<Script>) -> bool {
+    match (a, b) {
+        (.Some(sa), .Some(sb)) => sa == sb
+        _ => true
+    }
+}
+
+priv fn locale_matches_filter(range: Locale, candidate: Locale) -> bool {
+    if range.language != candidate.language {
+        return false
+    }
+    if range.script is .Some(rs) {
+        if effective_script_subtag(candidate) != .Some(rs) {
+            return false
+        }
+    } else if range.r#region.is_some() && !scripts_compatible(effective_script_subtag(range), effective_script_subtag(candidate)) {
+        return false
+    }
+    if range.r#region is .Some(rr) {
+        if candidate.r#region != .Some(rr) {
+            return false
+        }
+    }
+    for rv in range.variants {
+        if !candidate.variants.contains(rv) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn locale_specificity(l: Locale) -> u8 {
+    let score = 1u8
+    if l.script.is_some() { score = score + 1u8 }
+    if l.r#region.is_some() { score = score + 1u8 }
+    let v = std.num.min<u64>(l.variants.len(), MAX_VARIANT_COUNT).to_u8()
+    score + v
+}
+
+priv fn is_in_supported(target: Locale, supported: [Locale]) -> bool {
+    let i = 0u64
+    while i < supported.len() {
+        if supported[i] == target {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Checks whether an explicit `;q=0` range excludes `cand` when matching an explicit positive range
+/// of specificity `match_spec`. Per RFC 9110 §12.5.4, wildcard `*;q=0` never overrides explicit
+/// positive language ranges, and a more-specific positive range overrides a broader `;q=0`.
+priv fn is_excluded_for_range(match_spec: u8, cand: Locale, ranges: [LanguageRange]) -> bool {
+    let i = 0u64
+    while i < ranges.len() {
+        let r = ranges[i]
+        if r.quality == 0u16 {
+            if r.locale is .Some(zloc) {
+                if zloc == cand {
+                    return true
+                }
+                if locale_matches_filter(zloc, cand) && locale_specificity(zloc) >= match_spec {
+                    return true
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Checks whether any `;q=0` range (including `*;q=0`) excludes `cand` when matching `*`.
+priv fn is_excluded_for_wildcard(cand: Locale, ranges: [LanguageRange]) -> bool {
+    let i = 0u64
+    while i < ranges.len() {
+        let r = ranges[i]
+        if r.quality == 0u16 {
+            match r.locale {
+                .None => return true
+                .Some(zloc) => {
+                    if locale_matches_filter(zloc, cand) {
+                        return true
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn parse_accept_item(raw: [u8], header: str, start: u64, end: u64) -> Option<LanguageRange> {
+    let semi = find_ascii_byte(raw, start, end, 59u8) // ';'
+    let (ts, te) = trim_ows_span(raw, start, semi)
+    if ts >= te || !is_ascii_span(raw, ts, te) {
+        return .None
+    }
+    if te - ts > MAX_LOCALE_TAG_LEN {
+        return .None
+    }
+
+    // Parse optional `;q=...` parameter(s) strictly per RFC 9110 §12.4.2.
+    let quality = 1000u16
+    let saw_q = false
+    let p = semi
+    while p < end {
+        let next_semi = find_ascii_byte(raw, p + 1u64, end, 59u8)
+        let (ps, pe) = trim_ows_span(raw, p + 1u64, next_semi)
+        if ps < pe {
+            let eq = find_ascii_byte(raw, ps, pe, 61u8) // '='
+            if eq >= pe {
+                return .None
+            }
+            let (ks, ke) = trim_ows_span(raw, ps, eq)
+            let (vs, ve) = trim_ows_span(raw, eq + 1u64, pe)
+            if ke - ks == 1u64 && (raw[ks] == 113u8 || raw[ks] == 81u8) {
+                if saw_q {
+                    return .None
+                }
+                let .Some(q_val) = parse_qvalue(raw, vs, ve) else { return .None }
+                quality = q_val
+                saw_q = true
+            }
+        }
+        p = next_semi
+    }
+
+    if te - ts == 1u64 && raw[ts] == 42u8 {
+        return .Some(LanguageRange { tag: "*", locale: .None, quality })
+    }
+    let tag_str = header[ts..te].clone()
+    let loc = match (try Locale.parse(tag_str)) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let canon = loc.to_bcp47()
+    .Some(LanguageRange { tag: move canon, locale: .Some(move loc), quality })
+}
+
+/// Parses RFC 9110 `qvalue = ( "0" [ "." 0*3DIGIT ] ) / ( "1" [ "." 0*3("0") ] )` into `0..=1000`.
+priv fn parse_qvalue(raw: [u8], s: u64, e: u64) -> Option<u16>
+    ensures { r => match r { .Some(v) => v <= 1000u16, .None => true } }
+{
+    if s >= e { return .None }
+    let n = e - s
+    if n > 5u64 { return .None }
+    let first = raw[s]
+    if first == 49u8 {
+        // "1", "1.", "1.0", "1.00", "1.000"
+        if n == 1u64 { return .Some(1000u16) }
+        if raw[s + 1u64] != 46u8 { return .None }
+        let i = s + 2u64
+        while i < e {
+            if raw[i] != 48u8 { return .None }
+            i = i + 1u64
+        }
+        return .Some(1000u16)
+    }
+    if first == 48u8 {
+        // "0", "0.", "0.d", "0.dd", "0.ddd"
+        if n == 1u64 { return .Some(0u16) }
+        if raw[s + 1u64] != 46u8 { return .None }
+        let frac_len = e - (s + 2u64)
+        if frac_len > 3u64 { return .None }
+        let val = 0u16
+        let weight = 100u16
+        let i = s + 2u64
+        while i < e {
+            let b = raw[i]
+            if b < 48u8 || b > 57u8 { return .None }
+            val = val + (b - 48u8).to_u16() * weight
+            weight = weight / 10u16
+            i = i + 1u64
+        }
+        return .Some(val)
+    }
+    .None
+}
+
+priv fn trim_ows_span(raw: [u8], s: u64, e: u64) -> (u64, u64) {
+    let a = s
+    let b = e
+    while a < b && (raw[a] == 32u8 || raw[a] == 9u8) {
+        a = a + 1u64
+    }
+    while b > a && (raw[b - 1u64] == 32u8 || raw[b - 1u64] == 9u8) {
+        b = b - 1u64
+    }
+    (a, b)
+}
+
+priv fn is_ascii_span(raw: [u8], s: u64, e: u64) -> bool {
+    let i = s
+    while i < e {
+        if raw[i] >= 128u8 { return false }
+        i = i + 1u64
+    }
+    true
+}

@@ -1,0 +1,451 @@
+/// Unit tests for ICU1 message formatting, XSS-safe HTML rendering, Catalog, and CatalogAudit.
+namespace i18n
+
+test "format_message supports named placeholders, escapes, plural, selectordinal, and select" {
+    let en = Locale.parse("en-US")?
+    let de = Locale.parse("de-DE")?
+    let ru = Locale.parse("ru-RU")?
+
+    let args = [
+        arg_str("name", "Ada"),
+        arg_i64("count", 1234i64),
+        arg_decimal("size", decimal.Decimal.parse("12.5")?),
+        arg_u64("total", 99u64),
+    ]
+    assert format_message(en, "Hi {name}: {count} items ({size} MB, {total})", args)? == "Hi Ada: 1,234 items (12.5 MB, 99)"
+    assert format_message(de, "{count} / {size}", args)? == "1.234 / 12,5"
+
+    // Escaped braces (both double-brace and backslash) and literal '#'.
+    assert format_message(en, "{{literal}} \\{esc\\} \\\\ # {name}", args)? == "{literal} {esc} \\ # Ada"
+
+    // Plural with exact =0, one, other, and '#' formatting.
+    let p_tpl = "{count, plural, =0 {No files} one {# file} other {# files}}"
+    assert format_message(en, p_tpl, [arg_i64("count", 0i64)])? == "No files"
+    assert format_message(en, p_tpl, [arg_i64("count", 1i64)])? == "1 file"
+    assert format_message(en, p_tpl, [arg_i64("count", 1200i64)])? == "1,200 files"
+
+    // Russian multi-category plural.
+    let ru_tpl = "{count, plural, one {# файл} few {# файла} many {# файлов} other {# файла}}"
+    assert format_message(ru, ru_tpl, [arg_i64("count", 1i64)])? == "1 файл"
+    assert format_message(ru, ru_tpl, [arg_i64("count", 3i64)])? == "3 файла"
+    assert format_message(ru, ru_tpl, [arg_i64("count", 5i64)])? == "5 файлов"
+    assert format_message(ru, ru_tpl, [arg_i64("count", 21i64)])? == "21 файл"
+
+    // Selectordinal (1st, 2nd, 3rd, 4th, 11th, 21st).
+    let ord_tpl = "{rank, selectordinal, one {#st} two {#nd} few {#rd} other {#th}}"
+    assert format_message(en, ord_tpl, [arg_i64("rank", 1i64)])? == "1st"
+    assert format_message(en, ord_tpl, [arg_i64("rank", 2i64)])? == "2nd"
+    assert format_message(en, ord_tpl, [arg_i64("rank", 3i64)])? == "3rd"
+    assert format_message(en, ord_tpl, [arg_i64("rank", 11i64)])? == "11th"
+    assert format_message(en, ord_tpl, [arg_i64("rank", 21i64)])? == "21st"
+
+    // Nested select + plural + literal escaped braces inside branch.
+    let nested = "{role, select, admin {{count, plural, one {Admin saved # item {{ok}}} other {Admin saved # items}}} other {Guest saved {count}}}"
+    assert format_message(en, nested, [arg_str("role", "admin"), arg_i64("count", 1i64)])? == "Admin saved 1 item {ok}"
+    assert format_message(en, nested, [arg_str("role", "admin"), arg_i64("count", 4i64)])? == "Admin saved 4 items"
+    assert format_message(en, nested, [arg_str("role", "viewer"), arg_i64("count", 4i64)])? == "Guest saved 4"
+
+    // '#' inside a `select` nested inside a `plural` preserves the enclosing plural number.
+    let p_sel = "{count, plural, one {{role, select, admin {# admin} other {# user}}} other {# users}}"
+    assert format_message(en, p_sel, [arg_i64("count", 1i64), arg_str("role", "admin")])? == "1 admin"
+    assert format_message(en, p_sel, [arg_i64("count", 1i64), arg_str("role", "guest")])? == "1 user"
+    assert format_message(en, p_sel, [arg_i64("count", 5i64), arg_str("role", "admin")])? == "5 users"
+
+    // Negative and decimal exact matches, plus backslash brace escapes inside branches.
+    let ex_tpl = "{n, plural, =-1 {minus one \\{} =1.5 {one and a half \\}} other {#}}"
+    assert format_message(en, ex_tpl, [arg_i64("n", -1i64)])? == "minus one {"
+    assert format_message(en, ex_tpl, [arg_decimal("n", decimal.Decimal.parse("1.5")?)])? == "one and a half }"
+}
+
+test "format_message_html escapes both literals and interpolated arguments against XSS" {
+    let en = Locale.parse("en-US")?
+    let tpl = "<b>Hello {name}</b> & {count, plural, one {# <tag>} other {# <tags>}}"
+    let args = [arg_str("name", "<script>alert(\"x\")</script>"), arg_i64("count", 1i64)]
+    let safe_html = format_message_html(en, tpl, args)?
+    let s = safe_html.as_str()
+    assert !s.contains("<script>")
+    assert !s.contains("<b>")
+    assert !s.contains("<tag>")
+    assert s == "&lt;b&gt;Hello &lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;&lt;/b&gt; &amp; 1 &lt;tag&gt;"
+    assert format_message_html_str(en, "{x}", [arg_str("x", "a'b&c")])? == "a&#39;b&amp;c"
+}
+
+test "validate_template and extract_placeholders reject malformed templates and depth bombs" {
+    let ph = extract_placeholders("{role, select, admin {{user} saved {count, plural, one {#} other {#}}} other {{user}}}")?
+    assert ph == ["count", "role", "user"]
+    validate_template("Plain UTF-8 日本語 café 🚀 {ok}")?
+
+    let bad_templates = [
+        "{unclosed",
+        "stray }",
+        "{}",
+        "{count, plural, one {#}}",
+        "{count, plural, bogus {#} other {#}}",
+        "{count, plural, ONE {#} other {#}}",
+        "{count, plural, one {a} one {b} other {c}}",
+        "{count, plural, =0 {a} =0.0 {b} other {c}}",
+        "{role, select, a {x} a {y} other {z}}",
+        "{count, unknown, other {x}}",
+        "{count, select, a {x}",
+    ]
+    for bad in bad_templates {
+        assert (try validate_template(bad)).is_err()
+    }
+
+    // Oversized template returns InputTooLong.
+    let huge_tpl = std.text.repeat("a", MAX_TEMPLATE_LEN + 1u64)
+    assert (try validate_template(huge_tpl)) == .Err(Error.InputTooLong { len: MAX_TEMPLATE_LEN + 1u64, limit: MAX_TEMPLATE_LEN })
+
+    // Nesting deeper than MAX_TEMPLATE_DEPTH fails with TemplateDepthExceeded.
+    let deep = "ok"
+    for _ in 0..18u64 {
+        deep = "{a, select, other {$deep}}"
+    }
+    let res_deep = try validate_template(deep)
+    assert res_deep == .Err(Error.TemplateDepthExceeded { max_depth: MAX_TEMPLATE_DEPTH })
+}
+
+test "Catalog lookup fallbacks and CatalogAudit verify completeness, parity, and syntax" {
+    let en = Locale.parse("en")?
+    let es = Locale.parse("es")?
+    let fr = Locale.parse("fr")?
+    let es_mx = Locale.parse("es-MX")?
+
+    let cat = Catalog.new(en)
+    cat.add_locale(en, [
+        ("greeting", "Hello {name}!"),
+        ("saved", "{count, plural, one {# photo saved} other {# photos saved}}"),
+        ("brand", "CoreEngine"),
+    ])
+    cat.add_locale(es, [
+        ("greeting", "¡Hola {name}!"),
+        ("saved", "{count, plural, one {# foto guardada} other {# fotos guardadas}}"),
+        ("brand", "CoreEngine"),
+    ])
+    cat.insert(fr, "greeting", "Bonjour {name} !")
+    cat.insert(fr, "saved", "{count, plural, one {# photo enregistrée} other {# photos enregistrées}}")
+    cat.insert(fr, "brand", "CoreEngine")
+
+    assert cat.base() == en
+    assert cat.locales().len() == 3u64
+    // es-MX falls back to es; underspecified pt/zh resolve likely subtag bundles (pt-BR, zh-Hans).
+    assert cat.format(es_mx, "greeting", [arg_str("name", "Lia")])? == "¡Hola Lia!"
+    assert cat.format_html(fr, "greeting", [arg_str("name", "<b>A</b>")])?.into_str() == "Bonjour &lt;b&gt;A&lt;/b&gt; !"
+    let empty_args: Vec<ArgEntry> = []
+    assert cat.format_or_key(en, "missing.key", empty_args.view_of()) == "missing.key"
+
+    let regional = Catalog.new(en)
+    regional.add_locale(en, [("ok", "Continue")])
+    regional.add_locale(Locale.parse("pt-BR")?, [("ok", "Continuar")])
+    regional.add_locale(Locale.parse("zh-Hans")?, [("ok", "继续")])
+    assert regional.format(Locale.parse("pt")?, "ok", empty_args.view_of())? == "Continuar"
+    assert regional.format(Locale.parse("zh")?, "ok", empty_args.view_of())? == "继续"
+    // Traditional Chinese (zh-TW) never falls back to Simplified Chinese (zh-Hans).
+    assert regional.format(Locale.parse("zh-TW")?, "ok", empty_args.view_of())? == "Continue"
+
+    // Clean audit passes default and strict assert_clean.
+    CatalogAudit.default().assert_clean(cat)
+    let opts = AuditOptions {
+        check_extra_keys: true
+        check_untranslated: true
+        allow_identical_keys: ["brand"]
+    }
+    CatalogAudit.new(opts).assert_clean(cat)
+
+    // Inject defects into a broken catalog and verify every AuditIssueKind is detected.
+    let broken = Catalog.new(en)
+    broken.add_locale(en, [
+        ("a", "Hello {user} ({count})"),
+        ("b", "Yes"),
+        ("c", "Download"),
+        ("fmt", "{count}"),
+    ])
+    broken.add_locale(es, [
+        ("a", "Hola {wrong}"), // PlaceholderMismatch
+        ("b", "   "),          // EmptyValue
+        // "c" missing         // MissingKey
+        ("fmt", "{count}"),    // Placeholder-only: not untranslated
+        ("extra", "Extra"),    // ExtraKey
+    ])
+    broken.add_locale(fr, [
+        ("a", "{user} {count"), // InvalidTemplate
+        ("b", "Yes"),           // UntranslatedValue (3-char word caught!)
+        ("c", "Télécharger"),
+        ("fmt", "{count}"),
+    ])
+    let strict_audit = CatalogAudit.new(AuditOptions { check_extra_keys: true, check_untranslated: true, allow_identical_keys: [] })
+    let report = strict_audit.verify(broken)
+    assert !report.is_clean()
+    // Deterministic ordering across repeated audit calls.
+    assert report == strict_audit.verify(broken)
+    let summary = report.summary()
+    assert summary.contains("PlaceholderMismatch")
+    assert summary.contains("EmptyValue")
+    assert summary.contains("MissingKey")
+    assert summary.contains("ExtraKey")
+    assert summary.contains("InvalidTemplate")
+    assert summary.contains("UntranslatedValue")
+    assert !summary.contains("] fmt:")
+}
+
+test "Catalog lookup never crosses incompatible scripts and probes script-preserving expansions first" {
+    let en = Locale.parse("en")?
+    let empty_args: Vec<ArgEntry> = []
+
+    // 1. sr-Latn must NEVER leak into Cyrillic sr-RS or sr; falls back to base locale.
+    let sr_cyrl_only = Catalog.new(en)
+    sr_cyrl_only.add_locale(en, [("hello", "Hello")])
+    sr_cyrl_only.add_locale(Locale.parse("sr-RS")?, [("hello", "Здраво (RS)")])
+    sr_cyrl_only.add_locale(Locale.parse("sr")?, [("hello", "Здраво")])
+    assert sr_cyrl_only.format(Locale.parse("sr-Latn")?, "hello", empty_args.view_of())? == "Hello"
+    assert sr_cyrl_only.format(Locale.parse("sr-Latn-RS")?, "hello", empty_args.view_of())? == "Hello"
+    // Bare Cyrillic sr still finds sr; sr-Cyrl finds sr.
+    assert sr_cyrl_only.format(Locale.parse("sr-Cyrl")?, "hello", empty_args.view_of())? == "Здраво"
+
+    // When sr-Latn-RS is present alongside sr-RS, sr-Latn resolves to sr-Latn-RS (same script).
+    sr_cyrl_only.add_locale(Locale.parse("sr-Latn-RS")?, [("hello", "Zdravo (Latn-RS)")])
+    assert sr_cyrl_only.format(Locale.parse("sr-Latn")?, "hello", empty_args.view_of())? == "Zdravo (Latn-RS)"
+
+    // sr-ME has effective script Latn, so sr-Latn-ME can match sr-ME without crossing scripts.
+    let sr_me_cat = Catalog.new(en)
+    sr_me_cat.add_locale(en, [("hello", "Hello")])
+    sr_me_cat.add_locale(Locale.parse("sr-ME")?, [("hello", "Zdravo (ME)")])
+    assert sr_me_cat.format(Locale.parse("sr-Latn-ME")?, "hello", empty_args.view_of())? == "Zdravo (ME)"
+
+    // 2. zh-Hant with BOTH zh-Hant-TW and zh in the catalog must resolve to zh-Hant-TW, not bare zh.
+    let zh_both = Catalog.new(en)
+    zh_both.add_locale(en, [("save", "Save")])
+    zh_both.add_locale(Locale.parse("zh")?, [("save", "保存")])
+    zh_both.add_locale(Locale.parse("zh-Hant-TW")?, [("save", "儲存")])
+    assert zh_both.format(Locale.parse("zh-Hant")?, "save", empty_args.view_of())? == "儲存"
+    assert zh_both.format(Locale.parse("zh-Hans")?, "save", empty_args.view_of())? == "保存"
+
+    // When only bare zh (effective script Hans) and en exist, zh-Hant and zh-TW never cross to zh.
+    let zh_bare_only = Catalog.new(en)
+    zh_bare_only.add_locale(en, [("save", "Save")])
+    zh_bare_only.add_locale(Locale.parse("zh")?, [("save", "保存")])
+    assert zh_bare_only.format(Locale.parse("zh-Hant")?, "save", empty_args.view_of())? == "Save"
+    assert zh_bare_only.format(Locale.parse("zh-TW")?, "save", empty_args.view_of())? == "Save"
+
+    // 3. Multi-variant explicit-script tags and non-default-script base_locale never leak scripts.
+    assert sr_cyrl_only.format(Locale.parse("sr-Latn-RS-ekavsk")?, "hello", empty_args.view_of())? == "Zdravo (Latn-RS)"
+    assert sr_me_cat.format(Locale.parse("sr-Latn-ME-ekavsk")?, "hello", empty_args.view_of())? == "Zdravo (ME)"
+    assert zh_both.format(Locale.parse("zh-Hant-1996")?, "save", empty_args.view_of())? == "儲存"
+
+    let hant_base = Catalog.new(Locale.parse("zh-Hant-TW")?)
+    hant_base.add_locale(Locale.parse("zh-Hant-TW")?, [("save", "儲存")])
+    hant_base.add_locale(Locale.parse("zh")?, [("save", "保存")])
+    assert hant_base.format(Locale.parse("fr")?, "save", empty_args.view_of())? == "儲存"
+
+    // 4. Multi-script languages (az, pa, uz) resolve same-script regions and never cross scripts.
+    let az_cat = Catalog.new(en)
+    az_cat.add_locale(en, [("save", "Save")])
+    az_cat.add_locale(Locale.parse("az")?, [("save", "Saxla")])
+    assert az_cat.format(Locale.parse("az-IR")?, "save", empty_args.view_of())? == "Save"
+    assert az_cat.format(Locale.parse("az-Arab")?, "save", empty_args.view_of())? == "Save"
+    az_cat.add_locale(Locale.parse("az-IR")?, [("save", "ساخلا")])
+    assert az_cat.format(Locale.parse("az-Arab")?, "save", empty_args.view_of())? == "ساخلا"
+}
+
+test "CatalogAudit check_untranslated recognizes backslash-escaped literal braces as prose" {
+    let en = Locale.parse("en")?
+    let fr = Locale.parse("fr")?
+    let cat = Catalog.new(en)
+    cat.add_locale(en, [
+        ("esc_word", "\\{word\\}"),
+        ("esc_slash_word", "\\\\\\{word\\}"),
+        ("dbl_word", "{{word}}"),
+        ("esc_slash_ph", "\\\\{count}"),
+        ("esc_digits", "\\{123\\}"),
+    ])
+    cat.add_locale(fr, [
+        ("esc_word", "\\{word\\}"),
+        ("esc_slash_word", "\\\\\\{word\\}"),
+        ("dbl_word", "{{word}}"),
+        ("esc_slash_ph", "\\\\{count}"),
+        ("esc_digits", "\\{123\\}"),
+    ])
+
+    let audit = CatalogAudit.new(AuditOptions {
+        check_extra_keys: true
+        check_untranslated: true
+        allow_identical_keys: []
+    })
+    let report = audit.verify(cat)
+    let summary = report.summary()
+    assert report.issues.len() == 3u64
+    assert report.issues[0u64].key == "dbl_word" && report.issues[0u64].kind == .UntranslatedValue
+    assert report.issues[1u64].key == "esc_slash_word" && report.issues[1u64].kind == .UntranslatedValue
+    assert report.issues[2u64].key == "esc_word" && report.issues[2u64].kind == .UntranslatedValue
+    assert !summary.contains("] esc_slash_ph:")
+    assert !summary.contains("] esc_digits:")
+}
+
+test "ICU1 plural and select branch bodies require backslash escapes for unpaired literal braces" {
+    let en = Locale.parse("en-US")?
+    let p_tpl = "{n, plural, one {open \\{ #} other {close \\} #}}"
+    assert format_message(en, p_tpl, [arg_i64("n", 1i64)])? == "open { 1"
+    assert format_message(en, p_tpl, [arg_i64("n", 3i64)])? == "close } 3"
+    assert format_message_html_str(en, p_tpl, [arg_i64("n", 1i64)])? == "open { 1"
+    assert extract_placeholders(p_tpl)? == ["n"]
+
+    let s_tpl = "{kind, select, open {prefix \\{ {v}} close {{v} \\} suffix} pair {{{ok}}} other {plain}}"
+    assert format_message(en, s_tpl, [arg_str("kind", "open"), arg_str("v", "x")])? == "prefix { x"
+    assert format_message(en, s_tpl, [arg_str("kind", "close"), arg_str("v", "x")])? == "x } suffix"
+    assert format_message(en, s_tpl, [arg_str("kind", "pair"), arg_str("v", "x")])? == "{ok}"
+    assert extract_placeholders(s_tpl)? == ["kind", "v"]
+
+    let o_tpl = "{rank, selectordinal, one {#st \\{} other {#th \\}}}"
+    assert format_message(en, o_tpl, [arg_i64("rank", 1i64)])? == "1st {"
+    assert format_message(en, o_tpl, [arg_i64("rank", 4i64)])? == "4th }"
+
+    // Unpaired double-braces inside branch bodies break brace balancing and are rejected; use \{ / \}.
+    assert (try validate_template("{n, plural, one {open {{} other {#}}")).is_err()
+    assert (try validate_template("{n, plural, one {close }}} other {#}}")).is_err()
+    assert (try validate_template("{k, select, a {x {{} other {y}}")).is_err()
+}
+
+test "MF2 :currency, :bytes, negative :compact selectors, quoted uppercase keys, and unannotated .input audit" {
+    let en = Locale.parse("en-US")?
+    let fr = Locale.parse("fr-FR")?
+    let es = Locale.parse("es-ES")?
+    let it = Locale.parse("it-IT")?
+    let pt_br = Locale.parse("pt-BR")?
+    let ja = Locale.parse("ja-JP")?
+    let pl = Locale.parse("pl")?
+
+    // :currency selectors apply ISO 4217 minor units (0/2/3) and fraction-digit options before operand extraction.
+    let usd_tpl = r#".input {$p :currency code=USD} .match $p one {{{$p} (one)}} * {{{$p} (other)}}"#
+    assert format_mf2(en, usd_tpl, [arg_i64("p", 1i64)])? == "$1.00 (other)"
+    assert format_mf2(en, r#".input {$p :currency code=USD} .match $p 1 {{exact-1}} one {{one}} * {{other}}"#, [arg_i64("p", 1i64)])? == "exact-1"
+    assert format_mf2(en, r#".input {$p :currency code=USD maxFractionDigits=0} .match $p one {{{$p} (one)}} * {{{$p} (other)}}"#, [arg_i64("p", 1i64)])? == "$1 (one)"
+    assert format_mf2(en, r#".input {$p :currency code=USD minFractionDigits=0 maxFractionDigits=2} .match $p one {{{$p} (one)}} * {{{$p} (other)}}"#, [arg_decimal("p", decimal.Decimal.parse("1.00")?)])? == "$1 (one)"
+    assert format_mf2(en, r#".input {$p :currency code=JPY} .match $p 1 {{exact-1}} * {{other}}"#, [arg_decimal("p", decimal.Decimal.parse("0.99")?)])? == "exact-1"
+    assert format_mf2(en, r#".input {$p :currency code=JPY} .match $p one {{{$p} (one)}} * {{{$p} (other)}}"#, [arg_decimal("p", decimal.Decimal.parse("0.99")?)])? == "¥1 (one)"
+    assert format_mf2(en, r#".input {$p :currency code=KWD} .match $p one {{one}} * {{other}}"#, [arg_i64("p", 1i64)])? == "other"
+    assert format_mf2(ja, r#".input {$p :currency} .match $p 1 {{exact-jpy}} * {{other}}"#, [arg_decimal("p", decimal.Decimal.parse("0.99")?)])? == "exact-jpy"
+    assert format_mf2(en, r#".input {$p :currency} .match $p one {{one}} * {{other}}"#, [arg_i64("p", 1i64)])? == "other"
+    let dyn_cur = r#".input {$p :currency code=$cur} .match $p one {{{$p} (one)}} * {{{$p} (other)}}"#
+    assert format_mf2(en, dyn_cur, [arg_str("cur", "JPY"), arg_decimal("p", decimal.Decimal.parse("0.99")?)])? == "¥1 (one)"
+    assert format_mf2(en, dyn_cur, [arg_str("cur", "USD"), arg_i64("p", 1i64)])? == "$1.00 (other)"
+
+    // :bytes selectors match formatted byte magnitudes, scaling, tier promotion, and decimals options.
+    let bytes_en = r#".input {$b :bytes} .match $b 0 {{empty}} 1 {{exact-1b}} one {{one: {$b}}} * {{other: {$b}}}"#
+    assert format_mf2(en, bytes_en, [arg_u64("b", 0u64)])? == "empty"
+    assert format_mf2(en, bytes_en, [arg_u64("b", 1u64)])? == "exact-1b"
+    assert format_mf2(en, bytes_en, [arg_i64("b", -1i64)])? == "exact-1b"
+    assert format_mf2(en, bytes_en, [arg_u64("b", 1_000u64)])? == "one: 1\u{00A0}KB"
+    assert format_mf2(en, bytes_en, [arg_u64("b", 999_960u64)])? == "one: 1\u{00A0}MB"
+    assert format_mf2(en, r#".input {$b :bytes} .match $b 1000 {{exact-1kb}} * {{other}}"#, [arg_u64("b", 1_000u64)])? == "exact-1kb"
+    assert format_mf2(en, r#".input {$b :bytes decimals=2} .match $b one {{{$b} (one)}} * {{{$b} (other)}}"#, [arg_u64("b", 1_000u64)])? == "1.00\u{00A0}KB (other)"
+    assert format_mf2(en, r#".input {$b :bytes base=binary decimals=2} .match $b one {{{$b} (one)}} * {{{$b} (other)}}"#, [arg_u64("b", 1_048_576u64)])? == "1.00\u{00A0}MiB (other)"
+    let bytes_pl = r#".input {$b :bytes} .match $b one {{one: {$b}}} few {{few: {$b}}} many {{many: {$b}}} * {{other: {$b}}}"#
+    assert format_mf2(pl, bytes_pl, [arg_u64("b", 1_500u64)])? == "other: 1,5\u{00A0}KB"
+    assert format_mf2(pl, bytes_pl, [arg_u64("b", 2_000u64)])? == "few: 2\u{00A0}KB"
+    assert format_mf2(pl, bytes_pl, [arg_u64("b", 5_000u64)])? == "many: 5\u{00A0}KB"
+
+    // Negative :compact tier-promotion boundaries and quoted uppercase plural keys.
+    let fr_compact = r#".input {$n :compact} .match $n -1 {{neg-one}} one {{{$n} fichier}} many {{{$n} de fichiers}} * {{{$n} fichiers}}"#
+    assert format_mf2(fr, fr_compact, [arg_i64("n", -999_960i64)])? == "-1\u{00A0}M de fichiers"
+    assert format_mf2(fr, fr_compact, [arg_i64("n", -1_200_000i64)])? == "-1,2\u{00A0}M de fichiers"
+    let style_compact = r#".input {$n :number style=compact} .match $n -1 {{neg-one}} one {{one: {$n}}} many {{many: {$n}}} * {{other: {$n}}}"#
+    assert format_mf2(en, style_compact, [arg_decimal("n", decimal.Decimal.parse("-999.96")?)])? == "other: -1K"
+    assert format_mf2(es, style_compact, [arg_i64("n", -1_200_000i64)])? == "many: -1,2\u{00A0}M"
+    assert format_mf2(it, style_compact, [arg_decimal("n", decimal.Decimal.parse("-999999.96")?)])? == "many: -1\u{00A0}Mln"
+    assert format_mf2(pt_br, style_compact, [arg_i64("n", -1_200_000i64)])? == "many: -1,2\u{00A0}mi"
+    assert format_mf2(en, r#".input {$n :number} .match $n |ONE| {{upper}} * {{fallback}}"#, [arg_i64("n", 1i64)])? == "fallback"
+
+    // CatalogAudit catches MissingPluralBranch on unannotated `.input {$n}` without false positives on strings/literals.
+    let audit_pl = CatalogAudit.new(AuditOptions { check_plural_branches: true, ..AuditOptions.default() })
+    let c_unann = Catalog.new(en)
+    c_unann.add_locale(en, [("f", r#".input {$n} .match $n one {{{$n} file}} * {{{$n} files}}"#)])
+    c_unann.add_locale(pl, [("f", r#".input {$n} .match $n one {{{$n} plik}} * {{{$n} plików}}"#)])
+    assert !audit_pl.verify(c_unann).is_clean()
+
+    let c_str = Catalog.new(en)
+    c_str.add_locale(en, [
+        ("g", r#".input {$g} .match $g female {{She}} * {{They}}"#),
+        ("lit", r#".local $s = {|one|} .match $s one {{literal}} * {{other}}"#),
+    ])
+    c_str.add_locale(pl, [
+        ("g", r#".input {$g} .match $g female {{Ona}} * {{Oni}}"#),
+        ("lit", r#".local $s = {|one|} .match $s one {{dosłownie}} * {{inne}}"#),
+    ])
+    audit_pl.assert_clean(c_str)
+}
+
+test "CatalogAudit v2 detects MarkupMismatch, DisallowedHtmlTag, TerminalHazard, and ExcessiveExpansion" {
+    let en = Locale.parse("en")?
+    let de = Locale.parse("de")?
+    let fr = Locale.parse("fr")?
+
+    // 1. Clean allowlisted tags (including case-normalized {#BOLD}...{/BOLD} and {#BR/}) pass cleanly.
+    let ok_cat = Catalog.new(en)
+    ok_cat.add_locale(en, [
+        ("rich", r#"Click {#bold}here{/bold}{#br/}now {#link href=$u}go{/link}"#),
+        ("multi", "Line 1\n\tLine 2"),
+    ])
+    ok_cat.add_locale(de, [
+        ("rich", r#"Klicken {#BOLD}Sie{/BOLD}{#BR/}jetzt {#link href=$u}los{/link}"#),
+        ("multi", "Zeile 1\n\tZeile 2"),
+    ])
+    CatalogAudit.default().assert_clean(ok_cat)
+
+    // 2. MarkupMismatch & DisallowedHtmlTag (including base_locale + void/paired misuse).
+    let markup_cat = Catalog.new(en)
+    markup_cat.add_locale(en, [
+        ("btn", r#"Save {#bold}now{/bold}"#),
+        ("bad_base", r#"Bad {#script}x{/script} {#bold/} {#br}y{/br}"#),
+    ])
+    markup_cat.add_locale(de, [
+        ("btn", r#"Speichern {#blod}jetzt{/blod}"#),
+        ("bad_base", r#"Schlecht {#script}x{/script} {#bold/} {#br}y{/br}"#),
+    ])
+    markup_cat.add_locale(fr, [
+        ("btn", "Enregistrer maintenant"),
+        ("bad_base", r#"Mauvais {#script}x{/script} {#bold/} {#br}y{/br}"#),
+    ])
+    let m_report = CatalogAudit.default().verify(markup_cat)
+    assert !m_report.is_clean()
+    let m_summary = m_report.summary()
+    assert m_summary.contains("[de] btn: AuditIssueKind.MarkupMismatch")
+    assert m_summary.contains("[de] btn: AuditIssueKind.DisallowedHtmlTag")
+    assert m_summary.contains("[fr] btn: AuditIssueKind.MarkupMismatch")
+    assert m_summary.contains("[en] bad_base: AuditIssueKind.DisallowedHtmlTag")
+
+    // Disabling markup & disallowed tag checks skips those diagnostics.
+    let no_markup_audit = CatalogAudit.new(AuditOptions {
+        check_markup: false
+        check_disallowed_html_tags: false
+        ..AuditOptions.default()
+    })
+    no_markup_audit.assert_clean(markup_cat)
+
+    // 3. TerminalHazard runs unconditionally even on InvalidTemplate; \n and \t are allowed.
+    let haz_cat = Catalog.new(en)
+    haz_cat.add_locale(en, [("ok_ws", "a\nb\tc"), ("bad_esc", "hi \u{001B}[31m {unclosed")])
+    haz_cat.add_locale(de, [("ok_ws", "x\u{202E}y"), ("bad_esc", "ok \r\n \u{007F}")])
+    let h_report = CatalogAudit.default().verify(haz_cat)
+    let h_summary = h_report.summary()
+    assert h_summary.contains("[en] bad_esc: AuditIssueKind.TerminalHazard (terminal hazard U+001B at byte 3)")
+    assert h_summary.contains("[en] bad_esc: AuditIssueKind.InvalidTemplate")
+    assert h_summary.contains("[de] ok_ws: AuditIssueKind.TerminalHazard (terminal hazard U+202E at byte 1)")
+    assert h_summary.contains("[de] bad_esc: AuditIssueKind.TerminalHazard (terminal hazard U+000D at byte 3)")
+    assert !h_summary.contains("ok_ws: AuditIssueKind.TerminalHazard (terminal hazard U+000A")
+
+    // 4. ExcessiveExpansion is opt-in only, uses UTF-8 scalar counts, runs even on InvalidTemplate, and never overflows.
+    let exp_cat = Catalog.new(en)
+    exp_cat.add_locale(en, [("short", "Save"), ("broken", "Save")])
+    exp_cat.add_locale(de, [("short", "Àáâãäåç"), ("broken", "Speichern {unclosed")])
+    let exp_default = CatalogAudit.default().verify(exp_cat)
+    assert exp_default.issues.len() == 1u64 && exp_default.issues[0u64].kind == .InvalidTemplate
+
+    // "Àáâãäåç" is 7 UTF-8 scalars vs 4 in "Save" (1750 permille). Limit 1800 passes; limit 1500 flags!
+    let exp_ok = CatalogAudit.new(AuditOptions { max_expansion_permille: .Some(1800u64), ..AuditOptions.default() }).verify(exp_cat)
+    assert exp_ok.issues.len() == 2u64
+    let exp_strict = CatalogAudit.new(AuditOptions { max_expansion_permille: .Some(1500u64), ..AuditOptions.default() }).verify(exp_cat)
+    assert exp_strict.summary().contains("[de] short: AuditIssueKind.ExcessiveExpansion")
+    assert exp_strict.summary().contains("[de] broken: AuditIssueKind.ExcessiveExpansion")
+    let exp_huge = CatalogAudit.new(AuditOptions { max_expansion_permille: .Some(std.u64.MAX), ..AuditOptions.default() }).verify(exp_cat)
+    assert !exp_huge.summary().contains("ExcessiveExpansion")
+}

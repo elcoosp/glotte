@@ -1,0 +1,282 @@
+/// Bounded pure-Blood GNU Gettext `.po` catalog importer and exporter
+/// (`Catalog.from_po`, `Catalog.merge_po`, `Catalog.merge_po_with`, `Catalog.to_po`,
+/// `Catalog.to_po_into`) supporting `msgctxt`, `msgid`, `msgid_plural`, `msgstr[n]`,
+/// `#.` extracted comments, `#, fuzzy` filtering, and lossless Unicode MF2 plural mapping.
+namespace i18n
+
+/// Maximum plural form index (`0..=5`, matching CLDR's 6 plural categories).
+priv const MAX_PO_PLURAL_FORMS: u64 = 6u64
+
+/// Options controlling GNU Gettext `.po` parsing behavior.
+@derive(Eq, Show)
+pub struct PoOptions {
+    /// When `false` (default, matching `msgfmt`), entries tagged `#, fuzzy` are skipped.
+    pub include_fuzzy: bool = false
+    /// Separator joining `msgctxt` and `msgid` into the catalog key (default `"."`).
+    pub context_separator: str = "."
+}
+
+/// Returns default GNU Gettext `.po` parsing options (`include_fuzzy: false`, `context_separator: "."`).
+pub fn PoOptions.default() -> PoOptions {
+    PoOptions {}
+}
+
+/// Creates a new `Catalog` anchored at `base` and loads a Gettext `.po` payload into `locale`.
+pub fn Catalog.from_po(base: Locale, locale: Locale, po_str: str) -> Catalog fails { Error } {
+    Catalog.from_po_with_sip_key(base, locale, po_str, default_catalog_sip_key())?
+}
+
+/// Creates a SipHash-keyed `Catalog` anchored at `base` and loads a Gettext `.po` payload into `locale`.
+pub fn Catalog.from_po_with_sip_key(
+    base: Locale,
+    locale: Locale,
+    po_str: str,
+    key: std.crypto.SipKey,
+) -> Catalog fails { Error } {
+    let cat = Catalog.with_sip_key(base, key)
+    cat.merge_po(locale, po_str)?
+    cat
+}
+
+/// Atomically parses a bounded Gettext `.po` document (`<= MAX_TMS_CATALOG_LEN` bytes,
+/// `<= MAX_PO_LINE_CONTINUATIONS` quoted chunks per directive, `<= MAX_JSON_CATALOG_KEYS`
+/// entries) and merges translated entries into `locale` using `PoOptions.default()`.
+pub fn Catalog.merge_po(mut c: Catalog, locale: Locale, po_str: str) -> () fails { Error } {
+    c.merge_po_with(locale, po_str, PoOptions.default())?
+    ()
+}
+
+/// Atomically parses a bounded Gettext `.po` document using explicit `options` and merges
+/// translated entries into `locale`. Plural entries (`msgid_plural` + `msgstr[n]`) are
+/// mapped cleanly into CLDR-aligned Unicode MessageFormat 2.0 `.match` templates.
+pub fn Catalog.merge_po_with(
+    mut c: Catalog,
+    locale: Locale,
+    po_str: str,
+    options: PoOptions,
+) -> () fails { Error } {
+    if po_str.len() > MAX_TMS_CATALOG_LEN {
+        fail Error.InputTooLong { len: po_str.len(), limit: MAX_TMS_CATALOG_LEN }
+    }
+    let entries = parse_po_entries(po_str)?
+    let budget = prepare_merge_budget(c, locale)?
+    let staged = staged_bundle_new(c.sip_key)
+    let staged_meta: Vec<(str, KeyMetadata)> = []
+    let meta_keys: Vec<str> = []
+    let state = FlattenState { parsed_count: 0u64, new_distinct: 0u64, key_bytes: 0u64 }
+    let existing = catalog_bundle_id(c, locale)
+    let is_base = locale == c.base_locale
+
+    let i = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        if e.msgid.is_empty() && e.msgctxt.is_none() && e.msgid_plural.is_none() {
+            validate_po_header(e.msgstr ?? "")?
+            i = i + 1u64
+            continue
+        }
+        if e.fuzzy && !options.include_fuzzy {
+            i = i + 1u64
+            continue
+        }
+        let full_key = match e.msgctxt {
+            .Some(ctx) => if ctx.is_empty() { e.msgid.clone() } else { "$ctx${options.context_separator}${e.msgid}" }
+            .None => e.msgid.clone()
+        }
+        if full_key.is_empty() {
+            fail Error.InvalidPo { at: e.at, detail: "empty Gettext msgid key" }
+        }
+        if full_key.len() > MAX_TMS_CATALOG_LEN || state.key_bytes > MAX_TMS_CATALOG_LEN - full_key.len() {
+            fail Error.InputTooLong { len: state.key_bytes.saturating_add(full_key.len()), limit: MAX_TMS_CATALOG_LEN }
+        }
+
+        let tpl_opt: Option<(str, Option<str>)> = match e.msgid_plural {
+            .Some(mp) => build_po_plural_mf2(locale, is_base, e.msgid, mp, e.plurals.view_of())
+            .None => {
+                let raw_val = (e.msgstr ?? "").clone()
+                if raw_val.is_empty() {
+                    if is_base { .Some((e.msgid.clone(), .None)) } else { .None }
+                } else {
+                    .Some((move raw_val, .None))
+                }
+            }
+        }
+        if tpl_opt is .Some((tpl, plural_var_opt)) {
+            state.key_bytes = state.key_bytes + full_key.len()
+            if state.parsed_count >= MAX_JSON_CATALOG_KEYS {
+                fail Error.InvalidPo { at: e.at, detail: "Gettext .po key limit exceeded" }
+            }
+            check_staged_key_budget(budget, c, existing, staged, full_key, mut state)?
+            state.parsed_count = state.parsed_count + 1u64
+            staged_bundle_insert(mut staged, full_key.clone(), move tpl)
+
+            let phs: Vec<PlaceholderSpec> = []
+            if plural_var_opt is .Some(pv) {
+                phs.push(PlaceholderSpec { name: move pv, value_type: .Int })
+            }
+            if e.comment.is_some() || e.msgctxt.is_some() || e.msgid_plural.is_some() || !phs.is_empty() {
+                meta_keys.push(full_key.clone())
+                staged_meta.push((
+                    move full_key,
+                    KeyMetadata {
+                        description: e.comment.clone()
+                        context: e.msgctxt.clone()
+                        plural_source: e.msgid_plural.clone()
+                        placeholders: move phs
+                    },
+                ))
+            }
+        }
+        i = i + 1u64
+    }
+
+    let proj_bundle_entries = if budget.existing_len == 0u64 { staged.entries.len() } else { budget.existing_len + state.new_distinct }
+    check_staged_metadata_budget(c, budget, proj_bundle_entries, locale, meta_keys.view_of())?
+
+    merge_staged_bundle(mut c, locale, move staged)
+    let mi = 0u64
+    while mi < staged_meta.len() {
+        c.set_metadata_for(locale, staged_meta[mi].0, staged_meta[mi].1.clone())
+        mi = mi + 1u64
+    }
+    ()
+}
+
+/// Exports `locale`'s translations from `c` into deterministic, sorted-key GNU Gettext `.po`
+/// format (with UTF-8 header, CLDR `Plural-Forms`, `#.` descriptions, `msgctxt`, and automatic
+/// `msgid_plural` + `msgstr[n]` export for single-selector MF2 plural messages).
+pub fn Catalog.to_po(c: Catalog, locale: Locale) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    c.to_po_into(locale, mut out)
+    (try out.into_str()).ok() ?? ""
+}
+
+/// Exports `locale`'s translations from `c` into `out` as deterministic GNU Gettext `.po`.
+pub fn Catalog.to_po_into(c: Catalog, locale: Locale, mut out: std.bytes.Bytes) {
+    let req_cats = required_plural_categories(locale, false)
+    let nplurals = req_cats.len()
+    out.push_str("msgid \"\"\nmsgstr \"\"\n")
+    out.push_str("\"Language: ")
+    push_po_escaped(locale.to_bcp47(), mut out)
+    out.push_str("\\n\"\n")
+    out.push_str("\"MIME-Version: 1.0\\n\"\n")
+    out.push_str("\"Content-Type: text/plain; charset=UTF-8\\n\"\n")
+    out.push_str("\"Content-Transfer-Encoding: 8bit\\n\"\n")
+    out.push_str("\"Plural-Forms: nplurals=")
+    out.push_u64(nplurals)
+    out.push_str("; plural=")
+    out.push_str(gettext_plural_expr(locale, nplurals))
+    out.push_str(";\\n\"\n")
+
+    let keys = c.locale_keys(locale)
+    let i = 0u64
+    while i < keys.len() {
+        let k = keys[i]
+        if c.locale_template(locale, k) is .Some(tpl) {
+            out.push_byte(10u8)
+            let meta_opt: Option<KeyMetadata> = match c.metadata_for(locale, k) {
+                .Some(m) => .Some(m)
+                .None => if locale == c.base_locale { .None } else { c.metadata(k) }
+            }
+            if meta_opt is .Some(m) {
+                if m.description is .Some(desc) { write_po_extracted_comment(desc, mut out) }
+            }
+            let msgid = k.clone()
+            let plural_src: Option<str> = .None
+            if meta_opt is .Some(m2) {
+                if m2.context is .Some(ctx) {
+                    if !ctx.is_empty() {
+                        out.push_str("msgctxt \"")
+                        push_po_escaped(ctx, mut out)
+                        out.push_str("\"\n")
+                        let pref = "$ctx."
+                        if k.starts_with(pref) && k.len() > pref.len() {
+                            msgid = k[pref.len()..k.len()].clone()
+                        }
+                    }
+                }
+                plural_src = m2.plural_source
+            }
+            if extract_po_plural_export(tpl, req_cats.view_of()) is .Some(forms) {
+                out.push_str("msgid \"")
+                push_po_escaped(msgid, mut out)
+                out.push_str("\"\nmsgid_plural \"")
+                push_po_escaped(plural_src ?? msgid, mut out)
+                out.push_str("\"\n")
+                let fi = 0u64
+                while fi < forms.len() {
+                    out.push_str("msgstr[")
+                    out.push_u64(fi)
+                    out.push_str("] \"")
+                    push_po_escaped(forms[fi], mut out)
+                    out.push_str("\"\n")
+                    fi = fi + 1u64
+                }
+            } else {
+                out.push_str("msgid \"")
+                push_po_escaped(msgid, mut out)
+                out.push_str("\"\nmsgstr \"")
+                push_po_escaped(tpl, mut out)
+                out.push_str("\"\n")
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn write_po_extracted_comment(desc: str, mut out: std.bytes.Bytes) {
+    let raw: [u8] = desc
+    let n = raw.len()
+    let s = 0u64
+    let i = 0u64
+    while i <= n {
+        if i == n || raw[i] == 10u8 {
+            out.push_str("#. ")
+            if i > s { out.push_bytes(raw[s..i]) }
+            out.push_byte(10u8)
+            s = i + 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn push_po_escaped(s: str, mut out: std.bytes.Bytes) {
+    let raw: [u8] = s
+    let i = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else { out.push_byte(b) }
+        i = i + 1u64
+    }
+}
+
+priv fn skip_hws(raw: [u8], from: u64, limit: u64) -> u64 {
+    let i = from
+    while i < limit && (raw[i] == 32u8 || raw[i] == 9u8) { i = i + 1u64 }
+    i
+}
+
+priv fn po_has_flag(flags: str, needle: str) -> bool {
+    let raw: [u8] = flags
+    let n = raw.len()
+    let i = 0u64
+    while i < n {
+        while i < n && (raw[i] == 32u8 || raw[i] == 9u8 || raw[i] == 44u8) { i = i + 1u64 }
+        let s = i
+        while i < n && raw[i] != 32u8 && raw[i] != 9u8 && raw[i] != 44u8 { i = i + 1u64 }
+        if i > s && flags[s..i] == needle { return true }
+    }
+    false
+}
+
+priv fn hex_nibble(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 { b - 48u8 }
+    else if b >= 97u8 && b <= 102u8 { b - 87u8 }
+    else if b >= 65u8 && b <= 70u8 { b - 55u8 }
+    else { 255u8 }
+}

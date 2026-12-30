@@ -1,0 +1,165 @@
+/// Unicode MessageFormat 2.0 `:date`, `:time`, and `:datetime` standard formatters.
+namespace i18n
+
+priv fn parse_date_style_opt(val: str) -> Option<DateStyle> {
+    match val { "short" => .Some(.Short), "medium" => .Some(.Medium), "long" => .Some(.Long), "full" => .Some(.Full), _ => .None }
+}
+
+priv fn parse_time_style_opt(val: str) -> Option<TimeStyle> {
+    match val { "short" | "hour" | "minute" => .Some(.Short), "medium" | "second" | "long" | "full" => .Some(.Medium), _ => .None }
+}
+
+priv fn parse_hour_cycle_opt(val: str) -> Option<HourCycle> {
+    match val { "h11" => .Some(.H11), "h12" => .Some(.H12), "h23" => .Some(.H23), "h24" => .Some(.H24), _ => .None }
+}
+
+priv fn locale_with_hour_cycle_opt(locale: Locale, hc_opt: Option<HourCycle>) -> Locale {
+    match hc_opt {
+        .Some(hc) => locale.with_hour_cycle(hc)
+        .None => locale.clone()
+    }
+}
+
+/// Formats a civil date respecting MF2 `fields` (`year`, `month`, `weekday`, `year-month`,
+/// `month-day`, `weekday-month-day`, `year-month-day`, `year-month-day-weekday`) and `style`.
+priv fn format_date_fields_into(
+    locale: Locale,
+    date: std.time.Date,
+    fields: str,
+    style: DateStyle,
+    mut out: std.bytes.Bytes,
+) -> bool needs { DataProvider } {
+    if fields.is_empty() || fields == "year-month-day" {
+        format_date_with_provider_into(locale, date, style, mut out)
+        return true
+    }
+    let is_short = style == .Short || style == .Medium
+    if fields == "year" { push_year_into(mut out, date.year); return true }
+    if fields == "month" { out.push_str(DataProvider.month_name(locale, date.month, is_short, .Standalone)); return true }
+    if fields == "weekday" { out.push_str(DataProvider.weekday_name(locale, std.time.weekday(date), is_short, .Standalone)); return true }
+    if fields == "year-month-day-weekday" { format_date_with_provider_into(locale, date, .Full, mut out); return true }
+    let pat = date_pattern_for(locale)
+    let is_ko = pat.cjk_style == 2u8
+    if fields == "year-month" {
+        if pat.cjk_style > 0u8 {
+            push_year_into(mut out, date.year)
+            out.push_str(if is_ko { "년 " } else { "年" })
+            out.push_u64(date.month.to_u64())
+            out.push_str(if is_ko { "월" } else { "月" })
+        } else {
+            out.push_str(DataProvider.month_name(locale, date.month, is_short, .Standalone))
+            out.push_byte(32u8)
+            push_year_into(mut out, date.year)
+        }
+        return true
+    }
+    if fields == "month-day" || fields == "weekday-month-day" {
+        let with_wd = fields == "weekday-month-day"
+        if pat.cjk_style > 0u8 {
+            out.push_u64(date.month.to_u64())
+            out.push_str(if is_ko { "월 " } else { "月" })
+            out.push_u64(date.day.to_u64())
+            out.push_str(if is_ko { "일" } else { "日" })
+            if with_wd {
+                if is_ko { out.push_byte(32u8) }
+                out.push_str(DataProvider.weekday_name(locale, std.time.weekday(date), false, .Format))
+            }
+            return true
+        }
+        if with_wd {
+            out.push_str(DataProvider.weekday_name(locale, std.time.weekday(date), is_short, .Format))
+            out.push_str(if locale.language == LANG_AR { "، " } else { ", " })
+        }
+        let mon = DataProvider.month_name(locale, date.month, is_short, .Format)
+        if pat.order == .Mdy {
+            out.push_str(mon)
+            out.push_byte(32u8)
+            out.push_u64(date.day.to_u64())
+        } else {
+            out.push_u64(date.day.to_u64())
+            if pat.day_dot { out.push_byte(46u8) }
+            out.push_byte(32u8)
+            out.push_str(mon)
+        }
+        return true
+    }
+    false
+}
+
+priv fn resolve_date_style(opt: Option<str>) -> Result<DateStyle, FormatErrorKind> {
+    match opt {
+        .Some(v) => match parse_date_style_opt(v) { .Some(s) => .Ok(s), .None => .Err(.BadOption) }
+        .None => .Ok(.Medium)
+    }
+}
+
+priv fn resolve_time_style(opt: Option<str>) -> Result<TimeStyle, FormatErrorKind> {
+    match opt {
+        .Some(v) => match parse_time_style_opt(v) { .Some(s) => .Ok(s), .None => .Err(.BadOption) }
+        .None => .Ok(.Short)
+    }
+}
+
+priv fn resolve_hour_cycle(opt: Option<str>) -> Result<Option<HourCycle>, FormatErrorKind> {
+    match opt {
+        .Some(v) => match parse_hour_cycle_opt(v) { .Some(h) => .Ok(.Some(h)), .None => .Err(.BadOption) }
+        .None => .Ok(.None)
+    }
+}
+
+/// Formats `:date` into `out`. Returns `Ok(())` or diagnostic `FormatErrorKind`.
+priv fn format_mf2_date_into(
+    locale: Locale,
+    raw_arg: Option<MessageArg>,
+    date_style_opt: Option<str>,
+    fields_opt: Option<str>,
+    mut out: std.bytes.Bytes,
+) -> Result<(), FormatErrorKind> needs { DataProvider } {
+    let .Some(d) = arg_to_date(raw_arg) else { return .Err(.BadOperand) }
+    let .Ok(style) = resolve_date_style(date_style_opt) else { return .Err(.BadOption) }
+    if !format_date_fields_into(locale, d, fields_opt ?? "", style, mut out) { return .Err(.BadOption) }
+    .Ok(())
+}
+
+/// Formats `:time` into `out`. Returns `Ok(())` or diagnostic `FormatErrorKind`.
+priv fn format_mf2_time_into(
+    locale: Locale,
+    raw_arg: Option<MessageArg>,
+    time_style_opt: Option<str>,
+    hour_cycle_opt: Option<str>,
+    mut out: std.bytes.Bytes,
+) -> Result<(), FormatErrorKind> needs { DataProvider } {
+    let .Some(t) = arg_to_time(raw_arg) else { return .Err(.BadOperand) }
+    let .Ok(style) = resolve_time_style(time_style_opt) else { return .Err(.BadOption) }
+    let .Ok(hc) = resolve_hour_cycle(hour_cycle_opt) else { return .Err(.BadOption) }
+    format_time_with_provider_into(locale_with_hour_cycle_opt(locale, hc), t, style, .Auto, mut out)
+    .Ok(())
+}
+
+/// Formats `:datetime` into `out`. Returns `Ok(())` or diagnostic `FormatErrorKind`.
+priv fn format_mf2_datetime_into(
+    locale: Locale,
+    raw_arg: Option<MessageArg>,
+    date_style_opt: Option<str>,
+    time_style_opt: Option<str>,
+    fields_opt: Option<str>,
+    hour_cycle_opt: Option<str>,
+    mut out: std.bytes.Bytes,
+) -> Result<(), FormatErrorKind> needs { DataProvider } {
+    let .Some(dt) = arg_to_datetime(raw_arg) else { return .Err(.BadOperand) }
+    let .Ok(d_style) = resolve_date_style(date_style_opt) else { return .Err(.BadOption) }
+    let .Ok(t_style) = resolve_time_style(time_style_opt) else { return .Err(.BadOption) }
+    let .Ok(hc) = resolve_hour_cycle(hour_cycle_opt) else { return .Err(.BadOption) }
+    let eff_loc = locale_with_hour_cycle_opt(locale, hc)
+    let fields = fields_opt ?? ""
+    if !fields.is_empty() && fields != "year-month-day" {
+        if !format_date_fields_into(eff_loc, dt.date, fields, d_style, mut out) { return .Err(.BadOption) }
+        let glue = if eff_loc.language == LANG_ZH || eff_loc.language == LANG_JA || eff_loc.language == LANG_KO { " " }
+            else if eff_loc.language == LANG_AR { "، " } else { ", " }
+        out.push_str(glue)
+        format_time_with_provider_into(eff_loc, dt.time, t_style, .Auto, mut out)
+        return .Ok(())
+    }
+    format_datetime_with_provider_into(eff_loc, dt, d_style, t_style, mut out)
+    .Ok(())
+}

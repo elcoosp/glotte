@@ -1,0 +1,444 @@
+/// Bounded, XXE-immune pure-Blood OASIS XLIFF 2.0 catalog importer and exporter
+/// (`Catalog.from_xliff`, `Catalog.merge_xliff`, `Catalog.to_xliff`, `Catalog.to_xliff_into`)
+/// for Crowdin, Lokalise, Phrase, and Weblate TMS workflows.
+namespace i18n
+
+/// Maximum attributes permitted on a single XLIFF XML start tag.
+priv const MAX_XLIFF_ATTRS: u64 = 32u64
+
+/// Creates a new `Catalog` anchored at the XLIFF document's `srcLang`, loading all
+/// `<source>` entries into `srcLang` and (when `trgLang` is declared) `<target>` entries
+/// into `trgLang`, plus `<notes><note>` translator descriptions.
+pub fn Catalog.from_xliff(xliff_str: str) -> Catalog fails { Error } {
+    Catalog.from_xliff_with_sip_key(xliff_str, default_catalog_sip_key())?
+}
+
+/// Creates a SipHash-keyed `Catalog` from an XLIFF 2.0 XML document.
+pub fn Catalog.from_xliff_with_sip_key(
+    xliff_str: str,
+    key: std.crypto.SipKey,
+) -> Catalog fails { Error } {
+    let parsed = parse_xliff_doc(xliff_str)?
+    let cat = Catalog.with_sip_key(parsed.src_lang, key)
+    commit_xliff_doc(mut cat, move parsed)?
+    cat
+}
+
+/// Atomically parses a bounded XLIFF 2.0 document (`<= MAX_TMS_CATALOG_LEN` bytes,
+/// `<= MAX_XLIFF_DEPTH` element nesting, rejecting `<!DOCTYPE`/`<!ENTITY` for XXE safety)
+/// and merges its `srcLang` and optional `trgLang` entries into `c`.
+pub fn Catalog.merge_xliff(mut c: Catalog, xliff_str: str) -> () fails { Error } {
+    let parsed = parse_xliff_doc(xliff_str)?
+    commit_xliff_doc(mut c, move parsed)?
+    ()
+}
+
+/// Exports `c` into a deterministic, sorted-key OASIS XLIFF 2.0 XML document (`srcLang` =
+/// `c.base()`, `trgLang` = `target_locale` when distinct from `c.base()`).
+pub fn Catalog.to_xliff(c: Catalog, target_locale: Locale) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    c.to_xliff_into(target_locale, mut out)
+    (try out.into_str()).ok() ?? ""
+}
+
+/// Exports `c` into `out` as deterministic OASIS XLIFF 2.0 XML.
+pub fn Catalog.to_xliff_into(
+    c: Catalog,
+    target_locale: Locale,
+    mut out: std.bytes.Bytes,
+) {
+    let src_tag = c.base_locale.to_bcp47()
+    let has_target = target_locale != c.base_locale
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push_str("<xliff version=\"2.0\" xmlns=\"urn:oasis:names:tc:xliff:document:2.0\" srcLang=\"")
+    push_xml_escaped(src_tag, true, mut out)
+    out.push_byte(34u8)
+    if has_target {
+        out.push_str(" trgLang=\"")
+        push_xml_escaped(target_locale.to_bcp47(), true, mut out)
+        out.push_byte(34u8)
+    }
+    out.push_str(">\n  <file id=\"messages\">\n")
+
+    let keys = c.keys()
+    let i = 0u64
+    while i < keys.len() {
+        let k = keys[i]
+        if c.locale_template(c.base_locale, k) is .Some(src_val) {
+            out.push_str("    <unit id=\"")
+            push_xml_escaped(k, true, mut out)
+            out.push_str("\">\n")
+            if c.metadata(k) is .Some(meta) {
+                if meta.description is .Some(desc) {
+                    if !desc.is_empty() {
+                        out.push_str("      <notes>\n        <note>")
+                        push_xml_escaped(desc, false, mut out)
+                        out.push_str("</note>\n      </notes>\n")
+                    }
+                }
+            }
+            out.push_str("      <segment>\n        <source>")
+            push_xml_escaped(src_val, false, mut out)
+            out.push_str("</source>\n")
+            if has_target {
+                if c.locale_template(target_locale, k) is .Some(trg_val) {
+                    out.push_str("        <target>")
+                    push_xml_escaped(trg_val, false, mut out)
+                    out.push_str("</target>\n")
+                }
+            }
+            out.push_str("      </segment>\n    </unit>\n")
+        }
+        i = i + 1u64
+    }
+    out.push_str("  </file>\n</xliff>\n")
+}
+
+priv struct XliffUnit {
+    id: str
+    source: str
+    has_source: bool
+    target: str
+    has_target: bool
+    note: Option<str>
+}
+
+priv struct ParsedXliff {
+    src_lang: Locale
+    trg_lang: Option<Locale>
+    units: Vec<XliffUnit>
+}
+
+priv struct XmlAttr {
+    name: str
+    value: str
+}
+
+priv struct XliffParseState {
+    stack: Vec<str>
+    saw_root: bool
+    root_closed: bool
+    src_lang_opt: Option<Locale>
+    trg_lang_opt: Option<Locale>
+    units: Vec<XliffUnit>
+    in_unit: bool
+    unit_depth: u64
+    cur_id: str
+    cur_src: std.bytes.Bytes
+    cur_has_src: bool
+    cur_trg: std.bytes.Bytes
+    cur_has_trg: bool
+    cur_note: std.bytes.Bytes
+    cur_has_note: bool
+    capture_mode: u8
+    capture_depth: u64
+}
+
+priv fn check_xliff_combined_budget(
+    c: Catalog,
+    src_loc: Locale,
+    has_distinct_trg: bool,
+    trg_loc: Locale,
+    proj_src_entries: u64,
+    proj_trg_entries: u64,
+    proj_meta_entries: u64,
+) -> () fails { Error } {
+    let src_bid = catalog_bundle_id(c, src_loc)
+    let trg_bid: Option<u64> = if has_distinct_trg { catalog_bundle_id(c, trg_loc) } else { .None }
+    let extra_locs: u64 = (if src_bid.is_none() { 1u64 } else { 0u64 })
+        + (if has_distinct_trg && trg_bid.is_none() { 1u64 } else { 0u64 })
+    let proj_outer = c.bundles.len().saturating_add(extra_locs)
+    let .Some(outer_bytes) = locale_index_bytes(proj_outer) else {
+        fail Error.InputTooLong { len: std.u64.MAX, limit: c.max_map_bytes }
+    }
+    let .Some(src_bytes) = std.SecureMap.capacity_bytes<str, u32>(proj_src_entries) else {
+        fail Error.InputTooLong { len: std.u64.MAX, limit: c.max_map_bytes }
+    }
+    let trg_bytes = if has_distinct_trg {
+        let .Some(tb) = std.SecureMap.capacity_bytes<str, u32>(proj_trg_entries) else {
+            fail Error.InputTooLong { len: std.u64.MAX, limit: c.max_map_bytes }
+        }
+        tb
+    } else {
+        0u64
+    }
+    let meta_bytes = if proj_meta_entries > 0u64 {
+        let .Some(mb) = std.SecureMap.capacity_bytes<str, u32>(proj_meta_entries) else {
+            fail Error.InputTooLong { len: std.u64.MAX, limit: c.max_map_bytes }
+        }
+        mb
+    } else {
+        0u64
+    }
+    let total = outer_bytes
+    let limit = c.max_map_bytes
+    if total > limit { fail Error.InputTooLong { len: total, limit } }
+    let i = 0u64
+    while i < c.bundles.len() {
+        let is_src = match src_bid { .Some(id) => i == id, .None => false }
+        let is_trg = match trg_bid { .Some(id) => i == id, .None => false }
+        if !is_src && !is_trg {
+            let .Some(bb) = std.SecureMap.capacity_bytes<str, u32>(c.bundles[i].entries.len()) else {
+                fail Error.InputTooLong { len: std.u64.MAX, limit }
+            }
+            if bb > limit || total > limit - bb {
+                fail Error.InputTooLong { len: total.saturating_add(bb), limit }
+            }
+            total = total + bb
+        }
+        i = i + 1u64
+    }
+    if src_bytes > limit || total > limit - src_bytes { fail Error.InputTooLong { len: total.saturating_add(src_bytes), limit } }
+    total = total + src_bytes
+    if trg_bytes > limit || total > limit - trg_bytes { fail Error.InputTooLong { len: total.saturating_add(trg_bytes), limit } }
+    total = total + trg_bytes
+    if meta_bytes > limit || total > limit - meta_bytes { fail Error.InputTooLong { len: total.saturating_add(meta_bytes), limit } }
+    ()
+}
+
+priv fn commit_xliff_doc(mut c: Catalog, move doc: ParsedXliff) -> () fails { Error } {
+    let has_trg = doc.trg_lang.is_some()
+    let trg_loc = doc.trg_lang ?? doc.src_lang
+    let distinct_trg = has_trg && trg_loc != doc.src_lang
+    let existing_src = catalog_bundle_id(c, doc.src_lang)
+    let existing_trg: Option<u64> = if distinct_trg { catalog_bundle_id(c, trg_loc) } else { .None }
+    let src_base_len: u64 = match existing_src { .Some(id) => c.bundles[id].entries.len(), .None => 0u64 }
+    let trg_base_len: u64 = match existing_trg { .Some(id) => c.bundles[id].entries.len(), .None => 0u64 }
+    let meta_base_len: u64 = match c.metadata_store { .Some(ms) => ms.len(), .None => 0u64 }
+
+    let staged_src = staged_bundle_new(c.sip_key)
+    let staged_trg = staged_bundle_new(c.sip_key)
+    let seen_meta = std.SecureMap.with_key<str, u32>(c.sip_key)
+    let src_count = 0u64
+    let src_new = 0u64
+    let trg_count = 0u64
+    let trg_new = 0u64
+    let meta_new = 0u64
+
+    check_xliff_combined_budget(c, doc.src_lang, distinct_trg, trg_loc, src_base_len, trg_base_len, meta_base_len)?
+
+    let ui = 0u64
+    while ui < doc.units.len() {
+        let u = doc.units[ui]
+        if u.has_source {
+            if src_count >= MAX_JSON_CATALOG_KEYS {
+                fail Error.InvalidXliff { at: 0u64, detail: "XLIFF unit key limit exceeded" }
+            }
+            if !staged_src.entries.contains_str(u.id) && !catalog_bundle_contains(c, existing_src, u.id) {
+                src_new = src_new + 1u64
+                if src_base_len.saturating_add(src_new) > MAX_JSON_CATALOG_KEYS {
+                    fail Error.InputTooLong { len: src_base_len.saturating_add(src_new), limit: MAX_JSON_CATALOG_KEYS }
+                }
+            }
+            src_count = src_count + 1u64
+            staged_bundle_insert(mut staged_src, u.id.clone(), u.source.clone())
+        }
+        if distinct_trg && u.has_target {
+            if trg_count >= MAX_JSON_CATALOG_KEYS {
+                fail Error.InvalidXliff { at: 0u64, detail: "XLIFF target unit key limit exceeded" }
+            }
+            if !staged_trg.entries.contains_str(u.id) && !catalog_bundle_contains(c, existing_trg, u.id) {
+                trg_new = trg_new + 1u64
+                if trg_base_len.saturating_add(trg_new) > MAX_JSON_CATALOG_KEYS {
+                    fail Error.InputTooLong { len: trg_base_len.saturating_add(trg_new), limit: MAX_JSON_CATALOG_KEYS }
+                }
+            }
+            trg_count = trg_count + 1u64
+            staged_bundle_insert(mut staged_trg, u.id.clone(), u.target.clone())
+        }
+        if u.note is .Some(n) {
+            if !n.trim().is_empty() {
+                let skey = meta_store_key(doc.src_lang, u.id)
+                let exists = match c.metadata_store { .Some(ms) => ms.contains_str(skey), .None => false }
+                if !exists && !seen_meta.contains_str(skey) {
+                    seen_meta.insert(move skey, 0u32)
+                    meta_new = meta_new + 1u64
+                }
+            }
+        }
+        check_xliff_combined_budget(
+            c, doc.src_lang, distinct_trg, trg_loc,
+            src_base_len + src_new, trg_base_len + trg_new, meta_base_len + meta_new,
+        )?
+        ui = ui + 1u64
+    }
+
+    merge_staged_bundle(mut c, doc.src_lang, move staged_src)
+    if distinct_trg {
+        merge_staged_bundle(mut c, trg_loc, move staged_trg)
+    }
+    let ni = 0u64
+    while ni < doc.units.len() {
+        if doc.units[ni].note is .Some(n) {
+            let trimmed = n.trim()
+            if !trimmed.is_empty() {
+                let existing_meta = c.metadata_for(doc.src_lang, doc.units[ni].id) ?? KeyMetadata {}
+                if existing_meta.description.is_none() {
+                    c.set_metadata_for(
+                        doc.src_lang,
+                        doc.units[ni].id,
+                        KeyMetadata { description: .Some(move trimmed), ..existing_meta },
+                    )
+                }
+            }
+        }
+        ni = ni + 1u64
+    }
+    ()
+}
+
+priv fn parse_xliff_doc(xliff_str: str) -> ParsedXliff fails { Error } {
+    if xliff_str.len() > MAX_TMS_CATALOG_LEN {
+        fail Error.InputTooLong { len: xliff_str.len(), limit: MAX_TMS_CATALOG_LEN }
+    }
+    let raw: [u8] = xliff_str
+    let n = raw.len()
+    let pos = if n >= 3u64 && raw[0u64] == 0xEFu8 && raw[1u64] == 0xBBu8 && raw[2u64] == 0xBFu8 { 3u64 } else { 0u64 }
+    let st = XliffParseState {
+        stack: [], saw_root: false, root_closed: false, src_lang_opt: .None, trg_lang_opt: .None,
+        units: [], in_unit: false, unit_depth: 0u64, cur_id: "",
+        cur_src: std.bytes.Bytes.new(), cur_has_src: false,
+        cur_trg: std.bytes.Bytes.new(), cur_has_trg: false,
+        cur_note: std.bytes.Bytes.new(), cur_has_note: false,
+        capture_mode: 0u8, capture_depth: 0u64,
+    }
+    while pos < n {
+        if raw[pos] != 60u8 {
+            pos = consume_xliff_text(xliff_str, raw, pos, n, mut st)?
+            continue
+        }
+        if pos + 1u64 >= n { fail Error.InvalidXliff { at: pos, detail: "truncated XML tag" } }
+        let next_b = raw[pos + 1u64]
+        if next_b == 63u8 {
+            let end_pi = find_bytes_seq2(raw, pos + 2u64, n, 63u8, 62u8)
+            if end_pi == n { fail Error.InvalidXliff { at: pos, detail: "unclosed XML processing instruction" } }
+            pos = end_pi + 2u64
+        } else if next_b == 33u8 {
+            pos = consume_xliff_bang(raw, pos, n, mut st)?
+        } else if next_b == 47u8 {
+            pos = consume_xliff_close_tag(xliff_str, raw, pos, n, mut st)?
+        } else {
+            pos = consume_xliff_open_tag(xliff_str, raw, pos, n, mut st)?
+        }
+    }
+    if !st.saw_root { fail Error.InvalidXliff { at: 0u64, detail: "empty XLIFF document (missing <xliff>)" } }
+    if !st.stack.is_empty() {
+        fail Error.InvalidXliff { at: n, detail: "unclosed XML element '<${st.stack[st.stack.len() - 1u64]}>'" }
+    }
+    let .Some(src_lang) = st.src_lang_opt else { fail Error.InvalidXliff { at: 0u64, detail: "missing XLIFF srcLang" } }
+    ParsedXliff { src_lang, trg_lang: st.trg_lang_opt, units: move st.units }
+}
+
+priv fn consume_xliff_text(xliff_str: str, raw: [u8], start: u64, n: u64, mut st: XliffParseState) -> u64 fails { Error } {
+    let pos = start
+    while pos < n && raw[pos] != 60u8 { pos = pos + 1u64 }
+    if st.capture_mode == 1u8 {
+        decode_xml_text_into(xliff_str, raw, start, pos, mut st.cur_src)?
+    } else if st.capture_mode == 2u8 {
+        decode_xml_text_into(xliff_str, raw, start, pos, mut st.cur_trg)?
+    } else if st.capture_mode == 3u8 {
+        decode_xml_text_into(xliff_str, raw, start, pos, mut st.cur_note)?
+    } else if !st.saw_root || st.root_closed {
+        let wi = start
+        while wi < pos {
+            if !is_ws(raw[wi]) { fail Error.InvalidXliff { at: wi, detail: "unexpected character data outside root <xliff>" } }
+            wi = wi + 1u64
+        }
+    }
+    pos
+}
+
+priv fn consume_xliff_bang(raw: [u8], pos: u64, n: u64, mut st: XliffParseState) -> u64 fails { Error } {
+    if matches_ascii_at(raw, pos, n, "<!--") {
+        return find_xml_comment_end(raw, pos + 4u64, n)? + 3u64
+    }
+    if matches_ascii_at(raw, pos, n, "<![CDATA[") {
+        let end_cd = find_cdata_end(raw, pos + 9u64, n)?
+        if st.capture_mode == 1u8 { st.cur_src.push_bytes(raw[(pos + 9u64)..end_cd]) }
+        else if st.capture_mode == 2u8 { st.cur_trg.push_bytes(raw[(pos + 9u64)..end_cd]) }
+        else if st.capture_mode == 3u8 { st.cur_note.push_bytes(raw[(pos + 9u64)..end_cd]) }
+        return end_cd + 3u64
+    }
+    fail Error.InvalidXliff { at: pos, detail: "DOCTYPE and custom XML entities are forbidden" }
+}
+
+priv fn consume_xliff_close_tag(xliff_str: str, raw: [u8], pos: u64, n: u64, mut st: XliffParseState) -> u64 fails { Error } {
+    let (raw_name, after_close) = parse_xml_close_tag(xliff_str, raw, pos, n)?
+    let local_name = xml_local_name(raw_name)
+    if st.stack.is_empty() { fail Error.InvalidXliff { at: pos, detail: "unexpected closing tag '</$raw_name>'" } }
+    let top = (try st.stack.pop()).ok() ?? ""
+    if top != raw_name { fail Error.InvalidXliff { at: pos, detail: "mismatched closing tag '</$raw_name>' (expected '</$top>')" } }
+    let new_depth = st.stack.len()
+    if st.capture_mode != 0u8 && new_depth < st.capture_depth { st.capture_mode = 0u8 }
+    if st.in_unit && local_name == "unit" && new_depth < st.unit_depth {
+        if st.units.len() >= MAX_JSON_CATALOG_KEYS { fail Error.InvalidXliff { at: pos, detail: "XLIFF unit limit exceeded" } }
+        let src_s = if st.cur_has_src { (try st.cur_src.to_str()).ok() ?? "" } else { "" }
+        let trg_s = if st.cur_has_trg { (try st.cur_trg.to_str()).ok() ?? "" } else { "" }
+        let note_opt: Option<str> = if st.cur_has_note { .Some((try st.cur_note.to_str()).ok() ?? "") } else { .None }
+        st.units.push(XliffUnit {
+            id: st.cur_id.clone(), source: move src_s, has_source: st.cur_has_src,
+            target: move trg_s, has_target: st.cur_has_trg, note: note_opt,
+        })
+        st.in_unit = false
+    }
+    if new_depth == 0u64 { st.root_closed = true }
+    after_close
+}
+
+priv fn consume_xliff_open_tag(xliff_str: str, raw: [u8], pos: u64, n: u64, mut st: XliffParseState) -> u64 fails { Error } {
+    if st.root_closed { fail Error.InvalidXliff { at: pos, detail: "unexpected element after closing root </xliff>" } }
+    let (raw_name, attrs, self_closing, after_open) = parse_xml_open_tag(xliff_str, raw, pos, n)?
+    let local_name = xml_local_name(raw_name)
+    if !st.saw_root {
+        if local_name != "xliff" { fail Error.InvalidXliff { at: pos, detail: "expected root <xliff> element, found '<$raw_name>'" } }
+        st.saw_root = true
+        let ver = find_xml_attr(attrs.view_of(), "version") ?? ""
+        if !ver.starts_with("2.") { fail Error.InvalidXliff { at: pos, detail: "expected XLIFF 2.x version attribute, found '$ver'" } }
+        let .Some(sl_raw) = find_xml_attr(attrs.view_of(), "srcLang") else {
+            fail Error.InvalidXliff { at: pos, detail: "XLIFF <xliff> missing required 'srcLang' attribute" }
+        }
+        st.src_lang_opt = .Some(Locale.parse(sl_raw)?)
+        if find_xml_attr(attrs.view_of(), "trgLang") is .Some(tl_raw) {
+            if !tl_raw.trim().is_empty() { st.trg_lang_opt = .Some(Locale.parse(tl_raw)?) }
+        }
+    } else if st.capture_mode == 1u8 || st.capture_mode == 2u8 {
+        if local_name == "ph" {
+            let inline_val = find_xml_attr(attrs.view_of(), "equiv") ?? (find_xml_attr(attrs.view_of(), "disp") ?? "")
+            if !inline_val.is_empty() {
+                if st.capture_mode == 1u8 { st.cur_src.push_str(inline_val) } else { st.cur_trg.push_str(inline_val) }
+            }
+        }
+    } else if local_name == "unit" && !st.in_unit {
+        let .Some(uid) = find_xml_attr(attrs.view_of(), "id") else {
+            fail Error.InvalidXliff { at: pos, detail: "XLIFF <unit> missing required 'id' attribute" }
+        }
+        if uid.is_empty() { fail Error.InvalidXliff { at: pos, detail: "XLIFF <unit> 'id' attribute cannot be empty" } }
+        if !self_closing {
+            st.in_unit = true
+            st.unit_depth = st.stack.len() + 1u64
+            st.cur_id = uid
+            st.cur_src.clear(); st.cur_has_src = false
+            st.cur_trg.clear(); st.cur_has_trg = false
+            st.cur_note.clear(); st.cur_has_note = false
+        }
+    } else if st.in_unit && st.capture_mode == 0u8 {
+        if local_name == "source" {
+            st.cur_has_src = true
+            if !self_closing { st.capture_mode = 1u8; st.capture_depth = st.stack.len() + 1u64 }
+        } else if local_name == "target" {
+            st.cur_has_trg = true
+            if !self_closing { st.capture_mode = 2u8; st.capture_depth = st.stack.len() + 1u64 }
+        } else if local_name == "note" {
+            if st.cur_has_note && !st.cur_note.is_empty() { st.cur_note.push_byte(10u8) }
+            st.cur_has_note = true
+            if !self_closing { st.capture_mode = 3u8; st.capture_depth = st.stack.len() + 1u64 }
+        }
+    }
+    if !self_closing {
+        if st.stack.len() >= MAX_XLIFF_DEPTH { fail Error.InvalidXliff { at: pos, detail: "XLIFF element nesting depth exceeded" } }
+        st.stack.push(move raw_name)
+    } else if st.stack.is_empty() {
+        st.root_closed = true
+    }
+    after_open
+}

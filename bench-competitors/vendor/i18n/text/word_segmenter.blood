@@ -1,0 +1,245 @@
+/// Pure-Blood zero-copy Unicode 18.0.0 UAX #29 word boundary segmenter (`WordSegmenter`)
+/// returning `(start, end)` UTF-8 byte spans with zero heap allocations. Builds directly on
+/// `std.text` UTF-8 scalar decoding and `std.text.is_alphanumeric` without duplicating
+/// stdlib grapheme segmentation (`std.text.next_grapheme` / `std.text.Cluster`).
+namespace i18n
+
+priv const WB_CR: u8 = 1u8
+priv const WB_LF: u8 = 2u8
+priv const WB_NL: u8 = 3u8
+priv const WB_EXT: u8 = 4u8
+priv const WB_ZWJ: u8 = 5u8
+priv const WB_RI: u8 = 6u8
+priv const WB_FMT: u8 = 7u8
+priv const WB_KATA: u8 = 8u8
+priv const WB_HEB: u8 = 9u8
+priv const WB_ALET: u8 = 10u8
+priv const WB_SQ: u8 = 11u8
+priv const WB_DQ: u8 = 12u8
+priv const WB_MNL: u8 = 13u8
+priv const WB_ML: u8 = 14u8
+priv const WB_MN: u8 = 15u8
+priv const WB_NUM: u8 = 16u8
+priv const WB_ENL: u8 = 17u8
+priv const WB_WSS: u8 = 18u8
+priv const WB_EP: u8 = 19u8
+priv const WB_ALET_EP: u8 = 20u8
+
+/// Zero-copy Unicode 18.0.0 UAX #29 word segmenter yielding `(start, end)` UTF-8 byte spans.
+@derive(Copy)
+pub struct WordSegmenter {
+    priv text: view str
+    priv pos: u64
+}
+
+/// Creates a zero-copy `WordSegmenter` positioned at the start of `text`.
+pub fn WordSegmenter.new(text: view str) -> WordSegmenter {
+    WordSegmenter { text, pos: 0u64 }
+}
+
+/// Advances the segmenter and returns the next `(start, end)` UTF-8 byte span, or `.None` at end of input.
+pub fn WordSegmenter.next(mut segmenter: WordSegmenter) -> Option<(u64, u64)>
+    ensures { r => match r { .Some((s, e)) => s < e, .None => true } }
+{
+    let n = segmenter.text.len()
+    let start = segmenter.pos
+    if start >= n {
+        return .None
+    }
+    let first = std.text.decode_char(segmenter.text, start)
+    let cur = start + first.len
+    while cur < n {
+        if wb_is_boundary(segmenter.text, start, cur) {
+            break
+        }
+        let d = std.text.decode_char(segmenter.text, cur)
+        cur = cur + d.len
+    }
+    segmenter.pos = cur
+    .Some((start, cur))
+}
+
+/// Advances the segmenter and returns the next word-like `(start, end)` span (skipping whitespace
+/// and punctuation), or `.None` when no more word-like segments remain.
+pub fn WordSegmenter.next_word_like(mut segmenter: WordSegmenter) -> Option<(u64, u64)>
+    ensures { r => match r { .Some((s, e)) => s < e, .None => true } }
+{
+    loop {
+        let .Some((s, e)) = segmenter.next() else { return .None }
+        if wb_span_is_word_like(segmenter.text, s, e) {
+            return .Some((s, e))
+        }
+    }
+}
+
+/// Returns `true` when the UTF-8 byte span `(start, end)` inside `text` represents a word-like
+/// segment (containing at least one Unicode letter, ideograph, kana, or number per UAX #29 / `Intl.Segmenter`).
+pub fn WordSegmenter.is_word_like(text: str, span: (u64, u64)) -> bool {
+    let n = text.len()
+    let s = span.0
+    let e = span.1
+    if s >= e || e > n || !text.is_char_boundary(s) || !text.is_char_boundary(e) {
+        return false
+    }
+    wb_span_is_word_like(text, s, e)
+}
+
+/// Returns `true` when `segment` is word-like (contains at least one Unicode alphabetic or numeric scalar).
+pub fn is_word_like(segment: str) -> bool {
+    wb_span_is_word_like(segment, 0u64, segment.len())
+}
+
+priv fn wb_span_is_word_like(text: str, start: u64, end: u64) -> bool {
+    let i = start
+    while i < end {
+        let d = std.text.decode_char(text, i)
+        if std.text.is_alphanumeric(d.c) {
+            return true
+        }
+        i = i + d.len
+    }
+    false
+}
+
+priv fn wb_is_ign(c: u8) -> bool {
+    c == WB_EXT || c == WB_FMT || c == WB_ZWJ
+}
+
+priv fn wb_is_ahl(c: u8) -> bool {
+    c == WB_ALET || c == WB_ALET_EP || c == WB_HEB
+}
+
+priv fn wb_is_mnlq(c: u8) -> bool {
+    c == WB_MNL || c == WB_SQ
+}
+
+priv fn wb_is_extpic(c: u8) -> bool {
+    c == WB_EP || c == WB_ALET_EP
+}
+
+priv fn wb_class_at(text: str, at: u64) -> u8 {
+    let d = std.text.decode_char(text, at)
+    unicode_word_break_class(d.c)
+}
+
+/// Returns the byte offset of the last non-ignorable scalar strictly before `pos`, or `.None`.
+priv fn wb_prev_non_ign(text: str, pos: u64) -> Option<(u64, u8)> {
+    let cur = pos
+    while cur > 0u64 {
+        let p = std.text.char_start_before(text, cur)
+        let cls = wb_class_at(text, p)
+        if !wb_is_ign(cls) {
+            return .Some((p, cls))
+        }
+        cur = p
+    }
+    .None
+}
+
+/// Returns the class of the first non-ignorable scalar at or after `pos`, or `.None`.
+priv fn wb_next_non_ign(text: str, pos: u64) -> Option<u8> {
+    let n = text.len()
+    let cur = pos
+    while cur < n {
+        let d = std.text.decode_char(text, cur)
+        let cls = unicode_word_break_class(d.c)
+        if !wb_is_ign(cls) {
+            return .Some(cls)
+        }
+        cur = cur + d.len
+    }
+    .None
+}
+
+/// Evaluates UAX #29 WB3..WB999 at UTF-8 char boundary `pos` (`word_start < pos < text.len()`).
+priv fn wb_is_boundary(text: str, word_start: u64, pos: u64) -> bool {
+    let prev_pos = std.text.char_start_before(text, pos)
+    let l = wb_class_at(text, prev_pos)
+    let r_dec = std.text.decode_char(text, pos)
+    let r = unicode_word_break_class(r_dec.c)
+    let after_r = pos + r_dec.len
+
+    // WB3: CR x LF
+    if l == WB_CR && r == WB_LF { return false }
+    // WB3a: (Newline | CR | LF) ÷
+    if l == WB_NL || l == WB_CR || l == WB_LF { return true }
+    // WB3b: ÷ (Newline | CR | LF)
+    if r == WB_NL || r == WB_CR || r == WB_LF { return true }
+    // WB3c: ZWJ x Extended_Pictographic
+    if l == WB_ZWJ && wb_is_extpic(r) { return false }
+    // WB3d: WSegSpace x WSegSpace
+    if l == WB_WSS && r == WB_WSS { return false }
+    // WB4: X (Extend | Format | ZWJ)* -> X
+    if wb_is_ign(r) { return false }
+
+    let .Some((li, lc)) = wb_prev_non_ign(text, pos) else {
+        return true
+    }
+
+    // WB5: AHLetter x AHLetter
+    if wb_is_ahl(lc) && wb_is_ahl(r) { return false }
+    // WB6: AHLetter x (MidLetter | MidNumLetQ) AHLetter
+    if wb_is_ahl(lc) && (r == WB_ML || wb_is_mnlq(r)) {
+        if wb_next_non_ign(text, after_r) is .Some(nc) {
+            if wb_is_ahl(nc) { return false }
+        }
+    }
+    // WB7: AHLetter (MidLetter | MidNumLetQ) x AHLetter
+    if (lc == WB_ML || wb_is_mnlq(lc)) && wb_is_ahl(r) {
+        if wb_prev_non_ign(text, li) is .Some((_, pc)) {
+            if wb_is_ahl(pc) { return false }
+        }
+    }
+    // WB7a: Hebrew_Letter x Single_Quote
+    if lc == WB_HEB && r == WB_SQ { return false }
+    // WB7b: Hebrew_Letter x Double_Quote Hebrew_Letter
+    if lc == WB_HEB && r == WB_DQ {
+        if wb_next_non_ign(text, after_r) is .Some(nc) {
+            if nc == WB_HEB { return false }
+        }
+    }
+    // WB7c: Hebrew_Letter Double_Quote x Hebrew_Letter
+    if lc == WB_DQ && r == WB_HEB {
+        if wb_prev_non_ign(text, li) is .Some((_, pc)) {
+            if pc == WB_HEB { return false }
+        }
+    }
+    // WB8: Numeric x Numeric
+    if lc == WB_NUM && r == WB_NUM { return false }
+    // WB9: AHLetter x Numeric
+    if wb_is_ahl(lc) && r == WB_NUM { return false }
+    // WB10: Numeric x AHLetter
+    if lc == WB_NUM && wb_is_ahl(r) { return false }
+    // WB11: Numeric (MidNum | MidNumLetQ) x Numeric
+    if (lc == WB_MN || wb_is_mnlq(lc)) && r == WB_NUM {
+        if wb_prev_non_ign(text, li) is .Some((_, pc)) {
+            if pc == WB_NUM { return false }
+        }
+    }
+    // WB12: Numeric x (MidNum | MidNumLetQ) Numeric
+    if lc == WB_NUM && (r == WB_MN || wb_is_mnlq(r)) {
+        if wb_next_non_ign(text, after_r) is .Some(nc) {
+            if nc == WB_NUM { return false }
+        }
+    }
+    // WB13: Katakana x Katakana
+    if lc == WB_KATA && r == WB_KATA { return false }
+    // WB13a: (AHLetter | Numeric | Katakana | ExtendNumLet) x ExtendNumLet
+    if (wb_is_ahl(lc) || lc == WB_NUM || lc == WB_KATA || lc == WB_ENL) && r == WB_ENL { return false }
+    // WB13b: ExtendNumLet x (AHLetter | Numeric | Katakana)
+    if lc == WB_ENL && (wb_is_ahl(r) || r == WB_NUM || r == WB_KATA) { return false }
+    // WB15 / WB16: Regional_Indicator pairs (bounded to current word_start: O(1) per RI)
+    if lc == WB_RI && r == WB_RI {
+        let count = 1u64
+        let scan = li
+        while scan > word_start {
+            let .Some((p_off, pc)) = wb_prev_non_ign(text, scan) else { break }
+            if pc != WB_RI { break }
+            count = count + 1u64
+            scan = p_off
+        }
+        if (count & 1u64) == 1u64 { return false }
+    }
+    // WB999: Any ÷ Any
+    true
+}

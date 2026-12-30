@@ -1,0 +1,404 @@
+/// Comprehensive tests for Phase 8 TMS localization formats:
+/// ARB (`Catalog.from_arb`, `merge_arb`, `to_arb`, `@key` typed placeholder contracts in `CatalogAudit`),
+/// OASIS XLIFF 2.0 (`Catalog.from_xliff`, `merge_xliff`, `to_xliff`, XXE/DoS hardening), and
+/// GNU Gettext `.po` (`Catalog.from_po`, `merge_po_with`, `to_po`, `msgctxt` + MF2 plural mapping).
+namespace i18n
+
+// ---------------------------------------------------------------------------
+// ARB (Application Resource Bundle JSON) + CatalogAudit Typed Contracts
+// ---------------------------------------------------------------------------
+
+test "ARB from_arb, merge_arb, metadata, and to_arb round-trip cleanly" {
+    let en = Locale.parse("en-US")?
+    let de = Locale.parse("de-DE")?
+
+    let en_arb = r#"{
+  "@@locale": "en_US",
+  "@@context": "Dashboard",
+  "nav.home": "Home",
+  "@nav.home": {
+    "description": "Primary navigation home link",
+    "context": "nav"
+  },
+  "hero.welcome": "Welcome, {name}! Saved {count, plural, one {# file} other {# files}} ({size, bytes}).",
+  "@hero.welcome": {
+    "description": "Greeting shown after saving files",
+    "placeholders": {
+      "name": { "type": "String", "example": "Ada", "description": "Display name" },
+      "count": { "type": "int", "example": "3" },
+      "size": { "type": "u64", "example": "1024", "format": "bytes" }
+    }
+  }
+}"#
+    let de_arb = r#"{
+  "@@locale": "de_DE",
+  "nav.home": "Startseite",
+  "hero.welcome": "Willkommen, {name}! {count, plural, one {# Datei} other {# Dateien}} gespeichert ({size, bytes}).",
+  "@hero.welcome": {
+    "placeholders": {
+      "name": { "type": "str" },
+      "count": { "type": "i64" },
+      "size": { "type": "u64" }
+    }
+  }
+}"#
+
+    let parsed_loc = Catalog.parse_arb_locale(en_arb)?
+    assert parsed_loc == .Some(en.clone())
+
+    let cat = Catalog.from_arb(en, en, en_arb)?
+    cat.merge_arb(de, de_arb)?
+
+    assert cat.format(en, "nav.home", [])? == "Home"
+    assert cat.format(de, "nav.home", [])? == "Startseite"
+    assert cat.format(de, "hero.welcome", [
+        arg_str("name", "Ada"),
+        arg_i64("count", 3i64),
+        arg_u64("size", 2000u64),
+    ])? == "Willkommen, Ada! 3 Dateien gespeichert (2\u{00A0}KB)."
+
+    let .Some(meta) = cat.metadata("hero.welcome") else { std.test.fail_msg("missing ARB metadata"); return }
+    assert meta.description == .Some("Greeting shown after saving files")
+    assert meta.placeholders.len() == 3u64
+    assert meta.placeholders[0u64].name == "name"
+    assert meta.placeholders[0u64].value_type == .Text
+    assert meta.placeholders[0u64].example == .Some("Ada")
+    assert meta.placeholders[1u64].name == "count"
+    assert meta.placeholders[1u64].value_type == .Int
+    assert meta.placeholders[2u64].name == "size"
+    assert meta.placeholders[2u64].value_type == .UInt
+
+    let audit = CatalogAudit.new(AuditOptions { check_plural_branches: true, ..AuditOptions.default() })
+    let report = audit.verify(cat)
+    assert report.is_clean()
+
+    // Round-trip export -> re-import preserves entries and @key contracts identically.
+    let exported = cat.to_arb(en)
+    assert exported.contains("\"@@locale\":\"en-US\"")
+    assert exported.contains("\"@hero.welcome\"")
+    let cat2 = Catalog.from_arb(en, en, exported)?
+    assert cat2.format(en, "nav.home", [])? == "Home"
+    assert cat2.metadata("hero.welcome") == cat.metadata("hero.welcome")
+    // Programmatic Catalog.set_metadata + UnitValue round-trip.
+    let uv = UnitValue { value: decimal.Decimal.from_i64(5i64), unit: "kilometer" }
+    assert uv.unit == "kilometer"
+    let cat_meta = Catalog.new(en)
+    cat_meta.insert(en, "dist", r#"Distance: {$d :unit}"#)
+    cat_meta.set_metadata("dist", KeyMetadata {
+        description: .Some("Trip distance")
+        placeholders: [PlaceholderSpec { name: "d", value_type: .Unit }]
+    })
+    assert CatalogAudit.default().verify(cat_meta).is_clean()
+    assert cat_meta.to_arb(en).contains("\"type\":\"Unit\"")
+}
+
+test "CatalogAudit enforces ARB typed placeholder contracts and reports JSON/SARIF" {
+    let en = Locale.parse("en-US")?
+    let es = Locale.parse("es-ES")?
+
+    // Base ARB declares `count` as `str` while template uses `{count, plural, ...}` -> PlaceholderTypeMismatch!
+    let bad_base = r#"{
+  "@@locale": "en-US",
+  "files": "{count, plural, one {# file} other {# files}}",
+  "@files": { "placeholders": { "count": { "type": "str" } } }
+}"#
+    let cat_bad = Catalog.from_arb(en, en, bad_base)?
+    let rep_bad = CatalogAudit.default().verify(cat_bad)
+    assert !rep_bad.is_clean()
+    assert rep_bad.issues[0u64].kind == .PlaceholderTypeMismatch
+    let json_rep = rep_bad.to_json()
+    let sarif_rep = rep_bad.to_sarif()
+    assert json_rep.contains("\"PlaceholderTypeMismatch\"")
+    assert json_rep.contains("\"i18n/placeholder-type-mismatch\"")
+    assert sarif_rep.contains("\"i18n/placeholder-type-mismatch\"")
+
+    // Target ARB drifts type from base (`int` vs `Decimal`) -> PlaceholderTypeMismatch!
+    let ok_base = r#"{
+  "@@locale": "en-US",
+  "items": "{$n :number} items",
+  "@items": { "placeholders": { "n": { "type": "int" } } }
+}"#
+    let drift_es = r#"{
+  "@@locale": "es-ES",
+  "items": "{$n :number} elementos",
+  "@items": { "placeholders": { "n": { "type": "Decimal" } } }
+}"#
+    let cat_drift = Catalog.from_arb(en, en, ok_base)?
+    cat_drift.merge_arb(es, drift_es)?
+    let rep_drift = CatalogAudit.default().verify(cat_drift)
+    assert !rep_drift.is_clean()
+    assert rep_drift.issues[0u64].kind == .PlaceholderTypeMismatch
+    assert rep_drift.issues[0u64].locale == "es-ES"
+
+    // ARB metadata declaring an extra placeholder absent from template -> PlaceholderMismatch!
+    let phantom_arb = r#"{
+  "hello": "Hello {name}",
+  "@hello": { "placeholders": { "name": { "type": "str" }, "ghost": { "type": "int" } } }
+}"#
+    let cat_ph = Catalog.from_arb(en, en, phantom_arb)?
+    let rep_ph = CatalogAudit.default().verify(cat_ph)
+    assert !rep_ph.is_clean()
+    assert rep_ph.issues[0u64].kind == .PlaceholderMismatch
+}
+
+test "ARB parser rejects malformed inputs, orphan @key, bad types, and respects map budget atomically" {
+    let en = Locale.parse("en-US")?
+
+    // Orphan `@typo` with no matching `typo` entry must fail atomically.
+    let orphan = r#"{"hello":"Hi","@helo":{"description":"typo"}}"#
+    assert (try Catalog.from_arb(en, en, orphan)).is_err()
+
+    // Unsupported placeholder type must fail.
+    let bad_type = r#"{"k":"{x}","@k":{"placeholders":{"x":{"type":"float128"}}}}"#
+    assert (try Catalog.from_arb(en, en, bad_type)).is_err()
+
+    // Non-object root, bad @@locale, bare `@`, trailing tokens must fail.
+    assert (try Catalog.from_arb(en, en, "[]")).is_err()
+    assert (try Catalog.from_arb(en, en, r#"{"@@locale":"not_a_valid_locale_123456789","a":"b"}"#)).is_err()
+    assert (try Catalog.from_arb(en, en, r#"{"@":{}}"#)).is_err()
+    assert (try Catalog.from_arb(en, en, r#"{"a":"b"} trailing"#)).is_err()
+
+    // Atomic rollback on existing catalog when a second merge fails.
+    let cat = Catalog.from_arb(en, en, r#"{"keep":"yes"}"#)?
+    assert (try cat.merge_arb(en, r#"{"new":"val","@orphan":{}}"#)).is_err()
+    assert cat.lookup(en, "keep") == .Some("yes")
+    assert cat.lookup(en, "new").is_none()
+}
+
+// ---------------------------------------------------------------------------
+// OASIS XLIFF 2.0 Importer & Exporter
+// ---------------------------------------------------------------------------
+
+test "XLIFF 2.0 from_xliff, merge_xliff, notes, CDATA, entities, inline ph, and to_xliff round-trip" {
+    let xliff = "\u{FEFF}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        // Use concatenation via builder for clean multi-line XML
+    let b = std.text.Builder.with_capacity(512u64)
+    b.push_str(xliff)
+    b.push_str("<!-- TMS export comment -->\n")
+    b.push_str("<xliff version=\"2.0\" xmlns=\"urn:oasis:names:tc:xliff:document:2.0\" srcLang=\"en-US\" trgLang=\"de-DE\">\n")
+    b.push_str("  <file id=\"app\">\n")
+    b.push_str("    <group id=\"nav\">\n")
+    b.push_str("      <unit id=\"nav.home\">\n")
+    b.push_str("        <notes><note>Home &amp; main button</note></notes>\n")
+    b.push_str("        <segment><source>Home &amp; &#65;&#x21;</source><target>Startseite &amp; A!</target></segment>\n")
+    b.push_str("      </unit>\n")
+    b.push_str("    </group>\n")
+    b.push_str("    <unit id=\"hero.greeting\">\n")
+    b.push_str("      <segment><source>Hello, <ph id=\"1\" equiv=\"{$$name}\"/>!</source><target><![CDATA[Hallo, {$$name}!]]></target></segment>\n")
+    b.push_str("    </unit>\n")
+    b.push_str("    <unit id=\"missing.target\">\n")
+    b.push_str("      <segment><source>Only English</source></segment>\n")
+    b.push_str("    </unit>\n")
+    b.push_str("  </file>\n")
+    b.push_str("</xliff>\n")
+
+    let cat = Catalog.from_xliff(b.finish())?
+    let en = Locale.parse("en-US")?
+    let de = Locale.parse("de-DE")?
+
+    assert cat.base() == en
+    assert cat.locale_template(en, "nav.home") == .Some("Home & A!")
+    assert cat.locale_template(de, "nav.home") == .Some("Startseite & A!")
+    assert cat.locale_template(en, "hero.greeting") == .Some("Hello, {$$name}!")
+    assert cat.locale_template(de, "hero.greeting") == .Some("Hallo, {$$name}!")
+    // Missing <target> is omitted from `de` so audit catches it while fallback serves `en`.
+    assert cat.locale_template(de, "missing.target").is_none()
+    assert cat.format(de, "missing.target", [])? == "Only English"
+    assert cat.format(de, "hero.greeting", [arg_str("name", "Ada")])? == "Hallo, Ada!"
+
+    let .Some(note_meta) = cat.metadata("nav.home") else { std.test.fail_msg("missing XLIFF note metadata"); return }
+    assert note_meta.description == .Some("Home & main button")
+
+    // Export and round-trip back through from_xliff.
+    let exported = cat.to_xliff(de)
+    assert exported.contains("srcLang=\"en-US\" trgLang=\"de-DE\"")
+    assert exported.contains("<note>Home &amp; main button</note>")
+    let cat2 = Catalog.from_xliff(exported)?
+    assert cat2.locale_template(en, "nav.home") == .Some("Home & A!")
+    assert cat2.locale_template(de, "hero.greeting") == .Some("Hallo, {$$name}!")
+    assert cat2.locale_template(de, "missing.target").is_none()
+
+    // Source-only template export when target == base.
+    let src_only = cat.to_xliff(en)
+    assert !src_only.contains("trgLang=")
+    assert !src_only.contains("<target>")
+}
+
+test "XLIFF 2.0 parser blocks XXE/DOCTYPE/entities, XLIFF 1.2, deep nesting, and bad XML" {
+    // XXE / DOCTYPE / ENTITY forbidden.
+    let xxe = "<?xml version=\"1.0\"?><!DOCTYPE xliff [<!ENTITY xxe \"boom\">]><xliff version=\"2.0\" srcLang=\"en\"><file id=\"f\"><unit id=\"a\"><segment><source>&xxe;</source></segment></unit></file></xliff>"
+    assert (try Catalog.from_xliff(xxe)).is_err()
+
+    // Unknown named entity forbidden.
+    let bad_ent = "<xliff version=\"2.0\" srcLang=\"en\"><file id=\"f\"><unit id=\"a\"><segment><source>&nbsp;</source></segment></unit></file></xliff>"
+    assert (try Catalog.from_xliff(bad_ent)).is_err()
+
+    // NUL and surrogate numeric char refs forbidden.
+    let nul_ref = "<xliff version=\"2.0\" srcLang=\"en\"><file id=\"f\"><unit id=\"a\"><segment><source>&#0;</source></segment></unit></file></xliff>"
+    let sur_ref = "<xliff version=\"2.0\" srcLang=\"en\"><file id=\"f\"><unit id=\"a\"><segment><source>&#xD800;</source></segment></unit></file></xliff>"
+    assert (try Catalog.from_xliff(nul_ref)).is_err()
+    assert (try Catalog.from_xliff(sur_ref)).is_err()
+
+    // XLIFF 1.2 rejected cleanly.
+    let v12 = "<xliff version=\"1.2\" srcLang=\"en\"><file id=\"f\"/></xliff>"
+    assert (try Catalog.from_xliff(v12)).is_err()
+
+    // Mismatched tags & `--` inside comment rejected.
+    let mismatch = "<xliff version=\"2.0\" srcLang=\"en\"><file id=\"f\"><unit id=\"a\"><segment><source>x</target></segment></unit></file></xliff>"
+    let bad_cmt = "<!-- a -- b --><xliff version=\"2.0\" srcLang=\"en\"/>"
+    assert (try Catalog.from_xliff(mismatch)).is_err()
+    assert (try Catalog.from_xliff(bad_cmt)).is_err()
+
+    // Nesting deeper than MAX_XLIFF_DEPTH rejected.
+    let deep = std.text.Builder.with_capacity(512u64)
+    deep.push_str("<xliff version=\"2.0\" srcLang=\"en\">")
+    let d = 0u64
+    while d < 40u64 { deep.push_str("<group id=\"g\">"); d = d + 1u64 }
+    while d > 0u64 { deep.push_str("</group>"); d = d - 1u64 }
+    deep.push_str("</xliff>")
+    assert (try Catalog.from_xliff(deep.finish())).is_err()
+}
+
+// ---------------------------------------------------------------------------
+// GNU Gettext `.po` Importer & Exporter
+// ---------------------------------------------------------------------------
+
+test "Gettext .po parses msgctxt, multiline strings, fuzzy filter, and maps 4-form Polish plurals to MF2" {
+    let en = Locale.parse("en-US")?
+    let pl = Locale.parse("pl-PL")?
+
+    let en_po = r#"
+msgid ""
+msgstr ""
+"Language: en-US\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+#. Navigation home link
+msgctxt "nav"
+msgid "home"
+msgstr "Home"
+
+msgid "greeting"
+msgstr ""
+"Hello, "
+"{name}!"
+
+#, fuzzy
+msgid "draft.only"
+msgstr "Draft"
+
+#. Saved file counter
+msgid "files.saved"
+msgid_plural "files.saved.plural"
+msgstr[0] "Saved {#bold}{count} file{/bold}"
+msgstr[1] "Saved {#bold}{count} files{/bold}"
+"#
+
+    let pl_po = r#"
+msgid ""
+msgstr ""
+"Language: pl-PL\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Plural-Forms: nplurals=4;\n"
+
+msgctxt "nav"
+msgid "home"
+msgstr "Strona główna"
+
+msgid "greeting"
+msgstr "Cześć, {name}!"
+
+#, fuzzy
+msgid "draft.only"
+msgstr "Szkic"
+
+msgid "files.saved"
+msgid_plural "files.saved.plural"
+msgstr[0] "Zapisano {#bold}{count} plik{/bold}"
+msgstr[1] "Zapisano {#bold}{count} pliki{/bold}"
+msgstr[2] "Zapisano {#bold}{count} plików{/bold}"
+msgstr[3] "Zapisano {#bold}{count} pliku{/bold}"
+"#
+
+    let cat = Catalog.from_po(en, en, en_po)?
+    cat.merge_po(pl, pl_po)?
+
+    // Fuzzy entries excluded by default.
+    assert cat.locale_template(en, "draft.only").is_none()
+    assert cat.locale_template(pl, "draft.only").is_none()
+
+    // msgctxt + multiline + MF2 plural + inline HTML markup all work!
+    assert cat.format(en, "nav.home", [])? == "Home"
+    assert cat.format(pl, "nav.home", [])? == "Strona główna"
+    assert cat.format(en, "greeting", [arg_str("name", "Ada")])? == "Hello, Ada!"
+    assert cat.format(pl, "greeting", [arg_str("name", "Ada")])? == "Cześć, Ada!"
+
+    assert cat.format_html(en, "files.saved", [arg_i64("count", 1i64)])?.as_str() == "Saved <strong>1 file</strong>"
+    assert cat.format_html(en, "files.saved", [arg_i64("count", 5i64)])?.as_str() == "Saved <strong>5 files</strong>"
+    assert cat.format_html(pl, "files.saved", [arg_i64("count", 1i64)])?.as_str() == "Zapisano <strong>1 plik</strong>"
+    assert cat.format_html(pl, "files.saved", [arg_i64("count", 2i64)])?.as_str() == "Zapisano <strong>2 pliki</strong>"
+    assert cat.format_html(pl, "files.saved", [arg_i64("count", 5i64)])?.as_str() == "Zapisano <strong>5 plików</strong>"
+
+    // Polish CLDR 4-branch audit passes cleanly!
+    let audit = CatalogAudit.new(AuditOptions { check_plural_branches: true, ..AuditOptions.default() })
+    assert audit.verify(cat).is_clean()
+
+    // Compiles into zero-alloc CompiledCatalog cleanly!
+    let compiled = cat.compile()?
+    assert compiled.format(pl, "files.saved", [arg_i64("count", 5i64)])? == "Zapisano 5 plików"
+
+    // Export to `.po` preserves `msgctxt`, `#.`, and `msgid_plural` + `msgstr[0..3]`, and round-trips!
+    let exported_pl = cat.to_po(pl)
+    assert exported_pl.contains("msgctxt \"nav\"")
+    assert exported_pl.contains("msgid \"home\"")
+    assert exported_pl.contains("msgid_plural \"files.saved.plural\"")
+    assert exported_pl.contains("msgstr[2] ")
+
+    let cat_rt = Catalog.from_po(pl, pl, exported_pl)?
+    assert cat_rt.format(pl, "nav.home", [])? == "Strona główna"
+    assert cat_rt.format(pl, "files.saved", [arg_i64("count", 5i64)])? == "Zapisano 5 plików"
+
+    // `include_fuzzy: true` includes fuzzy entries when opted in.
+    let cat_fuzzy = Catalog.new(en)
+    cat_fuzzy.merge_po_with(en, en_po, PoOptions { include_fuzzy: true, context_separator: "." })?
+    assert cat_fuzzy.format(en, "draft.only", [])? == "Draft"
+}
+
+test "Gettext .po maps printf %d plurals, C escapes, and rejects invalid directives/charsets" {
+    let en = Locale.parse("en")?
+    let ru = Locale.parse("ru")?
+
+    let printf_po = r#"
+msgid "%d item\t\"ok\"\n"
+msgid_plural "%d items"
+msgstr[0] "%d item"
+msgstr[1] "%d items"
+"#
+    let cat = Catalog.from_po(en, en, printf_po)?
+    let keys = cat.keys()
+    assert keys.len() == 1u64
+    assert cat.format(en, keys[0u64], [arg_i64("n", 1i64)])? == "1 item"
+    assert cat.format(en, keys[0u64], [arg_i64("n", 4i64)])? == "4 items"
+
+    // 3-form Russian Gettext maps cleanly to all 4 CLDR categories (one, few, many, *).
+    let ru_po = r#"
+msgid "items"
+msgid_plural "items_p"
+msgstr[0] "%d товар"
+msgstr[1] "%d товара"
+msgstr[2] "%d товаров"
+"#
+    let ru_cat = Catalog.from_po(ru, ru, ru_po)?
+    assert ru_cat.format(ru, "items", [arg_i64("n", 1i64)])? == "1 товар"
+    assert ru_cat.format(ru, "items", [arg_i64("n", 3i64)])? == "3 товара"
+    assert ru_cat.format(ru, "items", [arg_i64("n", 5i64)])? == "5 товаров"
+    let audit = CatalogAudit.new(AuditOptions { check_plural_branches: true, ..AuditOptions.default() })
+    assert audit.verify(ru_cat).is_clean()
+
+    // Invalid syntax, bad plural index, and non-UTF-8 charset rejected cleanly.
+    assert (try Catalog.from_po(en, en, "bogus_kw \"x\"\n")).is_err()
+    assert (try Catalog.from_po(en, en, "msgid \"a\"\nmsgstr[9] \"x\"\n")).is_err()
+    assert (try Catalog.from_po(en, en, "msgid \"\"\nmsgstr \"Content-Type: text/plain; charset=ISO-8859-1\\n\"\n")).is_err()
+    assert (try Catalog.from_po(en, en, "msgid \"unterminated")).is_err()
+}

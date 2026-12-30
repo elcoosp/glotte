@@ -1,0 +1,202 @@
+/// Strict LDML Part 9 `number-literal` validation/parsing, ISO 8601 civil date/time
+/// parsing, and typed `MessageArg` conversion helpers for Unicode MessageFormat 2.0.
+namespace i18n
+
+/// Validates whether `s` strictly conforms to the LDML Part 9 `number-literal` grammar:
+/// `["-"] ("0" / (%x31-39 *DIGIT)) ["." 1*DIGIT] [("e" / "E") ["+" / "-"] 1*DIGIT]`.
+priv fn is_ldml_number_literal(s: str) -> bool {
+    let raw: [u8] = s
+    let n = raw.len()
+    if n == 0u64 || n > MAX_NUMBER_PARSE_LEN { return false }
+    let i = 0u64
+    if raw[i] == 45u8 { i = i + 1u64 } // '-'
+    if i >= n { return false }
+    if raw[i] == 48u8 {
+        i = i + 1u64
+        if i < n && raw[i] >= 48u8 && raw[i] <= 57u8 { return false } // leading zero
+    } else if raw[i] >= 49u8 && raw[i] <= 57u8 {
+        i = i + 1u64
+        while i < n && raw[i] >= 48u8 && raw[i] <= 57u8 { i = i + 1u64 }
+    } else {
+        return false
+    }
+    if i < n && raw[i] == 46u8 {
+        i = i + 1u64
+        let frac_start = i
+        while i < n && raw[i] >= 48u8 && raw[i] <= 57u8 { i = i + 1u64 }
+        if i == frac_start { return false }
+    }
+    if i < n && (raw[i] == 101u8 || raw[i] == 69u8) {
+        i = i + 1u64
+        if i < n && (raw[i] == 43u8 || raw[i] == 45u8) { i = i + 1u64 }
+        let exp_start = i
+        while i < n && raw[i] >= 48u8 && raw[i] <= 57u8 { i = i + 1u64 }
+        if i == exp_start { return false }
+    }
+    i == n
+}
+
+/// Parses a strict LDML Part 9 `number-literal` (including scientific notation like `"0.42e+1"`)
+/// into an exact `decimal.Decimal`. Returns `.None` for malformed literals.
+priv fn parse_ldml_number_literal(s: str) -> Option<decimal.Decimal> {
+    if !is_ldml_number_literal(s) { return .None }
+    let raw: [u8] = s
+    let n = raw.len()
+    let exp_pos = n
+    let i = 0u64
+    while i < n {
+        if raw[i] == 101u8 || raw[i] == 69u8 { exp_pos = i; break }
+        i = i + 1u64
+    }
+    if exp_pos == n {
+        let p: Option<decimal.Decimal> = try decimal.Decimal.parse(s)
+        return p
+    }
+    let mant_str = s[0u64..exp_pos]
+    let base_opt: Option<decimal.Decimal> = try decimal.Decimal.parse(mant_str)
+    let .Some(base) = base_opt else { return .None }
+    let exp_neg = false
+    let ep = exp_pos + 1u64
+    if ep < n && raw[ep] == 45u8 { exp_neg = true; ep = ep + 1u64 }
+    else if ep < n && raw[ep] == 43u8 { ep = ep + 1u64 }
+    let exp_u: Option<u64> = try std.text.parse_u64(s[ep..n])
+    let .Some(ev) = exp_u else { return .None }
+    if ev > 28u64 { return .None }
+    let val = base
+    let k = 0u64
+    if exp_neg {
+        while k < ev {
+            let next_opt: Option<decimal.Decimal> = try val.div_rounded(decimal.Decimal.TEN, decimal.Decimal.MAX_SCALE, .HalfEven)
+            let .Some(nv) = next_opt else { return .None }
+            val = nv
+            k = k + 1u64
+        }
+    } else {
+        while k < ev {
+            let next_opt: Option<decimal.Decimal> = try val.checked_mul(decimal.Decimal.TEN)
+            let .Some(nv) = next_opt else { return .None }
+            val = nv
+            k = k + 1u64
+        }
+    }
+    .Some(val.normalize())
+}
+
+priv fn parse_ascii_2d(raw: [u8], at: u64) -> Option<u8> {
+    let a = raw[at]
+    let b = raw[at + 1u64]
+    if a < 48u8 || a > 57u8 || b < 48u8 || b > 57u8 { return .None }
+    .Some((a - 48u8) * 10u8 + (b - 48u8))
+}
+
+/// Parses an ISO 8601 civil date (`YYYY-MM-DD`) or extracts the date prefix from an ISO datetime.
+priv fn parse_iso_date_str(s: str) -> Option<std.time.Date> {
+    let raw: [u8] = s
+    let n = raw.len()
+    if n < 10u64 || n > 64u64 || raw[4u64] != 45u8 || raw[7u64] != 45u8 { return .None }
+    if n > 10u64 && raw[10u64] != 84u8 && raw[10u64] != 116u8 && raw[10u64] != 32u8 { return .None }
+    let .Some(y_hi) = parse_ascii_2d(raw, 0u64) else { return .None }
+    let .Some(y_lo) = parse_ascii_2d(raw, 2u64) else { return .None }
+    let .Some(mo) = parse_ascii_2d(raw, 5u64) else { return .None }
+    let .Some(da) = parse_ascii_2d(raw, 8u64) else { return .None }
+    let .Some(m) = std.time.Month.check(mo) else { return .None }
+    let .Some(d) = std.time.Day.check(da) else { return .None }
+    let year = y_hi.to_i32() * 100i32 + y_lo.to_i32()
+    (try std.time.date(year, m, d)).ok()
+}
+
+/// Parses an ISO 8601 time (`HH:MM`, `HH:MM:SS`, `HH:MM:SS.fff[Z|±HH:MM]`) into `std.time.TimeOfDay`.
+priv fn parse_iso_time_part(s: str) -> Option<std.time.TimeOfDay> {
+    let raw: [u8] = s
+    let n = raw.len()
+    if n < 5u64 || n > 40u64 || raw[2u64] != 58u8 { return .None }
+    let .Some(h) = parse_ascii_2d(raw, 0u64) else { return .None }
+    let .Some(m) = parse_ascii_2d(raw, 3u64) else { return .None }
+    let sec = 0u8
+    let pos = 5u64
+    if pos < n && raw[pos] == 58u8 {
+        if pos + 3u64 > n { return .None }
+        let .Some(sv) = parse_ascii_2d(raw, pos + 1u64) else { return .None }
+        sec = sv
+        pos = pos + 3u64
+    }
+    if pos < n && raw[pos] == 46u8 {
+        pos = pos + 1u64
+        let f_start = pos
+        while pos < n && raw[pos] >= 48u8 && raw[pos] <= 57u8 { pos = pos + 1u64 }
+        if pos == f_start { return .None }
+    }
+    if pos < n {
+        let tz = raw[pos]
+        if tz == 90u8 || tz == 122u8 {
+            if pos + 1u64 != n { return .None }
+        } else if tz == 43u8 || tz == 45u8 {
+            let rem = n - pos - 1u64
+            if rem != 5u64 && rem != 4u64 && rem != 2u64 { return .None }
+        } else {
+            return .None
+        }
+    }
+    let .Some(hh) = std.time.Hour.check(h) else { return .None }
+    let .Some(mm) = std.time.Minute.check(m) else { return .None }
+    let .Some(ss) = std.time.Second.check(sec) else { return .None }
+    .Some(std.time.TimeOfDay { hour: hh, minute: mm, second: ss, nano: 0u32 })
+}
+
+/// Parses an ISO 8601 time or datetime string into `std.time.TimeOfDay`.
+priv fn parse_iso_time_str(s: str) -> Option<std.time.TimeOfDay> {
+    if s.len() > 64u64 { return .None }
+    let raw: [u8] = s
+    if s.len() >= 16u64 && (raw[10u64] == 84u8 || raw[10u64] == 116u8 || raw[10u64] == 32u8) {
+        if parse_iso_date_str(s).is_none() { return .None }
+        return parse_iso_time_part(s[11u64..s.len()])
+    }
+    parse_iso_time_part(s)
+}
+
+/// Parses an ISO 8601 datetime string (`YYYY-MM-DDTHH:MM[:SS]...` or `YYYY-MM-DD`) into `std.time.DateTime`.
+priv fn parse_iso_datetime_str(s: str) -> Option<std.time.DateTime> {
+    let .Some(d) = parse_iso_date_str(s) else { return .None }
+    if s.len() == 10u64 {
+        return .Some(std.time.DateTime {
+            date: d
+            time: std.time.TimeOfDay { hour: 0u8, minute: 0u8, second: 0u8, nano: 0u32 }
+        })
+    }
+    let .Some(t) = parse_iso_time_part(s[11u64..s.len()]) else { return .None }
+    .Some(std.time.DateTime { date: d, time: t })
+}
+
+priv fn arg_to_date(arg: Option<MessageArg>) -> Option<std.time.Date> {
+    match arg { .Some(.Date(d)) => .Some(d), .Some(.DateTime(dt)) => .Some(dt.date), .Some(.Text(s)) => parse_iso_date_str(s), _ => .None }
+}
+
+priv fn arg_to_time(arg: Option<MessageArg>) -> Option<std.time.TimeOfDay> {
+    match arg { .Some(.Time(t)) => .Some(t), .Some(.DateTime(dt)) => .Some(dt.time), .Some(.Text(s)) => parse_iso_time_str(s), _ => .None }
+}
+
+priv fn arg_to_datetime(arg: Option<MessageArg>) -> Option<std.time.DateTime> {
+    match arg {
+        .Some(.DateTime(dt)) => .Some(dt)
+        .Some(.Date(d)) => .Some(std.time.DateTime { date: d, time: std.time.TimeOfDay { hour: 0u8, minute: 0u8, second: 0u8, nano: 0u32 } })
+        .Some(.Text(s)) => parse_iso_datetime_str(s)
+        _ => .None
+    }
+}
+
+/// Converts `MessageArg` to `decimal.Decimal`; when `strict_ldml == true`, string operands
+/// must strictly match the LDML Part 9 `number-literal` grammar (including scientific notation).
+priv fn arg_to_decimal_strict(arg: Option<MessageArg>, strict_ldml: bool) -> Option<decimal.Decimal> {
+    match arg {
+        .Some(.Int(v)) => .Some(decimal.Decimal.from_i64(v))
+        .Some(.UInt(v)) => .Some(decimal.Decimal.from_u64(v))
+        .Some(.Decimal(d)) => .Some(d)
+        .Some(.Unit { value, unit: _ }) => .Some(value)
+        .Some(.Text(s)) => {
+            if strict_ldml { return parse_ldml_number_literal(s) }
+            let p: Option<decimal.Decimal> = try decimal.Decimal.parse(s)
+            p
+        }
+        _ => .None
+    }
+}

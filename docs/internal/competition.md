@@ -242,3 +242,36 @@ added to `workspace.blood` for the run; Apple Silicon arm64). Host load observed
 
 glotte wins plural single, number decimal, currency, date, list, locale parse and MF2 markup;
 blood-i18n wins plural triples, i64, Indian grouping and Accept-Language in this run.
+
+## ABBA rerun vs blood-i18n v1.3.1 and parla v0.10.0 (2026-12-30)
+
+Competitor heads: blood-i18n `v1.3.1` (1bc364b, Blood 0.0.28) vendored into
+`bench-competitors/vendor/i18n`; parla `v0.10.0` (161fa21) in `refs/parla-blood/parla`.
+Command: `blood --db /tmp/glotte-db-bench26 bench --samples 5 bench-competitors` run five
+times back-to-back (raw outputs /tmp/glotte-abba/run1..5.txt) with the bench members added
+to `workspace.blood`; host load 17.4 -> 11.7 (1-min) observed across the window. Medians
+across the five runs:
+
+| Benchmark | glotte ns | blood-i18n ns | parla ns | ratio g/i18n |
+|---|---:|---:|---:|---:|
+| plural single (5 locales) | 16.93 | 26.07 | — | 0.65 |
+| plural triple ar/sl/lt | 13.92 | 15.40 | — | 0.90 |
+| plural triple pl/ru/fr | 16.86 | 17.71 | — | 0.95 |
+| number decimal (6 locales) | 255.9 | 250.4 | — | 1.02 |
+| number i64 (6 locales) | 179.3 | 150.7 | — | 1.19 |
+| number Indian | 40.82 | 41.18 | — | 0.99 |
+| currency de-DE | 35.12 | 48.93 | — | 0.72 |
+| date format | 22.85 | 52.44 | — | 0.44 |
+| list format | 15.63 | 28.87 | — | 0.54 |
+| locale parse (3 tags) | 64.19 | 96.20 | — | 0.67 |
+| Accept-Language lookup | 1522 | 379.7 | 3977 | 4.01 |
+| MF2 plural message | 81.47 | 438.7 | 85.03 | 0.19 |
+| MF2 markup message | 117.8 | 1440.1 | — | 0.08 |
+
+blood-i18n v1.3.1's own reported claims re-measured in this harness: collator ASCII SIMD
+12.44 ns (README 10.97), plural Arabic/Slovenian 13.57 (12.65), plural cardinal 16.26,
+format_number_indian 42.26 (34.19), parse_decimal_de 37.46 (27.56), negotiate_lookup 370.5.
+blood-i18n improved sharply since v0.2.2: negotiate 898 -> 370 ns, locale parse 250 -> 96 ns.
+glotte still wins 9 of the 13 shared rows; loses i64 (1.19x) and Accept-Language (4.0x),
+decimal is parity (1.02x) and Indian is parity. Load was 17-20 during the window, so treat all
+absolutes as loaded-run numbers; ratios are the claim.

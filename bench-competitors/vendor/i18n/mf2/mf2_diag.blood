@@ -1,0 +1,396 @@
+/// Core LDML Part 9 diagnostic MF2 evaluator (`eval_mf2_decls_diag`,
+/// `select_mf2_variant_diag`, `eval_mf2_pattern_diag`) and `CatalogAudit` markup bridges.
+namespace i18n
+
+priv fn escape_mf2_fallback_literal(lit: str) -> str {
+    let raw: [u8] = lit
+    let out = std.bytes.Bytes.with_capacity(lit.len() + 6u64)
+    out.push_str("{|")
+    let i = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if b == 92u8 || b == 124u8 { out.push_byte(92u8) }
+        out.push_byte(b)
+        i = i + 1u64
+    }
+    out.push_str("|}")
+    (try out.into_str()).ok() ?? "{||}"
+}
+
+priv fn mf2_fallback_str(expr: Mf2Expr) -> str {
+    match expr.operand {
+        .Var(vn) => "{$$$vn}"
+        .Literal(lit) => escape_mf2_fallback_literal(lit)
+        .Empty => match expr.func {
+            .Some(f) => "{:$f}"
+            .None => "{}"
+        }
+    }
+}
+
+priv fn merge_mf2_options(base: [Mf2Option], overrides: [Mf2Option]) -> Vec<Mf2Option> {
+    let out: Vec<Mf2Option> = []
+    let i = 0u64
+    while i < overrides.len() {
+        out.push(overrides[i].clone())
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < base.len() {
+        if find_option(out.view_of(), base[j].name).is_none() {
+            out.push(base[j].clone())
+        }
+        j = j + 1u64
+    }
+    out
+}
+
+priv fn resolve_expr_bidi_meta(
+    expr_opts: [Mf2Option],
+    expr_attrs: [TagAttr],
+    inherited_dir: u8,
+    inherited_explicit: bool,
+    env: [Mf2Binding],
+    args: [ArgEntry],
+    mut errors: Vec<FormatError>,
+) -> (u8, bool) {
+    if find_option_val(expr_opts, "u:dir", env, args) is .Some(v) {
+        match parse_bidi_dir_str(v) {
+            .Some(code) => return (code, true)
+            .None => {
+                errors.push(FormatError { kind: .BadOption, at: 0u64, detail: "invalid u:dir option '$v'" })
+                return (0u8, false)
+            }
+        }
+    }
+    let i = 0u64
+    while i < expr_attrs.len() {
+        if expr_attrs[i].name == "u:dir" && !expr_attrs[i].value.is_empty() {
+            if parse_bidi_dir_str(expr_attrs[i].value) is .Some(code) {
+                return (code, true)
+            }
+        }
+        i = i + 1u64
+    }
+    (inherited_dir, inherited_explicit)
+}
+
+priv fn build_custom_fn_context(
+    locale: Locale,
+    fn_name: str,
+    raw_arg: Option<MessageArg>,
+    options: [Mf2Option],
+    attrs: [TagAttr],
+    env: [Mf2Binding],
+    args: [ArgEntry],
+) -> Mf2FunctionContext {
+    let resolved_opts: Vec<TagAttr> = Vec.with_capacity<TagAttr>(options.len())
+    let i = 0u64
+    while i < options.len() {
+        resolved_opts.push(TagAttr {
+            name: options[i].name.clone()
+            value: resolve_option_str(options[i], env, args)
+        })
+        i = i + 1u64
+    }
+    let attr_copy: Vec<TagAttr> = Vec.with_capacity<TagAttr>(attrs.len())
+    let j = 0u64
+    while j < attrs.len() {
+        attr_copy.push(attrs[j].clone())
+        j = j + 1u64
+    }
+    Mf2FunctionContext {
+        locale: locale.clone()
+        name: fn_name.clone()
+        operand: raw_arg.clone()
+        options: move resolved_opts
+        attributes: move attr_copy
+    }
+}
+
+priv struct EvalExprOut {
+    text: str
+    failed: bool
+    resolved_dec: Option<decimal.Decimal>
+    bidi_dir: u8
+    has_explicit_dir: bool
+    is_auto_expr: bool
+    has_select_opt: bool
+    select_opt_bad: bool
+    eff_options: Vec<Mf2Option>
+}
+
+priv fn eval_expr_failed(
+    move text: str,
+    bidi_dir: u8,
+    has_explicit_dir: bool,
+    has_select_opt: bool,
+    select_opt_bad: bool,
+    move eff_options: Vec<Mf2Option>,
+) -> EvalExprOut {
+    EvalExprOut {
+        text: move text, failed: true, resolved_dec: .None,
+        bidi_dir, has_explicit_dir, is_auto_expr: true,
+        has_select_opt, select_opt_bad, eff_options: move eff_options,
+    }
+}
+
+priv fn eval_mf2_unannotated_expr(
+    locale: Locale,
+    expr: Mf2Expr,
+    prev_opt: Option<Mf2Binding>,
+    move fb: str,
+    bidi_dir: u8,
+    has_exp_dir: bool,
+    env: [Mf2Binding],
+    args: [ArgEntry],
+    in_decl: bool,
+    mut errors: Vec<FormatError>,
+) -> EvalExprOut needs { DataProvider, Mf2Functions } {
+    match expr.operand {
+        .Literal(lit) => EvalExprOut {
+            text: lit.clone(), failed: false, resolved_dec: .None,
+            bidi_dir, has_explicit_dir: has_exp_dir, is_auto_expr: true,
+            has_select_opt: false, select_opt_bad: false, eff_options: [],
+        }
+        .Var(vn) => {
+            if prev_opt is .Some(b) {
+                if b.failed {
+                    return eval_expr_failed(move fb, bidi_dir, has_exp_dir, b.has_select_opt, b.select_opt_bad, move b.options.clone())
+                }
+                if !in_decl {
+                    if b.func is .Some(bfn) {
+                        if !is_known_mf2_func(bfn) && Mf2Functions.has_function(bfn) {
+                            let ctx = build_custom_fn_context(locale, bfn, b.raw_arg, b.options.view_of(), b.attrs.view_of(), env, args)
+                            return match Mf2Functions.format_value(ctx) {
+                                .Ok(s) => EvalExprOut {
+                                    text: move s, failed: false, resolved_dec: b.resolved_dec,
+                                    bidi_dir, has_explicit_dir: has_exp_dir, is_auto_expr: b.is_auto_expr,
+                                    has_select_opt: b.has_select_opt, select_opt_bad: b.select_opt_bad, eff_options: b.options.clone(),
+                                }
+                                .Err(ek) => {
+                                    errors.push(FormatError { kind: ek, at: 0u64, detail: "custom function ':$bfn' failed" })
+                                    eval_expr_failed(move fb, bidi_dir, has_exp_dir, b.has_select_opt, b.select_opt_bad, move b.options.clone())
+                                }
+                            }
+                        }
+                    }
+                }
+                return EvalExprOut {
+                    text: b.formatted.clone(), failed: false, resolved_dec: b.resolved_dec,
+                    bidi_dir, has_explicit_dir: has_exp_dir, is_auto_expr: b.is_auto_expr,
+                    has_select_opt: b.has_select_opt, select_opt_bad: b.select_opt_bad, eff_options: b.options.clone(),
+                }
+            }
+            match lookup_arg(vn, args) {
+                .Some(_) => EvalExprOut {
+                    text: format_arg_or_with_provider(locale, vn, args, fb), failed: false, resolved_dec: .None,
+                    bidi_dir, has_explicit_dir: has_exp_dir, is_auto_expr: true,
+                    has_select_opt: false, select_opt_bad: false, eff_options: [],
+                }
+                .None => {
+                    if !in_decl {
+                        errors.push(FormatError { kind: .UnresolvedVariable, at: 0u64, detail: "unresolved variable '$$$vn'" })
+                    }
+                    eval_expr_failed(move fb, bidi_dir, has_exp_dir, false, false, [])
+                }
+            }
+        }
+        .Empty => EvalExprOut {
+            text: "", failed: false, resolved_dec: .None,
+            bidi_dir, has_explicit_dir: has_exp_dir, is_auto_expr: true,
+            has_select_opt: false, select_opt_bad: false, eff_options: [],
+        }
+    }
+}
+
+priv fn eval_mf2_custom_expr(
+    locale: Locale,
+    fn_name: str,
+    raw_arg: Option<MessageArg>,
+    move eff_opts: Vec<Mf2Option>,
+    attrs: [TagAttr],
+    move fb: str,
+    bidi_dir: u8,
+    has_exp_dir: bool,
+    has_select_opt: bool,
+    select_opt_bad: bool,
+    env: [Mf2Binding],
+    args: [ArgEntry],
+    in_decl: bool,
+    mut errors: Vec<FormatError>,
+) -> EvalExprOut needs { Mf2Functions } {
+    let ctx = build_custom_fn_context(locale, fn_name, raw_arg, eff_opts.view_of(), attrs, env, args)
+    if in_decl {
+        match Mf2Functions.match_selector(ctx, "") {
+            .Ok(_) => return EvalExprOut {
+                text: "", failed: false, resolved_dec: .None,
+                bidi_dir, has_explicit_dir: has_exp_dir, is_auto_expr: false,
+                has_select_opt, select_opt_bad, eff_options: move eff_opts,
+            }
+            .Err(.BadOperand) => {
+                errors.push(FormatError { kind: .BadOperand, at: 0u64, detail: "bad operand for ':$fn_name'" })
+                return eval_expr_failed(move fb, bidi_dir, has_exp_dir, false, false, move eff_opts)
+            }
+            .Err(.BadOption) => {
+                errors.push(FormatError { kind: .BadOption, at: 0u64, detail: "bad option for ':$fn_name'" })
+                return eval_expr_failed(move fb, bidi_dir, has_exp_dir, false, false, move eff_opts)
+            }
+            .Err(_) => ()
+        }
+    }
+    match Mf2Functions.format_value(ctx) {
+        .Ok(s) => EvalExprOut {
+            text: move s, failed: false, resolved_dec: .None,
+            bidi_dir, has_explicit_dir: has_exp_dir, is_auto_expr: false,
+            has_select_opt, select_opt_bad, eff_options: move eff_opts,
+        }
+        .Err(ek) => {
+            if !(in_decl && ek == .NotFormattable) {
+                errors.push(FormatError { kind: ek, at: 0u64, detail: "custom function ':$fn_name' failed: ${ek.as_str()}" })
+            }
+            EvalExprOut {
+                text: move fb, failed: !in_decl || ek != .NotFormattable, resolved_dec: .None,
+                bidi_dir, has_explicit_dir: has_exp_dir, is_auto_expr: true,
+                has_select_opt, select_opt_bad, eff_options: move eff_opts,
+            }
+        }
+    }
+}
+
+priv fn eval_mf2_expr_core(
+    locale: Locale,
+    expr: Mf2Expr,
+    env: [Mf2Binding],
+    args: [ArgEntry],
+    options: Mf2Options,
+    in_decl: bool,
+    mut errors: Vec<FormatError>,
+) -> EvalExprOut needs { DataProvider, Mf2Functions } {
+    let fb = mf2_fallback_str(expr)
+    let prev_opt: Option<Mf2Binding> = match expr.operand { .Var(vn) => lookup_binding(vn, env), _ => .None }
+    let (inh_dir, inh_exp): (u8, bool) = match prev_opt { .Some(b) => (b.bidi_dir, b.has_explicit_dir), .None => (0u8, false) }
+    let (bidi_dir, has_exp_dir) = resolve_expr_bidi_meta(expr.options.view_of(), expr.attrs.view_of(), inh_dir, inh_exp, env, args, mut errors)
+
+    if expr.func.is_none() {
+        return eval_mf2_unannotated_expr(locale, expr, prev_opt, move fb, bidi_dir, has_exp_dir, env, args, in_decl, mut errors)
+    }
+
+    let fn_name = expr.func ?? "string"
+    let raw_arg: Option<MessageArg> = .None
+    let resolved_dec: Option<decimal.Decimal> = .None
+    let eff_opts = expr.options.clone()
+    let prev_failed = false
+    let prev_has_select = false
+    let unresolved_var = false
+
+    match expr.operand {
+        .Empty => ()
+        .Literal(s) => { raw_arg = .Some(.Text(s.clone())) }
+        .Var(vn) => {
+            if prev_opt is .Some(b) {
+                prev_failed = b.failed
+                prev_has_select = b.has_select_opt
+                raw_arg = b.raw_arg.clone()
+                resolved_dec = b.resolved_dec
+                eff_opts = merge_mf2_options(b.options.view_of(), expr.options.view_of())
+            } else {
+                raw_arg = lookup_arg(vn, args)
+                if raw_arg.is_none() {
+                    unresolved_var = true
+                    errors.push(FormatError { kind: .UnresolvedVariable, at: 0u64, detail: "unresolved variable '$$$vn'" })
+                }
+            }
+        }
+    }
+
+    let is_builtin = is_known_mf2_func(fn_name)
+    let is_custom = !is_builtin && Mf2Functions.has_function(fn_name)
+    if !is_builtin && !is_custom {
+        errors.push(FormatError { kind: .UnknownFunction, at: 0u64, detail: "unknown function ':$fn_name'" })
+        return eval_expr_failed(move fb, bidi_dir, has_exp_dir, false, false, move eff_opts)
+    }
+    if prev_failed {
+        errors.push(FormatError { kind: .BadOperand, at: 0u64, detail: "failed operand passed to ':$fn_name'" })
+        return eval_expr_failed(move fb, bidi_dir, has_exp_dir, false, false, move eff_opts)
+    }
+
+    let has_select_opt = find_option(expr.options.view_of(), "select").is_some()
+    let select_opt_bad = false
+    if options.strict_ldml_drafts && (fn_name == "number" || fn_name == "integer") {
+        if find_option(expr.options.view_of(), "select") is .Some(so) {
+            if so.is_var {
+                select_opt_bad = true
+                errors.push(FormatError { kind: .BadOption, at: 0u64, detail: "select option value must be a literal" })
+            }
+        }
+        if prev_has_select {
+            select_opt_bad = true
+            errors.push(FormatError { kind: .BadOption, at: 0u64, detail: "operand with select option cannot be re-annotated" })
+        }
+    }
+
+    if is_builtin {
+        if unresolved_var && fn_name == "string" {
+            return eval_expr_failed(move fb, bidi_dir, has_exp_dir, has_select_opt, select_opt_bad, move eff_opts)
+        }
+        return match format_mf2_builtin_checked(
+            locale, fn_name, eff_opts.view_of(), raw_arg, resolved_dec, options.strict_ldml_drafts, env, args,
+        ) {
+            .Ok((s, rdec)) => EvalExprOut {
+                text: move s, failed: false, resolved_dec: rdec,
+                bidi_dir, has_explicit_dir: has_exp_dir, is_auto_expr: fn_name == "string",
+                has_select_opt, select_opt_bad, eff_options: move eff_opts,
+            }
+            .Err(ek) => {
+                errors.push(FormatError { kind: ek, at: 0u64, detail: "builtin ':$fn_name' failed: ${ek.as_str()}" })
+                eval_expr_failed(move fb, bidi_dir, has_exp_dir, has_select_opt, select_opt_bad, move eff_opts)
+            }
+        }
+    }
+    eval_mf2_custom_expr(
+        locale, fn_name, raw_arg, move eff_opts, expr.attrs.view_of(), move fb,
+        bidi_dir, has_exp_dir, has_select_opt, select_opt_bad, env, args, in_decl, mut errors,
+    )
+}
+
+priv fn eval_mf2_decls_diag(
+    locale: Locale,
+    decls: [Mf2Decl],
+    args: [ArgEntry],
+    options: Mf2Options,
+    mut errors: Vec<FormatError>,
+) -> Vec<Mf2Binding> needs { DataProvider, Mf2Functions } {
+    let env: Vec<Mf2Binding> = []
+    for d in decls {
+        let raw_arg = resolve_expr_raw_arg(d.expr.operand, env.view_of(), args)
+        let eval_res = eval_mf2_expr_core(locale, d.expr, env.view_of(), args, options, true, mut errors)
+        let eff_func = d.expr.func.clone()
+        let eff_opts = eval_res.eff_options
+        if eff_func.is_none() {
+            if d.expr.operand is .Var(vn) {
+                if lookup_binding(vn, env.view_of()) is .Some(prev) {
+                    eff_func = prev.func.clone()
+                    eff_opts = prev.options.clone()
+                }
+            }
+        }
+        env.push(Mf2Binding {
+            name: d.name.clone()
+            is_local: d.is_local
+            failed: eval_res.failed
+            raw_arg: move raw_arg
+            resolved_dec: eval_res.resolved_dec
+            formatted: move eval_res.text
+            func: move eff_func
+            options: move eff_opts
+            attrs: d.expr.attrs.clone()
+            has_select_opt: eval_res.has_select_opt
+            select_opt_bad: eval_res.select_opt_bad
+            bidi_dir: eval_res.bidi_dir
+            has_explicit_dir: eval_res.has_explicit_dir
+            is_auto_expr: eval_res.is_auto_expr
+        })
+    }
+    env
+}

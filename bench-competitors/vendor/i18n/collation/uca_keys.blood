@@ -1,0 +1,309 @@
+/// Pure-Blood UCA (UTS #10) multi-level sort-key writer (`uca_write_sort_key_into`)
+/// and direct zero-allocation Level 1..4 CE comparator (`uca_compare_ces`).
+namespace i18n
+
+priv fn push_u16_be_bytes(v: u16, mut out: std.bytes.Bytes) {
+    out.push_byte((v >> 8u16).to_u8())
+    out.push_byte((v & 0xFFu16).to_u8())
+}
+
+priv fn uca_write_l1(ces: [u32], shifted: bool, reorder: u8, mut out: std.bytes.Bytes) {
+    let n = ces.len()
+    let after_var = false
+    let i = 0u64
+    while i < n {
+        let ce = ces[i]
+        let p = ce_primary(ce); let s = ce_secondary(ce); let t = ce_tertiary(ce)
+        if shifted {
+            if p == 0u16 && s == 0u16 && t == 0u8 { i = i + 1u64; continue }
+            if ce_is_var(ce) { after_var = true; i = i + 1u64; continue }
+            if p == 0u16 && after_var { i = i + 1u64; continue }
+            after_var = false
+        }
+        if p != 0u16 {
+            let rp = if ce_is_var(ce) { p } else { reorder_primary(reorder, p) }
+            push_u16_be_bytes(rp, mut out)
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn uca_write_l2(ces: [u32], shifted: bool, backwards_sec: bool, mut out: std.bytes.Bytes) {
+    let n = ces.len()
+    push_u16_be_bytes(0u16, mut out)
+    let l2_start = out.len()
+    let after_var = false
+    let i = 0u64
+    while i < n {
+        let ce = ces[i]
+        let p = ce_primary(ce); let s = ce_secondary(ce); let t = ce_tertiary(ce)
+        if shifted {
+            if p == 0u16 && s == 0u16 && t == 0u8 { i = i + 1u64; continue }
+            if ce_is_var(ce) { after_var = true; i = i + 1u64; continue }
+            if p == 0u16 && after_var { i = i + 1u64; continue }
+            after_var = false
+        }
+        if s != 0u16 { push_u16_be_bytes(s, mut out) }
+        i = i + 1u64
+    }
+    if backwards_sec {
+        let l2_end = out.len()
+        if l2_end > l2_start + 2u64 {
+            let lo = l2_start
+            let hi = l2_end - 2u64
+            while lo < hi {
+                let b0 = out.byte(lo); let b1 = out.byte(lo + 1u64)
+                out.set(lo, out.byte(hi)); out.set(lo + 1u64, out.byte(hi + 1u64))
+                out.set(hi, b0); out.set(hi + 1u64, b1)
+                lo = lo + 2u64; hi = hi - 2u64
+            }
+        }
+    }
+}
+
+priv fn uca_write_l3(ces: [u32], case_first: CaseFirst, shifted: bool, mut out: std.bytes.Bytes) {
+    let n = ces.len()
+    push_u16_be_bytes(0u16, mut out)
+    let after_var = false
+    let i = 0u64
+    while i < n {
+        let ce = ces[i]
+        let p = ce_primary(ce); let s = ce_secondary(ce); let t = ce_tertiary(ce)
+        if shifted {
+            if p == 0u16 && s == 0u16 && t == 0u8 { i = i + 1u64; continue }
+            if ce_is_var(ce) { after_var = true; i = i + 1u64; continue }
+            if p == 0u16 && after_var { i = i + 1u64; continue }
+            after_var = false
+        }
+        if t != 0u8 { out.push_byte(apply_case_first_tertiary(case_first, t)) }
+        i = i + 1u64
+    }
+}
+
+priv fn uca_write_l4_shifted(ces: [u32], mut out: std.bytes.Bytes) {
+    let n = ces.len()
+    let after_var = false
+    let i = 0u64
+    while i < n {
+        let ce = ces[i]
+        let p = ce_primary(ce); let s = ce_secondary(ce); let t = ce_tertiary(ce)
+        if p == 0u16 && s == 0u16 && t == 0u8 { i = i + 1u64; continue }
+        if ce_is_var(ce) {
+            after_var = true
+            if p != 0u16 { push_u16_be_bytes(p, mut out) }
+            i = i + 1u64
+            continue
+        }
+        if p == 0u16 && after_var { i = i + 1u64; continue }
+        after_var = false
+        if p != 0u16 || s != 0u16 || t != 0u8 { push_u16_be_bytes(0xFFFFu16, mut out) }
+        i = i + 1u64
+    }
+}
+
+/// Encodes a slice of packed CEs into a byte-comparable UCA sort key inside `out` (zero heap allocations).
+priv fn uca_write_sort_key_into(
+    ces: [u32],
+    strength: CollationStrength,
+    case_first: CaseFirst,
+    shifted: bool,
+    backwards_sec: bool,
+    reorder: u8,
+    mut out: std.bytes.Bytes,
+) {
+    uca_write_l1(ces, shifted, reorder, mut out)
+    if strength == .Primary { return }
+    uca_write_l2(ces, shifted, backwards_sec, mut out)
+    if strength == .Secondary { return }
+    uca_write_l3(ces, case_first, shifted, mut out)
+    if strength == .Tertiary { return }
+    out.push_byte(0u8)
+    if shifted { uca_write_l4_shifted(ces, mut out) }
+}
+
+/// Compares two packed CE slices directly across Levels 1..4 without allocating a sort-key buffer.
+priv fn uca_compare_ces(
+    a: [u32],
+    b: [u32],
+    strength: CollationStrength,
+    case_first: CaseFirst,
+    shifted: bool,
+    backwards_sec: bool,
+    reorder: u8,
+) -> Ordering {
+    let ord1 = uca_cmp_level1(a, b, shifted, reorder)
+    if ord1 != .Equal || strength == .Primary { return ord1 }
+    let ord2 = if backwards_sec { uca_cmp_level2_backwards(a, b, shifted) } else { uca_cmp_level2(a, b, shifted) }
+    if ord2 != .Equal || strength == .Secondary { return ord2 }
+    let ord3 = uca_cmp_level3(a, b, case_first, shifted)
+    if ord3 != .Equal || strength == .Tertiary { return ord3 }
+    if shifted { return uca_cmp_level4_shifted(a, b) }
+    .Equal
+}
+
+priv fn uca_next_l1(ces: [u32], mut idx: u64, mut after_var: bool, shifted: bool, reorder: u8) -> (u16, u64, bool) {
+    let n = ces.len()
+    while idx < n {
+        let ce = ces[idx]; idx = idx + 1u64
+        let p = ce_primary(ce); let s = ce_secondary(ce); let t = ce_tertiary(ce)
+        if shifted {
+            if p == 0u16 && s == 0u16 && t == 0u8 { continue }
+            if ce_is_var(ce) { after_var = true; continue }
+            if p == 0u16 && after_var { continue }
+            after_var = false
+        }
+        if p != 0u16 {
+            let rp = if ce_is_var(ce) { p } else { reorder_primary(reorder, p) }
+            return (rp, idx, after_var)
+        }
+    }
+    (0u16, idx, after_var)
+}
+
+priv fn uca_cmp_level1(a: [u32], b: [u32], shifted: bool, reorder: u8) -> Ordering {
+    let ia = 0u64; let ib = 0u64; let ava = false; let avb = false
+    loop {
+        let (pa, nia, nava) = uca_next_l1(a, mut ia, mut ava, shifted, reorder)
+        let (pb, nib, navb) = uca_next_l1(b, mut ib, mut avb, shifted, reorder)
+        ia = nia; ib = nib; ava = nava; avb = navb
+        if pa != pb { return if pa < pb { .Less } else { .Greater } }
+        if pa == 0u16 { return .Equal }
+    }
+}
+
+priv fn uca_next_l2(ces: [u32], mut idx: u64, mut after_var: bool, shifted: bool) -> (u16, u64, bool) {
+    let n = ces.len()
+    while idx < n {
+        let ce = ces[idx]; idx = idx + 1u64
+        let p = ce_primary(ce); let s = ce_secondary(ce); let t = ce_tertiary(ce)
+        if shifted {
+            if p == 0u16 && s == 0u16 && t == 0u8 { continue }
+            if ce_is_var(ce) { after_var = true; continue }
+            if p == 0u16 && after_var { continue }
+            after_var = false
+        }
+        if s != 0u16 { return (s, idx, after_var) }
+    }
+    (0u16, idx, after_var)
+}
+
+priv fn uca_cmp_level2(a: [u32], b: [u32], shifted: bool) -> Ordering {
+    let ia = 0u64; let ib = 0u64; let ava = false; let avb = false
+    loop {
+        let (sa, nia, nava) = uca_next_l2(a, mut ia, mut ava, shifted)
+        let (sb, nib, navb) = uca_next_l2(b, mut ib, mut avb, shifted)
+        ia = nia; ib = nib; ava = nava; avb = navb
+        if sa != sb { return if sa < sb { .Less } else { .Greater } }
+        if sa == 0u16 { return .Equal }
+    }
+}
+
+/// Scans backwards from `idx` for the previous non-zero Level 2 secondary weight in O(1) stack space
+/// and amortized O(N) time even under UTS #10 Shifted mode (no fixed CE length limit).
+priv fn uca_prev_l2(ces: [u32], mut idx: u64, mut safe_floor: u64, shifted: bool) -> (u16, u64, u64) {
+    while idx > 0u64 {
+        idx = idx - 1u64
+        let ce = ces[idx]
+        let p = ce_primary(ce); let s = ce_secondary(ce); let t = ce_tertiary(ce)
+        if shifted {
+            if p == 0u16 && s == 0u16 && t == 0u8 { continue }
+            if ce_is_var(ce) { continue }
+            if p == 0u16 {
+                if idx >= safe_floor {
+                    if s != 0u16 { return (s, idx, safe_floor) }
+                    continue
+                }
+                // Find the preceding primary/variable anchor once for the entire p==0 run.
+                let j = idx
+                let hit_var = false
+                while j > 0u64 {
+                    j = j - 1u64
+                    let c2 = ces[j]
+                    let p2 = ce_primary(c2); let s2 = ce_secondary(c2); let t2 = ce_tertiary(c2)
+                    if p2 == 0u16 && s2 == 0u16 && t2 == 0u8 { continue }
+                    if ce_is_var(c2) { hit_var = true; break }
+                    if p2 != 0u16 { break }
+                }
+                if hit_var {
+                    // Skip the entire run of p==0 CEs and the variable anchor in one jump.
+                    idx = j
+                    safe_floor = j
+                    continue
+                }
+                safe_floor = j
+            }
+        }
+        if s != 0u16 { return (s, idx, safe_floor) }
+    }
+    (0u16, 0u64, 0u64)
+}
+
+priv fn uca_cmp_level2_backwards(a: [u32], b: [u32], shifted: bool) -> Ordering {
+    let ia = a.len(); let ib = b.len()
+    let fa = ia; let fb = ib
+    loop {
+        let (sa, nia, nfa) = uca_prev_l2(a, mut ia, mut fa, shifted)
+        let (sb, nib, nfb) = uca_prev_l2(b, mut ib, mut fb, shifted)
+        ia = nia; ib = nib; fa = nfa; fb = nfb
+        if sa != sb { return if sa < sb { .Less } else { .Greater } }
+        if sa == 0u16 { return .Equal }
+    }
+}
+
+priv fn uca_next_l3(ces: [u32], mut idx: u64, mut after_var: bool, shifted: bool) -> (u8, u64, bool) {
+    let n = ces.len()
+    while idx < n {
+        let ce = ces[idx]; idx = idx + 1u64
+        let p = ce_primary(ce); let s = ce_secondary(ce); let t = ce_tertiary(ce)
+        if shifted {
+            if p == 0u16 && s == 0u16 && t == 0u8 { continue }
+            if ce_is_var(ce) { after_var = true; continue }
+            if p == 0u16 && after_var { continue }
+            after_var = false
+        }
+        if t != 0u8 { return (t, idx, after_var) }
+    }
+    (0u8, idx, after_var)
+}
+
+priv fn uca_cmp_level3(a: [u32], b: [u32], cf: CaseFirst, shifted: bool) -> Ordering {
+    let ia = 0u64; let ib = 0u64; let ava = false; let avb = false
+    loop {
+        let (ta, nia, nava) = uca_next_l3(a, mut ia, mut ava, shifted)
+        let (tb, nib, navb) = uca_next_l3(b, mut ib, mut avb, shifted)
+        ia = nia; ib = nib; ava = nava; avb = navb
+        let ma = if ta == 0u8 { 0u8 } else { apply_case_first_tertiary(cf, ta) }
+        let mb = if tb == 0u8 { 0u8 } else { apply_case_first_tertiary(cf, tb) }
+        if ma != mb { return if ma < mb { .Less } else { .Greater } }
+        if ta == 0u8 { return .Equal }
+    }
+}
+
+priv fn uca_next_l4_shifted(ces: [u32], mut idx: u64, mut after_var: bool) -> (u16, u64, bool) {
+    let n = ces.len()
+    while idx < n {
+        let ce = ces[idx]; idx = idx + 1u64
+        let p = ce_primary(ce); let s = ce_secondary(ce); let t = ce_tertiary(ce)
+        if p == 0u16 && s == 0u16 && t == 0u8 { continue }
+        if ce_is_var(ce) {
+            after_var = true
+            if p != 0u16 { return (p, idx, after_var) }
+            continue
+        }
+        if p == 0u16 && after_var { continue }
+        after_var = false
+        if p != 0u16 || s != 0u16 || t != 0u8 { return (0xFFFFu16, idx, after_var) }
+    }
+    (0u16, idx, after_var)
+}
+
+priv fn uca_cmp_level4_shifted(a: [u32], b: [u32]) -> Ordering {
+    let ia = 0u64; let ib = 0u64; let ava = false; let avb = false
+    loop {
+        let (qa, nia, nava) = uca_next_l4_shifted(a, mut ia, mut ava)
+        let (qb, nib, navb) = uca_next_l4_shifted(b, mut ib, mut avb)
+        ia = nia; ib = nib; ava = nava; avb = navb
+        if qa != qb { return if qa < qb { .Less } else { .Greater } }
+        if qa == 0u16 { return .Equal }
+    }
+}

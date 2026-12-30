@@ -1,0 +1,372 @@
+/// Preserved BCP 47 `-u-` Unicode locale extensions (`HourCycle`, `TinyAscii8`,
+/// `TinyAscii16`, `UnicodeExtensions`) and zero-allocation span parser.
+namespace i18n
+
+/// Unicode BCP 47 `-u-hc-*` hour cycle extension value (`h11`, `h12`, `h23`, `h24`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum HourCycle {
+    /// 12-hour clock numbered `0..11` (midnight and noon are `0`).
+    H11
+    /// 12-hour clock numbered `1..12` (midnight and noon are `12`).
+    H12
+    /// 24-hour clock numbered `00..23` (midnight is `00`).
+    H23
+    /// 24-hour clock numbered `01..24` (midnight is `24`).
+    H24
+}
+
+/// Returns the canonical lowercase BCP 47 `-u-hc-` token (`"h11"`, `"h12"`, `"h23"`, `"h24"`).
+pub fn HourCycle.as_str(hc: HourCycle) -> str {
+    match hc { .H11 => "h11", .H12 => "h12", .H23 => "h23", .H24 => "h24" }
+}
+
+/// Parses a BCP 47 `-u-hc-` hour cycle token (ASCII case-insensitive).
+pub fn HourCycle.parse(input: str) -> Option<HourCycle> {
+    let raw: [u8] = input
+    if raw.len() != 3u64 { return .None }
+    parse_hour_cycle_packed(pack_lower_u64_span(raw, 0u64, 3u64))
+}
+
+impl std.SipHash for HourCycle {
+    fn sip_hash(x: HourCycle, key: std.crypto.SipKey) -> u64 {
+        let tag: u64 = match x { .H11 => 1u64, .H12 => 2u64, .H23 => 3u64, .H24 => 4u64 }
+        key.hash13_le(tag, 1u64)
+    }
+}
+
+/// Inline `Copy` fixed-width lowercase ASCII subtag up to 8 bytes (e.g. `"latn"`, `"arabext"`,
+/// `"phonebk"`, `"metric"`), stored in a single `u64` with zero heap allocations.
+@derive(Copy, Eq, Ord, Hash)
+pub struct TinyAscii8 {
+    priv raw: u64
+}
+
+/// Returns the ASCII byte length (`0..=8`) of `t`.
+pub fn TinyAscii8.len(t: TinyAscii8) -> u64 { packed_u64_len(t.raw) }
+
+/// Returns the canonical lowercase ASCII string for `t` (inline SSO, zero heap allocations).
+pub fn TinyAscii8.to_str(t: TinyAscii8) -> str { packed_u64_to_str(t.raw) }
+
+/// Appends the ASCII bytes of `t` to `out` with zero heap allocations.
+pub fn TinyAscii8.write_into(t: TinyAscii8, mut out: std.bytes.Bytes) { write_packed_u64_into(t.raw, mut out) }
+
+impl Show for TinyAscii8 {
+    fn show(x: TinyAscii8, mut s: str) { show_packed_u64(x.raw, mut s) }
+}
+
+impl std.SipHash for TinyAscii8 {
+    fn sip_hash(x: TinyAscii8, key: std.crypto.SipKey) -> u64 { key.hash13_le(x.raw, 8u64) }
+}
+
+/// Inline `Copy` fixed-width lowercase ASCII subtag up to 16 bytes (supporting compound BCP 47
+/// calendar types such as `"islamic-civil"` and `"islamic-umalqura"`), zero heap allocations.
+@derive(Copy, Eq, Ord, Hash)
+pub struct TinyAscii16 {
+    priv hi: u64
+    priv lo: u64
+}
+
+/// Returns the ASCII byte length (`0..=16`) of `t`.
+pub fn TinyAscii16.len(t: TinyAscii16) -> u64 {
+    if t.lo != 0u64 { 8u64 + packed_u64_len(t.lo) } else { packed_u64_len(t.hi) }
+}
+
+/// Returns the canonical lowercase ASCII string for `t` (inline SSO, zero heap allocations).
+pub fn TinyAscii16.to_str(t: TinyAscii16) -> str {
+    let n = t.len()
+    if n == 0u64 { return "" }
+    let buf = [0u8; 16]
+    let hi_n = packed_u64_len(t.hi)
+    let i = 0u64
+    while i < hi_n {
+        buf[i] = ((t.hi >> ((7u64 - i) * 8u64)) & 0xFFu64).to_u8()
+        i = i + 1u64
+    }
+    let lo_n = packed_u64_len(t.lo)
+    let j = 0u64
+    while j < lo_n {
+        buf[8u64 + j] = ((t.lo >> ((7u64 - j) * 8u64)) & 0xFFu64).to_u8()
+        j = j + 1u64
+    }
+    (try std.bytes.to_str_ascii(buf[0u64..n])).ok() ?? ""
+}
+
+/// Appends the ASCII bytes of `t` to `out` with zero heap allocations.
+pub fn TinyAscii16.write_into(t: TinyAscii16, mut out: std.bytes.Bytes) {
+    write_packed_u64_into(t.hi, mut out)
+    if t.lo != 0u64 { write_packed_u64_into(t.lo, mut out) }
+}
+
+impl Show for TinyAscii16 {
+    fn show(x: TinyAscii16, mut s: str) {
+        show_packed_u64(x.hi, mut s)
+        if x.lo != 0u64 { show_packed_u64(x.lo, mut s) }
+    }
+}
+
+impl std.SipHash for TinyAscii16 {
+    fn sip_hash(x: TinyAscii16, key: std.crypto.SipKey) -> u64 {
+        let h1 = key.hash13_le(x.hi, 8u64)
+        let h2 = key.hash13_le(x.lo, 8u64)
+        key.hash13_le(h1 ^ h2.rotate_left(17u64), 8u64)
+    }
+}
+
+/// Collation case ordering preference (`-u-kf-upper`, `-u-kf-lower`, `-u-kf-false`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum CaseFirst {
+    /// Default UCA/CLDR case ordering (no explicit case-first override).
+    Off
+    /// Sort uppercase letters before lowercase letters (`-u-kf-upper`).
+    Upper
+    /// Sort lowercase letters before uppercase letters (`-u-kf-lower`).
+    Lower
+}
+
+/// Returns the canonical lowercase BCP 47 `-u-kf-` token (`"false"`, `"upper"`, `"lower"`).
+pub fn CaseFirst.as_str(cf: CaseFirst) -> str {
+    match cf { .Off => "false", .Upper => "upper", .Lower => "lower" }
+}
+
+impl std.SipHash for CaseFirst {
+    fn sip_hash(x: CaseFirst, key: std.crypto.SipKey) -> u64 {
+        let tag: u64 = match x { .Off => 1u64, .Upper => 2u64, .Lower => 3u64 }
+        key.hash13_le(tag, 1u64)
+    }
+}
+
+/// Preserved BCP 47 `-u-` Unicode locale extensions (`ca`, `co`, `hc`, `kb`, `kf`, `kn`, `ms`, `nu`).
+/// Compact inline `Copy` layout (zero heap allocations, zero Option-tag bloat).
+@derive(Copy, Eq, Ord, Hash)
+pub struct UnicodeExtensions {
+    priv calendar_raw: TinyAscii16 = TinyAscii16 { hi: 0u64, lo: 0u64 }
+    priv collation_raw: TinyAscii8 = TinyAscii8 { raw: 0u64 }
+    priv measurement_raw: TinyAscii8 = TinyAscii8 { raw: 0u64 }
+    priv numbering_raw: TinyAscii8 = TinyAscii8 { raw: 0u64 }
+    /// Preserved `-u-hc-*` hour-cycle override (`h11`, `h12`, `h23`, `h24`), if present.
+    pub hour_cycle: Option<HourCycle> = .None
+    priv collation_flags: u8 = 0u8
+}
+
+/// Returns an empty `UnicodeExtensions` record with no extensions set.
+pub fn UnicodeExtensions.empty() -> UnicodeExtensions { UnicodeExtensions {} }
+
+/// Returns the preserved `-u-ca-*` calendar extension, if present.
+pub fn UnicodeExtensions.calendar(ext: UnicodeExtensions) -> Option<TinyAscii16> {
+    if ext.calendar_raw.hi == 0u64 { .None } else { .Some(ext.calendar_raw) }
+}
+
+/// Returns the preserved `-u-co-*` collation extension, if present.
+pub fn UnicodeExtensions.collation(ext: UnicodeExtensions) -> Option<TinyAscii8> {
+    if ext.collation_raw.raw == 0u64 { .None } else { .Some(ext.collation_raw) }
+}
+
+/// Returns the preserved `-u-ms-*` measurement system extension, if present.
+pub fn UnicodeExtensions.measurement(ext: UnicodeExtensions) -> Option<TinyAscii8> {
+    if ext.measurement_raw.raw == 0u64 { .None } else { .Some(ext.measurement_raw) }
+}
+
+/// Returns the preserved `-u-nu-*` numbering system extension, if present.
+pub fn UnicodeExtensions.numbering_system(ext: UnicodeExtensions) -> Option<TinyAscii8> {
+    if ext.numbering_raw.raw == 0u64 { .None } else { .Some(ext.numbering_raw) }
+}
+
+/// Returns the preserved `-u-kf-*` collation case-first extension, if present.
+pub fn UnicodeExtensions.case_first(ext: UnicodeExtensions) -> Option<CaseFirst> {
+    match ext.collation_flags & 3u8 {
+        1u8 => .Some(.Upper)
+        2u8 => .Some(.Lower)
+        3u8 => .Some(.Off)
+        _ => .None
+    }
+}
+
+/// Returns the preserved `-u-kn-*` collation numeric extension, if present.
+pub fn UnicodeExtensions.collation_numeric(ext: UnicodeExtensions) -> Option<bool> {
+    match (ext.collation_flags >> 2u8) & 3u8 {
+        1u8 => .Some(true)
+        2u8 => .Some(false)
+        _ => .None
+    }
+}
+
+/// Returns the preserved `-u-kb-*` collation backwards-accents extension, if present.
+pub fn UnicodeExtensions.collation_backwards(ext: UnicodeExtensions) -> Option<bool> {
+    match (ext.collation_flags >> 4u8) & 3u8 {
+        1u8 => .Some(true)
+        2u8 => .Some(false)
+        _ => .None
+    }
+}
+
+/// Returns `true` when no Unicode `-u-` extension keyword is present.
+pub fn UnicodeExtensions.is_empty(ext: UnicodeExtensions) -> bool {
+    ext.calendar_raw.hi == 0u64
+        && ext.collation_raw.raw == 0u64
+        && ext.hour_cycle.is_none()
+        && ext.collation_flags == 0u8
+        && ext.measurement_raw.raw == 0u64
+        && ext.numbering_raw.raw == 0u64
+}
+
+/// Appends the canonical BCP 47 `-u-...` suffix (keys in alphabetical order:
+/// `ca`, `co`, `hc`, `kb`, `kf`, `kn`, `ms`, `nu`) into `out` with zero heap allocations.
+pub fn UnicodeExtensions.write_bcp47_into(ext: UnicodeExtensions, mut out: std.bytes.Bytes) {
+    if ext.is_empty() { return }
+    out.push_str("-u")
+    if ext.calendar_raw.hi != 0u64 { out.push_str("-ca-"); ext.calendar_raw.write_into(mut out) }
+    if ext.collation_raw.raw != 0u64 { out.push_str("-co-"); ext.collation_raw.write_into(mut out) }
+    if ext.hour_cycle is .Some(hc) { out.push_str("-hc-"); out.push_str(hc.as_str()) }
+    let cf = ext.collation_flags
+    if cf != 0u8 {
+        let kb = (cf >> 4u8) & 3u8
+        if kb == 1u8 { out.push_str("-kb") } else if kb == 2u8 { out.push_str("-kb-false") }
+        let kf = cf & 3u8
+        if kf == 1u8 { out.push_str("-kf-upper") } else if kf == 2u8 { out.push_str("-kf-lower") } else if kf == 3u8 { out.push_str("-kf-false") }
+        let kn = (cf >> 2u8) & 3u8
+        if kn == 1u8 { out.push_str("-kn") } else if kn == 2u8 { out.push_str("-kn-false") }
+    }
+    if ext.measurement_raw.raw != 0u64 { out.push_str("-ms-"); ext.measurement_raw.write_into(mut out) }
+    if ext.numbering_raw.raw != 0u64 { out.push_str("-nu-"); ext.numbering_raw.write_into(mut out) }
+}
+
+impl Show for UnicodeExtensions {
+    fn show(x: UnicodeExtensions, mut s: str) {
+        let out = std.bytes.Bytes.with_capacity(48u64)
+        x.write_bcp47_into(mut out)
+        s.push((try out.into_str()).ok() ?? "")
+    }
+}
+
+impl std.SipHash for UnicodeExtensions {
+    fn sip_hash(x: UnicodeExtensions, key: std.crypto.SipKey) -> u64 {
+        let acc = 0u64
+        if x.calendar_raw.hi != 0u64 { acc = acc ^ std.SipHash.sip_hash(x.calendar_raw, key).rotate_left(7u64) ^ 0x11u64 }
+        if x.collation_raw.raw != 0u64 { acc = acc ^ std.SipHash.sip_hash(x.collation_raw, key).rotate_left(13u64) ^ 0x22u64 }
+        let hc_tag: u64 = match x.hour_cycle { .Some(.H11) => 1u64, .Some(.H12) => 2u64, .Some(.H23) => 3u64, .Some(.H24) => 4u64, .None => 0u64 }
+        let flags_word: u64 = hc_tag | (x.collation_flags.to_u64() << 8u64)
+        if flags_word != 0u64 { acc = acc ^ key.hash13_le(flags_word, 2u64).rotate_left(19u64) ^ 0x33u64 }
+        if x.measurement_raw.raw != 0u64 { acc = acc ^ std.SipHash.sip_hash(x.measurement_raw, key).rotate_left(29u64) ^ 0x44u64 }
+        if x.numbering_raw.raw != 0u64 { acc = acc ^ std.SipHash.sip_hash(x.numbering_raw, key).rotate_left(41u64) ^ 0x55u64 }
+        key.hash13_le(acc, 8u64)
+    }
+}
+
+priv fn pack_tiny16_pair(raw: [u8], s1: u64, e1: u64, s2: u64, e2: u64) -> Option<TinyAscii16> {
+    let n1 = e1 - s1
+    let n2 = e2 - s2
+    if n1 == 0u64 || n2 == 0u64 || n1 >= 15u64 || n2 > 15u64 - n1 { return .None }
+    let hi = 0u64
+    let lo = 0u64
+    let total = n1 + 1u64 + n2
+    let k = 0u64
+    while k < total {
+        let ch: u64 = if k < n1 {
+            std.text.ascii_lower(raw[s1 + k]).to_u64()
+        } else if k == n1 {
+            45u64
+        } else {
+            std.text.ascii_lower(raw[s2 + (k - n1 - 1u64)]).to_u64()
+        }
+        if k < 8u64 { hi = hi | (ch << ((7u64 - k) * 8u64)) } else { lo = lo | (ch << ((15u64 - k) * 8u64)) }
+        k = k + 1u64
+    }
+    .Some(TinyAscii16 { hi, lo })
+}
+
+priv fn parse_hour_cycle_packed(p: u64) -> Option<HourCycle> {
+    match p {
+        0x6831310000000000u64 => .Some(.H11)
+        0x6831320000000000u64 => .Some(.H12)
+        0x6832330000000000u64 => .Some(.H23)
+        0x6832340000000000u64 => .Some(.H24)
+        _ => .None
+    }
+}
+
+priv const U_VAL_TRUE: u64 = 0x7472756500000000u64
+priv const U_VAL_FALSE: u64 = 0x66616C7365000000u64
+priv const U_VAL_UPPER: u64 = 0x7570706572000000u64
+priv const U_VAL_LOWER: u64 = 0x6C6F776572000000u64
+
+priv fn unicode_extensions_bcp47_len(ext: UnicodeExtensions) -> u64 {
+    if ext.is_empty() { return 0u64 }
+    let n = 2u64
+    if ext.calendar_raw.hi != 0u64 { n = n + 4u64 + ext.calendar_raw.len() }
+    if ext.collation_raw.raw != 0u64 { n = n + 4u64 + ext.collation_raw.len() }
+    if ext.hour_cycle.is_some() { n = n + 7u64 }
+    let cf = ext.collation_flags
+    if cf != 0u8 {
+        if (cf & 3u8) != 0u8 { n = n + 9u64 }
+        let b2 = (cf >> 2u8) & 3u8
+        if b2 != 0u8 { n = n + (if b2 == 1u8 { 3u64 } else { 9u64 }) }
+        let b4 = (cf >> 4u8) & 3u8
+        if b4 != 0u8 { n = n + (if b4 == 1u8 { 3u64 } else { 9u64 }) }
+    }
+    if ext.measurement_raw.raw != 0u64 { n = n + 4u64 + ext.measurement_raw.len() }
+    if ext.numbering_raw.raw != 0u64 { n = n + 4u64 + ext.numbering_raw.len() }
+    n
+}
+
+priv fn parse_unicode_extensions(
+    raw: [u8],
+    starts: [u8],
+    lens: [u8],
+    ext_start: u64,
+    ext_end: u64,
+) -> UnicodeExtensions {
+    let ext = UnicodeExtensions.empty()
+    let seen = 0u8
+    let i = ext_start
+    while i < ext_end && lens[i] >= 3u8 { i = i + 1u64 }
+    while i < ext_end {
+        if lens[i] != 2u8 { i = i + 1u64; continue }
+        let ks = starts[i].to_u64()
+        let key16: u16 = (std.text.ascii_lower(raw[ks]).to_u16() << 8u16) | std.text.ascii_lower(raw[ks + 1u64]).to_u16()
+        i = i + 1u64
+        let v_start = i
+        while i < ext_end && lens[i] >= 3u8 { i = i + 1u64 }
+        let v_count = i - v_start
+        let s0 = if v_count >= 1u64 { starts[v_start].to_u64() } else { 0u64 }
+        let e0 = if v_count >= 1u64 { s0 + lens[v_start].to_u64() } else { 0u64 }
+        let p0 = if v_count == 1u64 { pack_lower_u64_span(raw, s0, e0) } else { 0u64 }
+        let bit: u8 = match key16 {
+            0x6361u16 => 1u8
+            0x636Fu16 => 2u8
+            0x6863u16 => 4u8
+            0x6D73u16 => 8u8
+            0x6E75u16 => 16u8
+            0x6B66u16 => 32u8
+            0x6B6Eu16 => 64u8
+            0x6B62u16 => 128u8
+            _ => 0u8
+        }
+        if bit == 0u8 || (seen & bit) != 0u8 { continue }
+        seen = seen | bit
+
+        match key16 {
+            0x6361u16 => {
+                if v_count == 1u64 && p0 != U_VAL_TRUE { ext.calendar_raw = TinyAscii16 { hi: p0, lo: 0u64 } }
+                else if v_count == 2u64 {
+                    let s1 = starts[v_start + 1u64].to_u64()
+                    if pack_tiny16_pair(raw, s0, e0, s1, s1 + lens[v_start + 1u64].to_u64()) is .Some(cal) { ext.calendar_raw = cal }
+                }
+            }
+            0x636Fu16 => { if v_count == 1u64 && p0 != U_VAL_TRUE { ext.collation_raw = TinyAscii8 { raw: p0 } } }
+            0x6863u16 => { if parse_hour_cycle_packed(p0) is .Some(hc) { ext.hour_cycle = .Some(hc) } }
+            0x6D73u16 => { if v_count == 1u64 && p0 != U_VAL_TRUE { ext.measurement_raw = TinyAscii8 { raw: p0 } } }
+            0x6E75u16 => { if v_count == 1u64 && p0 != U_VAL_TRUE { ext.numbering_raw = TinyAscii8 { raw: p0 } } }
+            0x6B66u16 => {
+                let fl: u8 = if p0 == U_VAL_UPPER { 1u8 } else if p0 == U_VAL_LOWER { 2u8 } else if p0 == U_VAL_FALSE { 3u8 } else { 0u8 }
+                ext.collation_flags = ext.collation_flags | fl
+            }
+            0x6B6Eu16 | 0x6B62u16 => {
+                let sh: u8 = if key16 == 0x6B6Eu16 { 2u8 } else { 4u8 }
+                let fl: u8 = if v_count == 0u64 || p0 == U_VAL_TRUE { 1u8 } else if p0 == U_VAL_FALSE { 2u8 } else { 0u8 }
+                ext.collation_flags = ext.collation_flags | (fl << sh)
+            }
+            _ => {}
+        }
+    }
+    ext
+}

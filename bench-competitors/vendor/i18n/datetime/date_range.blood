@@ -1,0 +1,223 @@
+/// Localized CLDR v48 date and time interval ranges (`format_date_range`, `format_time_range`)
+/// collapsing identical endpoints and executing authentic CLDR `intervalFormats` with zero heap allocs.
+namespace i18n
+
+/// Skeleton family for CLDR date and time interval ranges.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DateRangeSkeleton {
+    /// Year, abbreviated month, and day interval (`yMMMd`, e.g. `"Dec 26\u{2009}–\u{2009}28, 2026"`).
+    YMMMd
+    /// Numeric short date interval (`yMd`, e.g. `"12/26/2026\u{2009}–\u{2009}12/28/2026"`).
+    YMd
+    /// Year and full month interval (`yMMMM`, e.g. `"January\u{2009}–\u{2009}March 2026"`).
+    YMMMM
+    /// Abbreviated month and day interval (`MMMd`, e.g. `"Dec 26\u{2009}–\u{2009}28"`).
+    MMMd
+    /// Short clock time interval honoring `-u-hc-*` (`hm`/`Hm`, e.g. `"9:00\u{2009}–\u{2009}11:30\u{202F}AM"`).
+    TimeShort
+}
+
+/// Greatest differing calendar field selecting a CLDR `intervalFormats` pattern.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DateDiffField {
+    /// Start and end differ in calendar year.
+    Year
+    /// Start and end differ in calendar month (same year).
+    Month
+    /// Start and end differ in day of month (same year and month).
+    Day
+    /// Start and end differ in AM/PM day period.
+    DayPeriod
+    /// Start and end differ in clock hour (same day period).
+    Hour
+    /// Start and end differ in clock minute (same hour).
+    Minute
+    /// Generic interval fallback pattern (`intervalFormatFallback`).
+    Fallback
+}
+
+priv fn interval_kind_and_sub(locale: Locale, skeleton: DateRangeSkeleton, diff: DateDiffField) -> (u8, u8) {
+    if diff == .Fallback { return (7u8, 0u8) }
+    match skeleton {
+        .YMMMd => (1u8, match diff { .Year => 0u8, .Month => 1u8, _ => 2u8 })
+        .YMd => (2u8, match diff { .Year => 0u8, .Month => 1u8, _ => 2u8 })
+        .YMMMM => (3u8, match diff { .Year => 0u8, _ => 1u8 })
+        .MMMd => (4u8, match diff { .Month | .Year => 0u8, _ => 1u8 })
+        .TimeShort => {
+            let hc = effective_hour_cycle(locale)
+            if hc == .H11 || hc == .H12 {
+                (6u8, match diff { .DayPeriod => 0u8, .Hour => 1u8, _ => 2u8 })
+            } else {
+                (5u8, match diff { .Hour | .DayPeriod => 0u8, _ => 1u8 })
+            }
+        }
+    }
+}
+
+priv fn date_range_diff(start: std.time.Date, end: std.time.Date, skeleton: DateRangeSkeleton) -> Option<DateDiffField> {
+    match skeleton {
+        .YMMMM => {
+            if start.year != end.year { .Some(.Year) }
+            else if start.month != end.month { .Some(.Month) }
+            else { .None }
+        }
+        .MMMd => {
+            if start.year != end.year { .Some(.Year) }
+            else if start.month != end.month { .Some(.Month) }
+            else if start.day != end.day { .Some(.Day) }
+            else { .None }
+        }
+        .TimeShort => .None
+        _ => {
+            if start.year != end.year { .Some(.Year) }
+            else if start.month != end.month { .Some(.Month) }
+            else if start.day != end.day { .Some(.Day) }
+            else { .None }
+        }
+    }
+}
+
+priv fn date_range_single_skeleton(skeleton: DateRangeSkeleton) -> DateSkeleton {
+    match skeleton {
+        .YMMMd => .YMMMd
+        .YMd => .YMd
+        .YMMMM => .YMMMM
+        .MMMd => .MMMd
+        .TimeShort => .Jm
+    }
+}
+
+priv fn time_range_diff(locale: Locale, start: std.time.TimeOfDay, end: std.time.TimeOfDay) -> Option<DateDiffField> {
+    if start.hour == end.hour && start.minute == end.minute { return .None }
+    let hc = effective_hour_cycle(locale)
+    if (hc == .H11 || hc == .H12) && ((start.hour >= 12u8) != (end.hour >= 12u8)) {
+        return .Some(.DayPeriod)
+    }
+    if start.hour != end.hour { return .Some(.Hour) }
+    .Some(.Minute)
+}
+
+/// Zero-allocation buffer writer for a CLDR date range (`start..end`) with identical-endpoint collapsing.
+pub fn format_date_range_into(
+    locale: Locale,
+    start: std.time.Date,
+    end: std.time.Date,
+    skeleton: DateRangeSkeleton,
+    mut out: std.bytes.Bytes,
+) {
+    let .Some(diff) = date_range_diff(start, end, skeleton) else {
+        format_date_skeleton_into(locale, start, date_range_single_skeleton(skeleton), mut out)
+        return
+    }
+    let eff_skeleton = if skeleton == .MMMd && diff == .Year { DateRangeSkeleton.YMMMd } else { skeleton }
+    let (kind, sub) = interval_kind_and_sub(locale, eff_skeleton, diff)
+    let (off, len) = cldr_interval_span(locale, kind, sub)
+    let ztime = std.time.TimeOfDay { hour: 0u8, minute: 0u8, second: 0u8, nano: 0u32 }
+    let s_dt = std.time.DateTime { date: start, time: ztime }
+    let e_dt = std.time.DateTime { date: end, time: ztime }
+    render_ldml_pattern_baked_into(locale, s_dt, e_dt, true, CLDR_SKEL_IV_STRS[off..(off + len)], mut out)
+}
+
+/// Formats a localized CLDR date range (`"Dec 26\u{2009}–\u{2009}28, 2026"`, `"Dec 28, 2026\u{2009}–\u{2009}Jan 3, 2027"`),
+/// collapsing identical endpoints automatically.
+pub fn format_date_range(
+    locale: Locale,
+    start: std.time.Date,
+    end: std.time.Date,
+    skeleton: DateRangeSkeleton,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    format_date_range_into(locale, start, end, skeleton, mut out)
+    (try out.into_str()).ok() ?? ""
+}
+
+/// Buffer writer for a localized CLDR date range routed through `service DataProvider`.
+pub fn format_date_range_with_provider_into(
+    locale: Locale,
+    start: std.time.Date,
+    end: std.time.Date,
+    skeleton: DateRangeSkeleton,
+    mut out: std.bytes.Bytes,
+) needs { DataProvider } {
+    let .Some(diff) = date_range_diff(start, end, skeleton) else {
+        format_date_skeleton_with_provider_into(locale, start, date_range_single_skeleton(skeleton), mut out)
+        return
+    }
+    let eff_skeleton = if skeleton == .MMMd && diff == .Year { DateRangeSkeleton.YMMMd } else { skeleton }
+    let pat = DataProvider.date_interval_pattern(locale, eff_skeleton, diff)
+    let pb: [u8] = pat
+    let ztime = std.time.TimeOfDay { hour: 0u8, minute: 0u8, second: 0u8, nano: 0u32 }
+    let s_dt = std.time.DateTime { date: start, time: ztime }
+    let e_dt = std.time.DateTime { date: end, time: ztime }
+    render_ldml_pattern_provider_into(locale, s_dt, e_dt, true, pb, mut out)
+}
+
+/// Formats a localized CLDR date range routed through `service DataProvider`.
+pub fn format_date_range_with_provider(
+    locale: Locale,
+    start: std.time.Date,
+    end: std.time.Date,
+    skeleton: DateRangeSkeleton,
+) -> str needs { DataProvider } {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    format_date_range_with_provider_into(locale, start, end, skeleton, mut out)
+    (try out.into_str()).ok() ?? ""
+}
+
+/// Zero-allocation buffer writer for a localized CLDR time interval (`"9:00\u{2009}–\u{2009}11:30\u{202F}AM"`),
+/// honoring `-u-hc-*` and collapsing identical hour/minute endpoints.
+pub fn format_time_range_into(
+    locale: Locale,
+    start: std.time.TimeOfDay,
+    end: std.time.TimeOfDay,
+    mut out: std.bytes.Bytes,
+) {
+    let d0 = std.time.Date { year: 2026i32, month: 1u8, day: 1u8 }
+    let s_dt = std.time.DateTime { date: d0, time: start }
+    let .Some(diff) = time_range_diff(locale, start, end) else {
+        format_datetime_skeleton_into(locale, s_dt, .Jm, mut out)
+        return
+    }
+    let e_dt = std.time.DateTime { date: d0, time: end }
+    let (kind, sub) = interval_kind_and_sub(locale, .TimeShort, diff)
+    let (off, len) = cldr_interval_span(locale, kind, sub)
+    render_ldml_pattern_baked_into(locale, s_dt, e_dt, true, CLDR_SKEL_IV_STRS[off..(off + len)], mut out)
+}
+
+/// Formats a localized CLDR time interval (`"9:00\u{2009}–\u{2009}11:30\u{202F}AM"`, `"09:00–11:30 Uhr"`),
+/// honoring `-u-hc-*` and collapsing identical endpoints.
+pub fn format_time_range(locale: Locale, start: std.time.TimeOfDay, end: std.time.TimeOfDay) -> str {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    format_time_range_into(locale, start, end, mut out)
+    (try out.into_str()).ok() ?? ""
+}
+
+/// Buffer writer for a localized CLDR time interval routed through `service DataProvider`.
+pub fn format_time_range_with_provider_into(
+    locale: Locale,
+    start: std.time.TimeOfDay,
+    end: std.time.TimeOfDay,
+    mut out: std.bytes.Bytes,
+) needs { DataProvider } {
+    let d0 = std.time.Date { year: 2026i32, month: 1u8, day: 1u8 }
+    let s_dt = std.time.DateTime { date: d0, time: start }
+    let .Some(diff) = time_range_diff(locale, start, end) else {
+        format_datetime_skeleton_with_provider_into(locale, s_dt, .Jm, mut out)
+        return
+    }
+    let e_dt = std.time.DateTime { date: d0, time: end }
+    let pat = DataProvider.date_interval_pattern(locale, .TimeShort, diff)
+    let pb: [u8] = pat
+    render_ldml_pattern_provider_into(locale, s_dt, e_dt, true, pb, mut out)
+}
+
+/// Formats a localized CLDR time interval routed through `service DataProvider`.
+pub fn format_time_range_with_provider(
+    locale: Locale,
+    start: std.time.TimeOfDay,
+    end: std.time.TimeOfDay,
+) -> str needs { DataProvider } {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    format_time_range_with_provider_into(locale, start, end, mut out)
+    (try out.into_str()).ok() ?? ""
+}

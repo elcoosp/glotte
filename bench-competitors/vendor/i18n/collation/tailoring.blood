@@ -1,0 +1,152 @@
+/// CLDR 48.2 collation tailoring profile metadata (`CollationTailoring`),
+/// compact locale/`-u-co-*` resolver, and collision-free script primary reordering.
+namespace i18n
+
+priv const TAILOR_DE_PHONEBK: u8 = 1u8
+priv const TAILOR_ES_TRAD: u8 = 4u8
+priv const TAILOR_CS: u8 = 6u8
+priv const TAILOR_TR: u8 = 7u8
+priv const TAILOR_DA_NO: u8 = 8u8
+priv const TAILOR_SK: u8 = 10u8
+priv const TAILOR_LT: u8 = 11u8
+priv const TAILOR_ZH_PINYIN: u8 = 13u8
+priv const TAILOR_ZH_STROKE: u8 = 14u8
+
+priv const REORDER_NONE: u8 = 0u8
+priv const REORDER_CYRL: u8 = 1u8
+priv const REORDER_GREK: u8 = 2u8
+priv const REORDER_HEBR: u8 = 3u8
+priv const REORDER_JA: u8 = 4u8
+priv const REORDER_HANI: u8 = 5u8
+
+priv const CO_PHONEBK: u64 = 0x70686F6E65626B00u64
+priv const CO_SEARCH: u64 = 0x7365617263680000u64
+priv const CO_TRAD: u64 = 0x7472616400000000u64
+priv const CO_STANDARD: u64 = 0x7374616E64617264u64
+priv const CO_PINYIN: u64 = 0x70696E79696E0000u64
+priv const CO_STROKE: u64 = 0x7374726F6B650000u64
+
+/// Compact 4-byte records `(b0, b1, tid_or_flags, reorder)` for default 2-letter CLDR collation locales.
+/// Byte 2 high bit `0x80` marks `default_case_first = Upper` (`da`).
+priv const BAKED_TAILOR_LANG2: [u8; 72] = [
+    97u8, 122u8, 7u8, 0u8,    // az -> tr
+    99u8, 115u8, 6u8, 0u8,    // cs
+    100u8, 97u8, 136u8, 0u8,  // da -> da_no + CaseFirst.Upper
+    101u8, 108u8, 0u8, 2u8,   // el -> REORDER_GREK
+    101u8, 115u8, 3u8, 0u8,   // es
+    102u8, 105u8, 9u8, 0u8,   // fi
+    104u8, 101u8, 0u8, 3u8,   // he -> REORDER_HEBR
+    106u8, 97u8, 0u8, 4u8,    // ja -> REORDER_JA
+    108u8, 116u8, 11u8, 0u8,  // lt
+    110u8, 98u8, 8u8, 0u8,    // nb
+    110u8, 110u8, 8u8, 0u8,   // nn
+    110u8, 111u8, 8u8, 0u8,   // no
+    112u8, 108u8, 5u8, 0u8,   // pl
+    114u8, 111u8, 12u8, 0u8,  // ro
+    114u8, 117u8, 0u8, 1u8,   // ru -> REORDER_CYRL
+    115u8, 107u8, 10u8, 0u8,  // sk
+    115u8, 118u8, 2u8, 0u8,   // sv
+    116u8, 114u8, 7u8, 0u8,   // tr
+]
+
+/// Resolved CLDR 48.2 collation tailoring profile supplied by `DataProvider`.
+@derive(Copy, Eq, Show)
+pub struct CollationTailoring {
+    /// Tailoring table ID (`0` = CLDR root, `1..=12` = Latin/European tables, `13` = zh pinyin, `14` = zh stroke).
+    pub id: u8 = 0u8
+    /// Whether secondary (accent) weights compare right-to-left (e.g. `fr-CA` / `-u-kb`).
+    pub backwards_secondary: bool = false
+    /// Locale default case-first order (e.g. Danish `da` defaults to `CaseFirst.Upper`).
+    pub default_case_first: CaseFirst = .Off
+    /// Script reorder mode (`0` = root, `1` = Cyrl, `2` = Grek, `3` = Hebr, `4` = Ja, `5` = Hani).
+    pub reorder: u8 = 0u8
+}
+
+/// Returns the CLDR root (untailored) `CollationTailoring`.
+pub fn CollationTailoring.root() -> CollationTailoring {
+    CollationTailoring {}
+}
+
+/// Resolves the baked CLDR 48.2 `CollationTailoring` for `locale` (honoring `-u-co-*`).
+/// Touches zero bytes of `data/cldr_collation.blood` so `DataProvider.Baked` remains WASM-lean.
+priv fn baked_collation_tailoring(locale: Locale) -> CollationTailoring {
+    let lang = locale.language.raw
+    if (lang & 0x0000FFFFFFFFFFFFu64) != 0u64 { return CollationTailoring.root() }
+    let b0 = ((lang >> 56u64) & 0xFFu64).to_u8()
+    let b1 = ((lang >> 48u64) & 0xFFu64).to_u8()
+    let co = locale.extensions.collation_raw.raw
+    let id = 0u8
+    let bwd = false
+    let cf = CaseFirst.Off
+    let ro = 0u8
+
+    if b0 == 100u8 && b1 == 101u8 {
+        if co == CO_PHONEBK || co == CO_SEARCH { id = TAILOR_DE_PHONEBK }
+    } else if b0 == 102u8 && b1 == 114u8 {
+        if locale.r#region is .Some(r) { bwd = r.raw == 0x43410000u32 }
+    } else if b0 == 122u8 && b1 == 104u8 {
+        ro = REORDER_HANI
+        if co == CO_STROKE { id = TAILOR_ZH_STROKE }
+        else if co == CO_PINYIN { id = TAILOR_ZH_PINYIN }
+        else if co != CO_STANDARD {
+            let hant = locale.script == .Some(SCR_HANT)
+                || (if locale.r#region is .Some(r) { r.raw == 0x54570000u32 || r.raw == 0x484B0000u32 || r.raw == 0x4D4F0000u32 } else { false })
+            id = if hant { TAILOR_ZH_STROKE } else { TAILOR_ZH_PINYIN }
+        }
+    } else if b0 == 101u8 && b1 == 115u8 && co == CO_TRAD {
+        id = TAILOR_ES_TRAD
+    } else {
+        let i = 0u64
+        while i < 72u64 {
+            if BAKED_TAILOR_LANG2[i] == b0 && BAKED_TAILOR_LANG2[i + 1u64] == b1 {
+                let tf = BAKED_TAILOR_LANG2[i + 2u64]
+                id = tf & 0x7Fu8
+                if (tf & 0x80u8) != 0u8 { cf = .Upper }
+                ro = BAKED_TAILOR_LANG2[i + 3u64]
+                break
+            }
+            i = i + 4u64
+        }
+    }
+    CollationTailoring { id, backwards_secondary: bwd, default_case_first: cf, reorder: ro }
+}
+
+/// Returns `true` when `tailoring` leaves relative ASCII ordering identical to CLDR root
+/// (no ASCII single-char or digraph tailoring overrides like `cs`/`es-trad`/`tr`/`da`/`lt`).
+priv fn tailoring_ascii_safe(tid: u8) -> bool {
+    tid != TAILOR_ES_TRAD && tid != TAILOR_CS && tid != TAILOR_TR
+        && tid != TAILOR_DA_NO && tid != TAILOR_SK && tid != TAILOR_LT
+}
+
+/// Applies collision-free cyclic primary-weight rotation for CLDR `[reorder <Script>]`.
+priv fn reorder_primary(reorder: u8, p: u16) -> u16 {
+    if reorder == REORDER_NONE || p < 0x23ECu16 {
+        return p
+    }
+    if reorder == REORDER_CYRL {
+        if p >= 0x27F6u16 && p <= 0x29BFu16 { return p - 0x040Au16 }
+        if p <= 0x27F5u16 { return p + 0x01CAu16 }
+        return p
+    }
+    if reorder == REORDER_GREK {
+        if p >= 0x2770u16 && p <= 0x27F5u16 { return p - 0x0384u16 }
+        if p <= 0x276Fu16 { return p + 0x0086u16 }
+        return p
+    }
+    if reorder == REORDER_HEBR {
+        if p >= 0x2A8Fu16 && p <= 0x2AABu16 { return p - 0x06A3u16 }
+        if p <= 0x2A8Eu16 { return p + 0x001Du16 }
+        return p
+    }
+    if reorder == REORDER_JA {
+        if p >= 0x48D0u16 && p <= 0x493Fu16 { return p - 0x2160u16 }
+        if p >= 0x2770u16 && p <= 0x48CFu16 { return p + 0x0070u16 }
+        return p
+    }
+    if reorder == REORDER_HANI {
+        if p >= 0xFB40u16 && p <= 0xFBBFu16 { return p - 0xD754u16 }
+        if p <= 0xFB3Fu16 { return p + 0x0080u16 }
+        return p
+    }
+    p
+}

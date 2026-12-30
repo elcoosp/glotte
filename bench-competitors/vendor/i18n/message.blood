@@ -5,18 +5,50 @@
 namespace i18n
 
 /// A typed interpolation argument passed to `format_message` / `format_message_html`.
-@derive(Eq, Show)
+@derive(Eq)
 pub enum MessageArg {
+    /// UTF-8 string value (HTML-escaped when rendering to `html.Html`).
     Text(str)
+    /// Signed 64-bit integer value.
     Int(i64)
+    /// Unsigned 64-bit integer value.
     UInt(u64)
+    /// Exact 96-bit base-10 decimal value (`decimal.Decimal`).
     Decimal(decimal.Decimal)
+    /// Civil calendar date (`std.time.Date`) for `:date` / `:datetime`.
+    Date(std.time.Date)
+    /// Civil wall-clock time (`std.time.TimeOfDay`) for `:time` / `:datetime`.
+    Time(std.time.TimeOfDay)
+    /// Civil date and time (`std.time.DateTime`) for `:datetime` / `:date` / `:time`.
+    DateTime(std.time.DateTime)
+    /// Sequence of strings for MF2 `:list` formatting.
+    List(Vec<str>)
+    /// Exact numeric magnitude paired with a CLDR unit identifier for MF2 `:unit` formatting.
+    Unit { value: decimal.Decimal, unit: str }
+}
+
+impl std.Show for MessageArg {
+    fn show(x: MessageArg, mut s: str) {
+        match x {
+            .Text(v) => s.push("Text(\"$v\")")
+            .Int(v) => s.push("Int($v)")
+            .UInt(v) => s.push("UInt($v)")
+            .Decimal(d) => s.push("Decimal(${d.to_str()})")
+            .Date(d) => s.push("Date(${std.time.format_date(d)})")
+            .Time(t) => s.push("Time(${std.time.format_time(t)})")
+            .DateTime(dt) => s.push("DateTime(${std.time.format_date(dt.date)}T${std.time.format_time(dt.time)})")
+            .List(items) => s.push("List([${std.text.join(items, ", ")}])")
+            .Unit { value, unit } => s.push("Unit(${value.to_str()} $unit)")
+        }
+    }
 }
 
 /// Named argument binding for message formatting.
 @derive(Eq, Show)
 pub struct ArgEntry {
+    /// Placeholder or MF2 variable identifier (without leading `$`).
     pub name: str
+    /// Typed argument value bound to `name`.
     pub value: MessageArg
 }
 
@@ -31,6 +63,31 @@ pub fn arg_u64(name: str, value: u64) -> ArgEntry { ArgEntry { name: name.clone(
 
 /// Creates an exact `decimal.Decimal` `ArgEntry`.
 pub fn arg_decimal(name: str, value: decimal.Decimal) -> ArgEntry { ArgEntry { name: name.clone(), value: .Decimal(value) } }
+
+/// Creates a civil `std.time.Date` `ArgEntry`.
+pub fn arg_date(name: str, value: std.time.Date) -> ArgEntry { ArgEntry { name: name.clone(), value: .Date(value) } }
+
+/// Creates a civil `std.time.TimeOfDay` `ArgEntry`.
+pub fn arg_time(name: str, value: std.time.TimeOfDay) -> ArgEntry { ArgEntry { name: name.clone(), value: .Time(value) } }
+
+/// Creates a civil `std.time.DateTime` `ArgEntry`.
+pub fn arg_datetime(name: str, value: std.time.DateTime) -> ArgEntry { ArgEntry { name: name.clone(), value: .DateTime(value) } }
+
+/// Creates a list `ArgEntry` for MF2 `:list` formatting.
+pub fn arg_list(name: str, values: [str]) -> ArgEntry {
+    let items: Vec<str> = Vec.with_capacity<str>(values.len())
+    let i = 0u64
+    while i < values.len() {
+        items.push(values[i].clone())
+        i = i + 1u64
+    }
+    ArgEntry { name: name.clone(), value: .List(move items) }
+}
+
+/// Creates a measurement unit `ArgEntry` for MF2 `:unit` formatting.
+pub fn arg_unit(name: str, value: decimal.Decimal, unit: str) -> ArgEntry {
+    ArgEntry { name: name.clone(), value: .Unit { value, unit: unit.clone() } }
+}
 
 /// Formats `template` for `locale` with `args` into plain text.
 /// Auto-dispatches to Unicode MessageFormat 2.0 when `template` uses `.input`, `.local`,
@@ -101,7 +158,7 @@ pub fn extract_placeholders(template: str) -> Vec<str> fails { Error } {
     let out = std.bytes.Bytes.new()
     let names: Vec<str> = []
     let specs: Vec<PluralSpec> = []
-    let fallback_loc = Locale { language: "en", script: .None, r#region: .None, variants: [] }
+    let fallback_loc = Locale { language: LANG_EN }
     let empty_args: Vec<ArgEntry> = []
     let _ = render_span(fallback_loc, template, raw, 0u64, raw.len(), empty_args.view_of(), .None, 0u64, false, false, mut out, mut names, mut specs)?
     names.sort()
@@ -118,7 +175,7 @@ priv fn extract_plural_specs(template: str) -> Vec<PluralSpec> fails { Error } {
     let out = std.bytes.Bytes.new()
     let names: Vec<str> = []
     let specs: Vec<PluralSpec> = []
-    let fallback_loc = Locale { language: "en", script: .None, r#region: .None, variants: [] }
+    let fallback_loc = Locale { language: LANG_EN }
     let empty_args: Vec<ArgEntry> = []
     let _ = render_span(fallback_loc, template, raw, 0u64, raw.len(), empty_args.view_of(), .None, 0u64, false, false, mut out, mut names, mut specs)?
     specs
@@ -418,66 +475,6 @@ priv fn select_branch(
     other_idx
 }
 
-priv fn format_arg_or(locale: Locale, var_name: str, args: [ArgEntry], fallback: str) -> str {
-    match lookup_arg(var_name, args) {
-        .Some(.Text(s)) => s.clone()
-        .Some(.Int(v)) => format_i64(locale, v)
-        .Some(.UInt(v)) => format_u64(locale, v)
-        .Some(.Decimal(d)) => format_decimal(locale, d, NumberOptions.default())
-        .None => fallback.clone()
-    }
-}
-
-priv fn lookup_arg(name: str, args: [ArgEntry]) -> Option<MessageArg> {
-    let i = 0u64
-    while i < args.len() {
-        if args[i].name == name { return .Some(args[i].value.clone()) }
-        i = i + 1u64
-    }
-    .None
-}
-
-priv fn is_valid_plural_selector(sel: str) -> bool {
-    if sel.starts_with("=") {
-        let parsed: Option<decimal.Decimal> = try decimal.Decimal.parse(sel[1u64..sel.len()].clone())
-        return parsed.is_some()
-    }
-    match sel { "zero" | "one" | "two" | "few" | "many" | "other" => true, _ => false }
-}
-
-priv fn has_duplicate_selector(branches: [BranchSpan], cand: str, numeric_exact: bool) -> bool {
-    let cand_dec: Option<decimal.Decimal> = if numeric_exact && cand.starts_with("=") {
-        let p: Option<decimal.Decimal> = try decimal.Decimal.parse(cand[1u64..cand.len()].clone())
-        p
-    } else {
-        .None
-    }
-    let i = 0u64
-    while i < branches.len() {
-        let existing = branches[i].selector
-        if existing == cand { return true }
-        if cand_dec is .Some(cd) && existing.starts_with("=") {
-            let ex_p: Option<decimal.Decimal> = try decimal.Decimal.parse(existing[1u64..existing.len()].clone())
-            if ex_p == .Some(cd) { return true }
-        }
-        i = i + 1u64
-    }
-    false
-}
-
-priv fn emit_text(s: str, escape_html: bool, mut out: std.bytes.Bytes) {
-    if escape_html { html.escape_text_into(s, mut out) } else { out.push_str(s) }
-}
-
-priv fn emit_ascii_byte(b: u8, escape_html: bool, mut out: std.bytes.Bytes) {
-    if escape_html {
-        let tmp = [b]
-        html.escape_text_into((try std.text.from_utf8_slice(tmp)).ok() ?? "", mut out)
-    } else {
-        out.push_byte(b)
-    }
-}
-
 priv fn is_ws(b: u8) -> bool { b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 }
 
 priv fn skip_ws(raw: [u8], from: u64, limit: u64) -> u64 {
@@ -488,12 +485,4 @@ priv fn skip_ws(raw: [u8], from: u64, limit: u64) -> u64 {
 
 priv fn is_ident_byte(b: u8, first: bool) -> bool {
     if first { is_ascii_alpha(b) || b == 95u8 } else { is_ascii_alnum(b) || b == 95u8 || b == 45u8 || b == 46u8 }
-}
-
-priv fn dedup_sorted_strings(sorted: Vec<str>) -> Vec<str> {
-    let out: Vec<str> = []
-    for cur in sorted {
-        if out.is_empty() || out[out.len() - 1u64] != cur { out.push(cur.clone()) }
-    }
-    out
 }

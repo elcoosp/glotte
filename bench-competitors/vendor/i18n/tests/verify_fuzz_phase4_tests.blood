@@ -1,0 +1,194 @@
+/// Phase 4 `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` zero-allocation guards
+/// and `@tag("fuzz")` VM tape fuzzers for `BlobProvider.from_bytes` (hostile & valid-checksum
+/// mutated `.bdat` packs) and numbering-system `parse_decimal` / `format_decimal` roundtrips.
+namespace i18n
+
+// ---------------------------------------------------------------------------
+// Phase 4 Zero-Allocation `@budget` Guards
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_phase4_plurals_and_numbers(
+    ar_sa: Locale,
+    fa_ir: Locale,
+    hi_deva: Locale,
+    bn_bd: Locale,
+    kw: Locale,
+    d: decimal.Decimal,
+    mut buf: std.bytes.Bytes,
+) -> u64 {
+    let total = 0u64
+    let c1 = plural_cardinal_i64(kw, 23i64)
+    let c2 = plural_ordinal_i64(ar_sa, 5i64)
+    let c3 = plural_range(ar_sa, c1, c2)
+    if c3 == .Few { total = total + 1u64 }
+
+    let opts = NumberOptions.fixed(2u8)
+    buf.clear()
+    format_decimal_into(ar_sa, d, opts, mut buf)
+    total = total + buf.len()
+
+    buf.clear()
+    format_decimal_into(fa_ir, d, opts, mut buf)
+    total = total + buf.len()
+
+    buf.clear()
+    format_decimal_into(hi_deva, d, opts, mut buf)
+    total = total + buf.len()
+
+    buf.clear()
+    format_decimal_into(bn_bd, d, opts, mut buf)
+    total = total + buf.len()
+
+    buf.clear()
+    format_compact_decimal_into(ar_sa, d, mut buf)
+    total = total + buf.len()
+
+    if (try parse_decimal(ar_sa, "١٬٢٣٤٫٥٦")).is_ok() { total = total + 1u64 }
+    if (try parse_decimal(fa_ir, "−۱٬۲۳۴٫۵۶")).is_ok() { total = total + 1u64 }
+    if (try parse_decimal(hi_deva, "१२,३४,५६७.८९")).is_ok() { total = total + 1u64 }
+    if (try parse_decimal(bn_bd, "১২,৩৪,৫৬৭.৮৯")).is_ok() { total = total + 1u64 }
+    total
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_blob_fixed_lookups(blob: BlobProvider, chr: Locale, haw: Locale) -> u64 {
+    let total = 0u64
+    provide { DataProvider.Blob(blob) } {
+        let pair = DataProvider.likely_subtags(chr.language, .None, .None)
+        if pair.0.is_some() { total = total + 1u64 }
+        if DataProvider.plural_cardinal(haw, PluralOperands.from_i64(1i64)) == .Other {
+            total = total + 1u64
+        }
+        if DataProvider.default_currency(haw) == .USD {
+            total = total + 1u64
+        }
+    }
+    total
+}
+
+test "Phase 4 CLDR v48 plurals, numbering systems, parse_decimal, and BlobProvider fixed lookups run with zero heap allocs" {
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    let ar_sa = Locale.parse("ar-SA")?
+    let fa_ir = Locale.parse("fa-IR")?
+    let hi_deva = Locale.parse("hi-IN-u-nu-deva")?
+    let bn_bd = Locale.parse("bn-BD")?
+    let kw = Locale.parse("kw")?
+    let d = decimal.Decimal.parse("-123456.78")?
+    assert budget_phase4_plurals_and_numbers(ar_sa, fa_ir, hi_deva, bn_bd, kw, d, mut buf) > 0u64
+
+    let raw = make_test_bdat_pack()
+    let blob = BlobProvider.from_bytes(move raw)?
+    assert budget_blob_fixed_lookups(blob, Locale.parse("chr")?, Locale.parse("haw")?) == 3u64
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4 Coverage-Guided VM Fuzz Targets (`@tag("fuzz")`)
+// ---------------------------------------------------------------------------
+
+@tag("fuzz")
+test "fuzz BlobProvider.from_bytes and DataProvider.Blob never trap on hostile or forged BDAT packs" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let mode = t.pick(3u64)
+    let raw = if mode == 0u64 {
+        // Completely arbitrary byte buffer (0..384 bytes).
+        let n = t.uint_span(0u64, 384u64)
+        let b = std.bytes.Bytes.with_capacity(n)
+        let i = 0u64
+        while i < n {
+            b.push_byte(t.uint_span(0u64, 255u64).to_u8())
+            i = i + 1u64
+        }
+        b
+    } else {
+        // Start from a valid BDAT pack and mutate bytes; in mode == 2, re-forge valid FNV-1a checksum!
+        let b = make_test_bdat_pack()
+        let edits = t.uint_span(1u64, 6u64)
+        let ei = 0u64
+        while ei < edits {
+            let pos = t.uint_span(0u64, b.len() - 1u64)
+            let val = t.uint_span(0u64, 255u64).to_u8()
+            b.set(pos, val)
+            ei = ei + 1u64
+        }
+        if mode == 2u64 && b.len() >= 256u64 {
+            let sl = b.view_of()
+            let h = blob_fnv1a_64(sl[24u64..sl.len()])
+            b.put_u64_le(16u64, h)
+        }
+        b
+    }
+
+    match (try BlobProvider.from_bytes(move raw)) {
+        .Ok(blob) => {
+            assert blob.len_bytes() >= 256u64
+            let en = fuzz_loc("en-US")
+            let haw = fuzz_loc("haw")
+            let chr = fuzz_loc("chr")
+            let _ = blob.cldr_version()
+            let _ = blob.len_bytes()
+            provide { DataProvider.Blob(blob) } {
+                let _ = DataProvider.likely_subtags(chr.language, .None, .None)
+                let _ = DataProvider.plural_cardinal(haw, PluralOperands.from_i64(t.int_span(-10i64, 200i64)))
+                let _ = DataProvider.plural_ordinal(haw, PluralOperands.from_i64(t.int_span(0i64, 50i64)))
+                let _ = DataProvider.plural_range(haw, .One, .Other)
+                let _ = DataProvider.number_symbols(haw)
+                let _ = DataProvider.format_compact(haw, t.int_span(-100_000i64, 100_000i64))
+                let _ = DataProvider.currency_meta(.USD)
+                let _ = DataProvider.default_currency(haw)
+                let _ = DataProvider.month_name(haw, 1u8, false, .Format)
+                let _ = DataProvider.weekday_name(haw, .Mon, false, .Standalone)
+                let _ = DataProvider.quarter_name(haw, .Q1, true, .Standalone)
+                let _ = DataProvider.era_name(haw, .Ce, true)
+                let _ = DataProvider.day_period_name(haw, .Am)
+                let _ = DataProvider.language_name(en, haw)
+                let _ = DataProvider.script_name(en, "Cher")
+                let _ = DataProvider.region_name(haw, "NZ")
+                let _ = DataProvider.currency_name(haw, .NZD)
+            }
+        }
+        .Err(e) => {
+            assert (e is .InvalidDataBlob { .. }) || (e is .InputTooLong { .. })
+        }
+    }
+}
+
+@tag("fuzz")
+test "fuzz numbering-system parse_decimal and format_decimal roundtrip across latn, arab, arabext, deva, beng" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let loc_tags = [
+        "en-US", "de-DE", "fr-FR", "hi-IN", "hi-IN-u-nu-deva",
+        "ar", "ar-SA", "ar-SA-u-nu-latn", "ar-EG", "ar-MA",
+        "fa-IR", "fa-IR-u-nu-latn", "bn-BD", "bn-BD-u-nu-latn",
+        "sv-SE", "fi-FI", "nb-NO", "en-US-u-nu-arab", "de-DE-u-nu-arabext",
+    ]
+    let loc = fuzz_loc(loc_tags[t.pick(loc_tags.len())])
+
+    // 1. Exact roundtrip on random decimals across all 5 numbering systems & locale minus signs.
+    let mag = t.uint_span(0u64, 99_999_999_999u64)
+    let neg = t.pick(2u64) == 0u64 && mag > 0u64
+    let scale = t.uint_span(0u64, 4u64).to_u8()
+    let d = decimal.Decimal.from_parts(mag, 0u32, neg, scale)?
+    let opts = NumberOptions.fixed(scale)
+    let formatted = format_decimal(loc, d, opts)
+    let parsed = try parse_decimal(loc, formatted)
+    assert parsed == .Ok(d)
+
+    // 2. Hostile multi-script / malformed UTF-8 input must never trap.
+    let pieces = [
+        "0", "5", "9", "٠", "٣", "٩", "۰", "۴", "۹", "०", "५", "९", "০", "৭", "৯",
+        ".", ",", "٫", "٬", "-", "+", "−", " ", "\u{00A0}", "\u{202F}", "'", "x",
+    ]
+    let n_tok = t.uint_span(0u64, 14u64)
+    let b = std.text.Builder.with_capacity(48u64)
+    let i = 0u64
+    while i < n_tok {
+        b.push_str(pieces[t.pick(pieces.len())])
+        i = i + 1u64
+    }
+    let sample = b.finish()
+    let res = try parse_decimal(loc, sample)
+    if sample.len() > MAX_NUMBER_PARSE_LEN {
+        assert res == .Err(Error.InputTooLong { len: sample.len(), limit: MAX_NUMBER_PARSE_LEN })
+    }
+}

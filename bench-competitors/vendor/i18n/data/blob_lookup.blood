@@ -1,0 +1,315 @@
+/// Zero-copy BDAT v1 binary-search lookups for core sections 1..11 (plurals, likely subtags,
+/// currencies, number symbols, compact patterns with unified tier scaling, date symbols, and DisplayNames).
+namespace i18n
+
+priv fn blob_plural_entry(provider: BlobProvider, lang_raw: u64, qual_raw: u32) -> Option<(u8, u8, u8)> {
+    let (buf, count) = blob_sec_view(provider, 1u64)
+    if count == 0u64 { return .None }
+    let lo = 0u64; let hi = count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let off = mid * 16u64
+        let cl = read_u64_le(buf, off)
+        let cq = read_u32_le(buf, off + 8u64)
+        if cl == lang_raw && cq == qual_raw {
+            return .Some((buf[off + 12u64], buf[off + 13u64], buf[off + 14u64]))
+        }
+        if cl < lang_raw || (cl == lang_raw && cq < qual_raw) { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn blob_likely_exact(
+    provider: BlobProvider,
+    kl: u64,
+    ks: u32,
+    kr: u32,
+) -> Option<(u64, u32, u32)> {
+    let (buf, count) = blob_sec_view(provider, 2u64)
+    if count == 0u64 { return .None }
+    let lo = 0u64; let hi = count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let off = mid * 32u64
+        let cl = read_u64_le(buf, off)
+        let cs = read_u32_le(buf, off + 8u64)
+        let cr = read_u32_le(buf, off + 12u64)
+        if cl == kl && cs == ks && cr == kr {
+            return .Some((read_u64_le(buf, off + 16u64), read_u32_le(buf, off + 24u64), read_u32_le(buf, off + 28u64)))
+        }
+        let less = cl < kl || (cl == kl && (cs < ks || (cs == ks && cr < kr)))
+        if less { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn blob_likely_subtags(
+    provider: BlobProvider,
+    lang: Language,
+    script: Option<Script>,
+    reg: Option<Region>,
+) -> Option<(Option<Script>, Option<Region>)> {
+    if script.is_none() {
+        if reg is .Some(r) {
+            if blob_likely_exact(provider, lang.raw, 0u32, r.raw) is .Some(v) {
+                return .Some((.Some(Script { raw: v.1 }), .Some(r)))
+            }
+        }
+    }
+    if reg.is_none() {
+        if script is .Some(s) {
+            if blob_likely_exact(provider, lang.raw, s.raw, 0u32) is .Some(v) {
+                return .Some((.Some(s), .Some(Region { raw: v.2 })))
+            }
+        }
+    }
+    if blob_likely_exact(provider, lang.raw, 0u32, 0u32) is .Some(v) {
+        let out_s: Option<Script> = match script { .Some(s) => .Some(s), .None => .Some(Script { raw: v.1 }) }
+        let out_r: Option<Region> = match reg { .Some(r) => .Some(r), .None => .Some(Region { raw: v.2 }) }
+        return .Some((out_s, out_r))
+    }
+    .None
+}
+
+priv fn blob_currency_meta(provider: BlobProvider, code: CurrencyCode) -> Option<CurrencyMeta> {
+    let (buf, count) = blob_sec_view(provider, 3u64)
+    if count == 0u64 { return .None }
+    let iso = code.as_str()
+    let ib: [u8] = iso
+    if ib.len() != 3u64 { return .None }
+    let key: u32 = (ib[0u64].to_u32() << 24u32) | (ib[1u64].to_u32() << 16u32) | (ib[2u64].to_u32() << 8u32)
+    let lo = 0u64; let hi = count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let off = mid * 32u64
+        let cur = read_u32_le(buf, off)
+        if cur == key {
+            let minor = buf[off + 5u64]
+            let sym = blob_str(provider, read_u32_le(buf, off + 8u64).to_u64(), read_u16_le(buf, off + 12u64).to_u64()) ?? iso
+            let narrow = blob_str(provider, read_u32_le(buf, off + 16u64).to_u64(), read_u16_le(buf, off + 20u64).to_u64()) ?? sym
+            return .Some(CurrencyMeta { code, iso, minor_units: minor, symbol: sym, narrow_symbol: narrow })
+        }
+        if cur < key { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn blob_default_currency(provider: BlobProvider, reg: Region) -> Option<CurrencyCode> {
+    let (buf, count) = blob_sec_view(provider, 4u64)
+    if count == 0u64 { return .None }
+    let key = reg.raw
+    let lo = 0u64; let hi = count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let off = mid * 8u64
+        let cur = read_u32_le(buf, off)
+        if cur == key {
+            let idx = buf[off + 4u64]
+            if idx.to_u64() < CLDR_CURRENCY_COUNT { return .Some(currency_code_from_index(idx)) }
+            return .None
+        }
+        if cur < key { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn blob_num_sym_exact(
+    provider: BlobProvider,
+    lang_raw: u64,
+    qual_raw: u32,
+    ns_id: u8,
+) -> Option<NumberSymbols> {
+    let (buf, count) = blob_sec_view(provider, 5u64)
+    if count == 0u64 { return .None }
+    let lo = 0u64; let hi = count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let off = mid * 48u64
+        let cl = read_u64_le(buf, off)
+        let cq = read_u32_le(buf, off + 8u64)
+        let cn = buf[off + 12u64]
+        if cl == lang_raw && cq == qual_raw && cn == ns_id {
+            let pp: PercentPlacement = match buf[off + 14u64] { 1u8 => .SuffixSpaced, 2u8 => .Prefix, _ => .Suffix }
+            let grp = GroupingSpec { primary: buf[off + 15u64], secondary: buf[off + 16u64], min_digits: buf[off + 17u64] }
+            let dec = blob_str(provider, read_u32_le(buf, off + 20u64).to_u64(), read_u16_le(buf, off + 18u64).to_u64()) ?? "."
+            let gsep = blob_str(provider, read_u32_le(buf, off + 24u64).to_u64(), read_u16_le(buf, off + 28u64).to_u64()) ?? ","
+            let min_s = blob_str(provider, read_u32_le(buf, off + 32u64).to_u64(), read_u16_le(buf, off + 30u64).to_u64()) ?? "-"
+            let pct_s = blob_str(provider, read_u32_le(buf, off + 36u64).to_u64(), read_u16_le(buf, off + 40u64).to_u64()) ?? "%"
+            let psep = blob_str(provider, read_u32_le(buf, off + 44u64).to_u64(), read_u16_le(buf, off + 42u64).to_u64()) ?? ""
+            return .Some(NumberSymbols {
+                decimal_sep: dec, group_sep: gsep, minus_sign: min_s,
+                percent_sign: pct_s, percent_placement: pp, percent_sep: psep,
+                grouping: grp, numbering_system: numbering_system_from_id(ns_id),
+            })
+        }
+        let less = cl < lang_raw || (cl == lang_raw && (cq < qual_raw || (cq == qual_raw && cn < ns_id)))
+        if less { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn blob_compact_range(provider: BlobProvider, lang_raw: u64, qual_raw: u32) -> (u64, u64) {
+    let (buf, count) = blob_sec_view(provider, 6u64)
+    if count == 0u64 { return (0u64, 0u64) }
+    let lo = 0u64; let hi = count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let off = mid * 24u64
+        let cl = read_u64_le(buf, off)
+        let cq = read_u32_le(buf, off + 8u64)
+        if cl < lang_raw || (cl == lang_raw && cq < qual_raw) { lo = mid + 1u64 } else { hi = mid }
+    }
+    let start = lo
+    let end = start
+    while end < count {
+        let off = end * 24u64
+        if read_u64_le(buf, off) != lang_raw || read_u32_le(buf, off + 8u64) != qual_raw { break }
+        end = end + 1u64
+    }
+    (start, end)
+}
+
+priv fn blob_compact_range_for_locale(provider: BlobProvider, locale: Locale) -> (u64, u64) {
+    if locale.r#region is .Some(r) {
+        let p = blob_compact_range(provider, locale.language.raw, r.raw)
+        if p.0 < p.1 { return p }
+    }
+    if locale.script is .Some(s) {
+        let p = blob_compact_range(provider, locale.language.raw, s.raw)
+        if p.0 < p.1 { return p }
+    } else if effective_script_subtag(locale) is .Some(es) {
+        let p = blob_compact_range(provider, locale.language.raw, es.raw)
+        if p.0 < p.1 { return p }
+    }
+    blob_compact_range(provider, locale.language.raw, 0u32)
+}
+
+priv fn blob_compact_exps_and_suffix(
+    provider: BlobProvider,
+    locale: Locale,
+    value: decimal.Decimal,
+) -> Option<str> {
+    let (r_start, r_end) = blob_compact_range_for_locale(provider, locale)
+    if r_start >= r_end { return .None }
+
+    let (buf, _) = blob_sec_view(provider, 6u64)
+    let exps = [0u8; 8]
+    let tier_count = 0u64
+    let last_exp = 0u8
+    let ri = r_end
+    while ri > r_start && tier_count < 8u64 {
+        ri = ri - 1u64
+        let exp = buf[ri * 24u64 + 12u64]
+        if exp >= 3u8 && exp <= 12u8 && exp != last_exp {
+            exps[tier_count] = exp
+            tier_count = tier_count + 1u64
+            last_exp = exp
+        }
+    }
+    if tier_count == 0u64 { return .None }
+
+    let syms = blob_resolve_num_symbols(provider, locale) ?? number_symbols(locale)
+    let scaled_res = compact_scale_decimal(exps, tier_count, value)
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    let opts = NumberOptions { min_fraction_digits: 0u8, max_fraction_digits: scaled_res.max_dp, use_grouping: true, rounding: .HalfEven }
+    format_decimal_with_symbols_into(scaled_res.scaled, opts, syms, mut out)
+    if scaled_res.exp > 0u8 {
+        let ops = PluralOperands.from_decimal(scaled_res.scaled)
+        let cat = match blob_resolve_plural_ids(provider, locale) {
+            .Some(ids) => if ids.0 != 0xFFu8 { cldr_eval_cardinal_rule(ids.0, ops) } else { plural_cardinal(locale, ops) }
+            .None => plural_cardinal(locale, ops)
+        }
+        let want_cat = plural_category_index(cat).to_u8()
+        let suffix = ""
+        let fi = r_start
+        while fi < r_end {
+            let off = fi * 24u64
+            if buf[off + 12u64] == scaled_res.exp {
+                let pc = buf[off + 13u64]
+                let s_opt = blob_str(provider, read_u32_le(buf, off + 16u64).to_u64(), read_u16_le(buf, off + 14u64).to_u64())
+                if pc == want_cat || pc == 0xFFu8 { suffix = s_opt ?? ""; break }
+                if pc == 5u8 { suffix = s_opt ?? "" }
+            }
+            fi = fi + 1u64
+        }
+        out.push_str(suffix)
+    }
+    (try out.into_str()).ok()
+}
+
+priv fn blob_date_symbol_exact(
+    provider: BlobProvider,
+    lang_raw: u64,
+    qual_raw: u32,
+    kind: u8,
+    idx: u8,
+) -> Option<str> {
+    let (buf, count) = blob_sec_view(provider, 7u64)
+    if count == 0u64 { return .None }
+    let lo = 0u64; let hi = count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let off = mid * 24u64
+        let cl = read_u64_le(buf, off)
+        let cq = read_u32_le(buf, off + 8u64)
+        let ck = buf[off + 12u64]
+        let ci = buf[off + 13u64]
+        if cl == lang_raw && cq == qual_raw && ck == kind && ci == idx {
+            return blob_str(provider, read_u32_le(buf, off + 16u64).to_u64(), read_u16_le(buf, off + 14u64).to_u64())
+        }
+        let less = cl < lang_raw || (cl == lang_raw && (cq < qual_raw || (cq == qual_raw && (ck < kind || (ck == kind && ci < idx)))))
+        if less { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn blob_display_lang_exact(
+    provider: BlobProvider,
+    dl: u64,
+    dq: u32,
+    tl: u64,
+    ts: u32,
+) -> Option<str> {
+    let (buf, count) = blob_sec_view(provider, 8u64)
+    if count == 0u64 { return .None }
+    let lo = 0u64; let hi = count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let off = mid * 32u64
+        let cdl = read_u64_le(buf, off)
+        let cdq = read_u32_le(buf, off + 8u64)
+        let ctl = read_u64_le(buf, off + 12u64)
+        let cts = read_u32_le(buf, off + 20u64)
+        if cdl == dl && cdq == dq && ctl == tl && cts == ts {
+            return blob_str(provider, read_u32_le(buf, off + 24u64).to_u64(), read_u16_le(buf, off + 28u64).to_u64())
+        }
+        let less = cdl < dl || (cdl == dl && (cdq < dq || (cdq == dq && (ctl < tl || (ctl == tl && cts < ts)))))
+        if less { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn blob_display_u32_exact(
+    provider: BlobProvider,
+    sec_idx: u64,
+    dl: u64,
+    dq: u32,
+    key: u32,
+) -> Option<str> {
+    let (buf, count) = blob_sec_view(provider, sec_idx)
+    if count == 0u64 { return .None }
+    let lo = 0u64; let hi = count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let off = mid * 24u64
+        let cdl = read_u64_le(buf, off)
+        let cdq = read_u32_le(buf, off + 8u64)
+        let ck = read_u32_le(buf, off + 12u64)
+        if cdl == dl && cdq == dq && ck == key {
+            return blob_str(provider, read_u32_le(buf, off + 16u64).to_u64(), read_u16_le(buf, off + 20u64).to_u64())
+        }
+        let less = cdl < dl || (cdl == dl && (cdq < dq || (cdq == dq && ck < key)))
+        if less { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}

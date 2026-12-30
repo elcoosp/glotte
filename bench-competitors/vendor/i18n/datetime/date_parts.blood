@@ -1,0 +1,380 @@
+/// Structured date and time `format_to_parts` (`Intl.DateTimeFormat.formatToParts` parity)
+/// for `DateStyle`, `TimeStyle`, `DateTime`, and CLDR `DateSkeleton` formatting.
+namespace i18n
+
+/// Semantic token category for `DatePart`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DatePartKind {
+    /// Calendar year digits (e.g. `"2026"`).
+    Year
+    /// Numeric or localized month name (e.g. `"12"`, `"Dec"`, `"stycznia"`).
+    Month
+    /// Day of month digits (e.g. `"26"`).
+    Day
+    /// Localized weekday name (e.g. `"Saturday"`, `"Sa."`).
+    Weekday
+    /// Clock hour digits (e.g. `"3"`, `"15"`).
+    Hour
+    /// Clock minute digits (e.g. `"05"`, `"30"`).
+    Minute
+    /// Clock second digits (e.g. `"45"`).
+    Second
+    /// Localized AM/PM day period label (e.g. `"AM"`, `"PM"`, `"午前"`, `"م"`).
+    DayPeriod
+    /// Localized Gregorian era label (e.g. `"AD"`, `"BC"`).
+    Era
+    /// Localized calendar quarter label (e.g. `"Q4"`, `"4th quarter"`).
+    Quarter
+    /// Separators, punctuation, or literal glue text (e.g. `"/"`, `", "`, `":"`, `"\u{00A0}"`).
+    Literal
+}
+
+/// A single typed text segment emitted by date/time `*_to_parts` formatters.
+@derive(Eq, Show)
+pub struct DatePart {
+    /// Semantic token category.
+    pub kind: DatePartKind
+    /// Exact localized UTF-8 substring for this token.
+    pub value: str
+}
+
+/// Concatenates all `DatePart` segments into a single string (guaranteed identical to `format_*`).
+pub fn date_parts_to_str(parts: [DatePart]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for p in parts { out.push_str(p.value) }
+    (try out.into_str()).ok() ?? ""
+}
+
+priv fn push_date_part(mut parts: Vec<DatePart>, kind: DatePartKind, move value: str) {
+    if !value.is_empty() {
+        parts.push(DatePart { kind, value: move value })
+    }
+}
+
+priv fn year_to_str(year: i32) -> str {
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    push_year_into(mut b, year)
+    (try b.into_str()).ok() ?? ""
+}
+
+priv fn u8_pad_to_str(n: u8, pad: bool) -> str {
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    push_num_opt_pad_into(mut b, n, pad)
+    (try b.into_str()).ok() ?? ""
+}
+
+priv fn push_date_style_parts(
+    locale: Locale,
+    date: std.time.Date,
+    style: DateStyle,
+    move month_s: str,
+    move weekday_s: str,
+    mut parts: Vec<DatePart>,
+) {
+    let pat = date_pattern_for(locale)
+    if style == .Short {
+        match pat.order {
+            .Mdy => {
+                push_date_part(mut parts, .Month, u8_pad_to_str(date.month, pat.pad_short))
+                push_date_part(mut parts, .Literal, pat.short_sep.clone())
+                push_date_part(mut parts, .Day, u8_pad_to_str(date.day, pat.pad_short))
+                push_date_part(mut parts, .Literal, pat.short_sep.clone())
+                push_date_part(mut parts, .Year, year_to_str(date.year))
+            }
+            .Dmy => {
+                push_date_part(mut parts, .Day, u8_pad_to_str(date.day, pat.pad_short))
+                push_date_part(mut parts, .Literal, pat.short_sep.clone())
+                push_date_part(mut parts, .Month, u8_pad_to_str(date.month, pat.pad_short))
+                push_date_part(mut parts, .Literal, pat.short_sep.clone())
+                push_date_part(mut parts, .Year, year_to_str(date.year))
+            }
+            .Ymd => {
+                push_date_part(mut parts, .Year, year_to_str(date.year))
+                push_date_part(mut parts, .Literal, pat.short_sep.clone())
+                push_date_part(mut parts, .Month, u8_pad_to_str(date.month, pat.pad_short))
+                push_date_part(mut parts, .Literal, pat.short_sep.clone())
+                push_date_part(mut parts, .Day, u8_pad_to_str(date.day, pat.pad_short))
+                if pat.day_dot { push_date_part(mut parts, .Literal, ".") }
+            }
+        }
+        return
+    }
+    let short_month = style == .Medium
+    let with_weekday = style == .Full
+    if pat.cjk_style == 1u8 {
+        push_date_part(mut parts, .Year, year_to_str(date.year))
+        push_date_part(mut parts, .Literal, "年")
+        push_date_part(mut parts, .Month, u8_pad_to_str(date.month, false))
+        push_date_part(mut parts, .Literal, "月")
+        push_date_part(mut parts, .Day, u8_pad_to_str(date.day, false))
+        push_date_part(mut parts, .Literal, "日")
+        if with_weekday { push_date_part(mut parts, .Weekday, move weekday_s) }
+        return
+    }
+    if pat.cjk_style == 2u8 {
+        push_date_part(mut parts, .Year, year_to_str(date.year))
+        push_date_part(mut parts, .Literal, "년 ")
+        push_date_part(mut parts, .Month, u8_pad_to_str(date.month, false))
+        push_date_part(mut parts, .Literal, "월 ")
+        push_date_part(mut parts, .Day, u8_pad_to_str(date.day, false))
+        push_date_part(mut parts, .Literal, "일")
+        if with_weekday {
+            push_date_part(mut parts, .Literal, " ")
+            push_date_part(mut parts, .Weekday, move weekday_s)
+        }
+        return
+    }
+    if with_weekday {
+        push_date_part(mut parts, .Weekday, move weekday_s)
+        push_date_part(mut parts, .Literal, if locale.language == LANG_AR { "، " } else { ", " })
+    }
+    match pat.order {
+        .Mdy => {
+            push_date_part(mut parts, .Month, move month_s)
+            push_date_part(mut parts, .Literal, " ")
+            push_date_part(mut parts, .Day, u8_pad_to_str(date.day, false))
+            push_date_part(mut parts, .Literal, ", ")
+            push_date_part(mut parts, .Year, year_to_str(date.year))
+        }
+        _ => {
+            push_date_part(mut parts, .Day, u8_pad_to_str(date.day, false))
+            if pat.day_dot { push_date_part(mut parts, .Literal, ".") }
+            if (locale.language == LANG_ES || locale.language == LANG_PT) && !short_month {
+                push_date_part(mut parts, .Literal, " de ")
+                push_date_part(mut parts, .Month, move month_s)
+                push_date_part(mut parts, .Literal, " de ")
+            } else if locale.language == LANG_HE {
+                push_date_part(mut parts, .Literal, " ב")
+                push_date_part(mut parts, .Month, move month_s)
+                push_date_part(mut parts, .Literal, " ")
+            } else {
+                push_date_part(mut parts, .Literal, " ")
+                push_date_part(mut parts, .Month, move month_s)
+                push_date_part(mut parts, .Literal, " ")
+            }
+            push_date_part(mut parts, .Year, year_to_str(date.year))
+        }
+    }
+}
+
+priv fn push_time_style_parts(
+    locale: Locale,
+    time: std.time.TimeOfDay,
+    style: TimeStyle,
+    cycle: ClockCycle,
+    am_label: str,
+    pm_label: str,
+    time_sep: str,
+    mut parts: Vec<DatePart>,
+) {
+    let pat = date_pattern_for(locale)
+    let hc: HourCycle = match cycle {
+        .Auto => effective_hour_cycle(locale)
+        .Hour12 => .H12
+        .Hour24 => .H23
+    }
+    let hour24: u8 = time.hour
+    match hc {
+        .H11 | .H12 => {
+            let is_pm = hour24 >= 12u8
+            let h12 = hour24 % 12u8
+            let display_h = if hc == .H11 { h12 } else if h12 == 0u8 { 12u8 } else { h12 }
+            let marker = if is_pm { pm_label } else { am_label }
+            if pat.pm_prefix {
+                push_date_part(mut parts, .DayPeriod, marker.clone())
+                push_date_part(mut parts, .Literal, NBSP.clone())
+            }
+            push_date_part(mut parts, .Hour, u8_pad_to_str(display_h, false))
+            push_date_part(mut parts, .Literal, time_sep.clone())
+            push_date_part(mut parts, .Minute, u8_pad_to_str(time.minute, true))
+            if style == .Medium {
+                push_date_part(mut parts, .Literal, time_sep.clone())
+                push_date_part(mut parts, .Second, u8_pad_to_str(time.second, true))
+            }
+            if !pat.pm_prefix {
+                push_date_part(mut parts, .Literal, NBSP.clone())
+                push_date_part(mut parts, .DayPeriod, marker.clone())
+            }
+        }
+        .H23 | .H24 => {
+            let display_h = if hc == .H24 && hour24 == 0u8 { 24u8 } else { hour24 }
+            push_date_part(mut parts, .Hour, u8_pad_to_str(display_h, true))
+            push_date_part(mut parts, .Literal, time_sep.clone())
+            push_date_part(mut parts, .Minute, u8_pad_to_str(time.minute, true))
+            if style == .Medium {
+                push_date_part(mut parts, .Literal, time_sep.clone())
+                push_date_part(mut parts, .Second, u8_pad_to_str(time.second, true))
+            }
+        }
+    }
+}
+
+/// Formats a civil `std.time.Date` into structured `DatePart` segments.
+pub fn format_date_to_parts(locale: Locale, date: std.time.Date, style: DateStyle) -> Vec<DatePart> {
+    let parts: Vec<DatePart> = []
+    let ms = match style {
+        .Short => ""
+        .Medium => month_name_with(locale, date.month, true, .Format)
+        .Long | .Full => month_name_with(locale, date.month, false, .Format)
+    }
+    let ws = if style == .Full { weekday_name_with(locale, std.time.weekday(date), false, .Format) } else { "" }
+    push_date_style_parts(locale, date, style, move ms, move ws, mut parts)
+    parts
+}
+
+/// Formats a civil `std.time.Date` into structured `DatePart` segments via `service DataProvider`.
+pub fn format_date_to_parts_with_provider(
+    locale: Locale,
+    date: std.time.Date,
+    style: DateStyle,
+) -> Vec<DatePart> needs { DataProvider } {
+    let parts: Vec<DatePart> = []
+    let ms = match style {
+        .Short => ""
+        .Medium => DataProvider.month_name(locale, date.month, true, .Format)
+        .Long | .Full => DataProvider.month_name(locale, date.month, false, .Format)
+    }
+    let ws = if style == .Full { DataProvider.weekday_name(locale, std.time.weekday(date), false, .Format) } else { "" }
+    push_date_style_parts(locale, date, style, move ms, move ws, mut parts)
+    parts
+}
+
+/// Formats a civil `std.time.TimeOfDay` into structured `DatePart` segments.
+pub fn format_time_to_parts(
+    locale: Locale,
+    time: std.time.TimeOfDay,
+    style: TimeStyle,
+    cycle: ClockCycle,
+) -> Vec<DatePart> {
+    let parts: Vec<DatePart> = []
+    push_time_style_parts(
+        locale, time, style, cycle,
+        day_period_name(locale, .Am), day_period_name(locale, .Pm), cldr_time_separator(locale),
+        mut parts,
+    )
+    parts
+}
+
+/// Formats a civil `std.time.TimeOfDay` into `DatePart` segments via `service DataProvider`.
+pub fn format_time_to_parts_with_provider(
+    locale: Locale,
+    time: std.time.TimeOfDay,
+    style: TimeStyle,
+    cycle: ClockCycle,
+) -> Vec<DatePart> needs { DataProvider } {
+    let parts: Vec<DatePart> = []
+    push_time_style_parts(
+        locale, time, style, cycle,
+        DataProvider.day_period_name(locale, .Am), DataProvider.day_period_name(locale, .Pm),
+        DataProvider.time_separator(locale), mut parts,
+    )
+    parts
+}
+
+/// Formats a civil `std.time.DateTime` into structured `DatePart` segments.
+pub fn format_datetime_to_parts(
+    locale: Locale,
+    dt: std.time.DateTime,
+    date_style: DateStyle,
+    time_style: TimeStyle,
+) -> Vec<DatePart> {
+    let parts = format_date_to_parts(locale, dt.date, date_style)
+    push_date_part(mut parts, .Literal, datetime_glue(locale))
+    push_time_style_parts(
+        locale, dt.time, time_style, .Auto,
+        day_period_name(locale, .Am), day_period_name(locale, .Pm), cldr_time_separator(locale),
+        mut parts,
+    )
+    parts
+}
+
+/// Formats a civil `std.time.DateTime` into structured `DatePart` segments via `service DataProvider`.
+pub fn format_datetime_to_parts_with_provider(
+    locale: Locale,
+    dt: std.time.DateTime,
+    date_style: DateStyle,
+    time_style: TimeStyle,
+) -> Vec<DatePart> needs { DataProvider } {
+    let parts = format_date_to_parts_with_provider(locale, dt.date, date_style)
+    push_date_part(mut parts, .Literal, datetime_glue(locale))
+    push_time_style_parts(
+        locale, dt.time, time_style, .Auto,
+        DataProvider.day_period_name(locale, .Am), DataProvider.day_period_name(locale, .Pm),
+        DataProvider.time_separator(locale), mut parts,
+    )
+    parts
+}
+
+priv fn ldml_part_kind(ch: u8) -> DatePartKind {
+    match ch {
+        121u8 | 89u8 => .Year
+        77u8 | 76u8 => .Month
+        100u8 => .Day
+        69u8 | 99u8 => .Weekday
+        81u8 | 113u8 => .Quarter
+        72u8 | 104u8 | 75u8 | 107u8 => .Hour
+        109u8 => .Minute
+        115u8 => .Second
+        97u8 | 66u8 => .DayPeriod
+        71u8 => .Era
+        _ => .Literal
+    }
+}
+
+priv fn render_ldml_pattern_to_parts_provider(
+    locale: Locale,
+    dt: std.time.DateTime,
+    pat: str,
+) -> Vec<DatePart> needs { DataProvider } {
+    let explicit_hc = locale.extensions.hour_cycle
+    let raw: [u8] = pat
+    let n = raw.len()
+    let parts: Vec<DatePart> = []
+    let lit = std.bytes.Bytes.with_capacity(16u64)
+    let tok = std.bytes.Bytes.with_capacity(24u64)
+    let i = 0u64
+    while i < n {
+        let b = raw[i]
+        if b == 39u8 { i = ldml_consume_quoted_into(raw, i, mut lit); continue }
+        if ldml_field_bit(b) != 0u32 {
+            if lit.len() > 0u64 {
+                push_date_part(mut parts, .Literal, (try lit.to_str()).ok() ?? "")
+                lit.clear()
+            }
+            let j = i + 1u64
+            while j < n && raw[j] == b { j = j + 1u64 }
+            tok.clear()
+            push_ldml_token_provider_into(locale, dt, explicit_hc, b, j - i, mut tok)
+            push_date_part(mut parts, ldml_part_kind(b), (try tok.to_str()).ok() ?? "")
+            i = j
+        } else {
+            lit.push_byte(b)
+            i = i + 1u64
+        }
+    }
+    if lit.len() > 0u64 {
+        push_date_part(mut parts, .Literal, (try lit.into_str()).ok() ?? "")
+    }
+    parts
+}
+
+/// Formats a civil `std.time.DateTime` using a CLDR `DateSkeleton` into structured `DatePart` segments.
+pub fn format_date_skeleton_to_parts(
+    locale: Locale,
+    dt: std.time.DateTime,
+    skeleton: DateSkeleton,
+) -> Vec<DatePart> {
+    provide { DataProvider.Baked } {
+        format_date_skeleton_to_parts_with_provider(locale, dt, skeleton)
+    }
+}
+
+/// Formats a civil `std.time.DateTime` using a CLDR `DateSkeleton` into `DatePart` segments via `service DataProvider`.
+pub fn format_date_skeleton_to_parts_with_provider(
+    locale: Locale,
+    dt: std.time.DateTime,
+    skeleton: DateSkeleton,
+) -> Vec<DatePart> needs { DataProvider } {
+    let pat = DataProvider.date_skeleton_pattern(locale, skeleton)
+    render_ldml_pattern_to_parts_provider(locale, dt, pat)
+}

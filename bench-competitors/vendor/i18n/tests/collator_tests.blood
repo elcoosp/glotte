@@ -1,0 +1,224 @@
+/// Comprehensive unit tests for pure-Blood UCA/CLDR `Collator`, language tailorings,
+/// BCP 47 `-u-co-*`/`-u-kf-*`/`-u-kn-*`/`-u-kb-*` extensions, `DataProvider` wiring,
+/// `sort_key_into`, `sort_strings`, `contains`, and SIMD fast-path reference equivalence.
+namespace i18n
+
+/// Scalar reference implementation for `collation/collator_simd.blood#ascii_compare_fast`.
+priv fn ref_ascii_compare_fast(
+    a: [u8],
+    b: [u8],
+    strength: CollationStrength,
+    case_first: CaseFirst,
+    shifted: bool,
+) -> Option<Ordering> {
+    let i = 0u64
+    while i < a.len() { if a[i] >= 0x80u8 { return .None }; i = i + 1u64 }
+    let j = 0u64
+    while j < b.len() { if b[j] >= 0x80u8 { return .None }; j = j + 1u64 }
+    let ord1 = ascii_cmp_l1(a, b, 0u64, shifted)
+    if ord1 != .Equal || strength == .Primary { return .Some(ord1) }
+    if strength == .Secondary { return .Some(.Equal) }
+    let ord3 = ascii_cmp_l3(a, b, 0u64, case_first, shifted)
+    if ord3 != .Equal || strength == .Tertiary { return .Some(ord3) }
+    if shifted { return .Some(ascii_cmp_l4_shifted(a, b)) }
+    .Some(.Equal)
+}
+
+test "SIMD ascii_compare_fast matches scalar reference across lengths, non-ASCII, and punctuation" {
+    let samples = [
+        "", "a", "A", "ab", "a-b", "a b", "hello world", "Hello World",
+        "0123456789abcdef0123456789abcdef",
+        "0123456789abcdef0123456789abcdeF",
+        "0123456789abcdef0123456789abcdeg",
+        "0123456789abcdef-0123456789abcdef",
+        "0123456789abcdef0123456789abcdef!",
+        "café", "0123456789abcdefcafé",
+    ]
+    let strengths = [CollationStrength.Primary, .Secondary, .Tertiary, .Quaternary]
+    let cfs = [CaseFirst.Off, .Upper, .Lower]
+    let shifts = [false, true]
+    for a in samples {
+        for b in samples {
+            let ab: [u8] = a
+            let bb: [u8] = b
+            for st in strengths {
+                for cf in cfs {
+                    for sh in shifts {
+                        assert ascii_compare_fast(ab, bb, st, cf, sh) == ref_ascii_compare_fast(ab, bb, st, cf, sh)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "Collator: strengths, case_first, ignore_punctuation, numeric, and BCP 47 -u- extensions" {
+    let en = Locale.parse("en-US")?
+
+    // Strength levels: Primary (base), Secondary (+accents), Tertiary (+case), Quaternary (+shifted punct)
+    let c_pri = Collator.new(en, CollatorOptions { strength: .Primary })
+    let c_sec = Collator.new(en, CollatorOptions { strength: .Secondary })
+    let c_ter = Collator.new(en, CollatorOptions { strength: .Tertiary })
+    assert c_pri.equal("café", "CAFE")
+    assert c_pri.equal("e\u{0301}", "é")
+    assert c_ter.equal("\u{AC00}", "\u{1100}\u{1161}")
+    assert c_ter.equal("\u{AC01}", "\u{1100}\u{1161}\u{11A8}")
+    assert c_ter.equal("\u{AC01}", "\u{AC00}\u{11A8}")
+    assert !c_sec.equal("cafe", "café")
+    assert c_sec.equal("café", "CAFÉ")
+    assert !c_ter.equal("café", "CAFÉ")
+    assert c_ter.compare("a", "A") == .Less
+
+    // CaseFirst.Upper via options and via -u-kf-upper
+    assert CaseFirst.Off.as_str() == "false"
+    assert CaseFirst.Upper.as_str() == "upper"
+    assert CaseFirst.Lower.as_str() == "lower"
+    let c_up = Collator.new(en, CollatorOptions { case_first: .Upper })
+    assert c_up.options().case_first == .Upper
+    assert c_up.compare("A", "a") == .Less
+    let en_kf = Locale.parse("en-US-u-kf-upper")?
+    assert en_kf.case_first() == .Some(.Upper)
+    assert en_kf.to_bcp47() == "en-US-u-kf-upper"
+    let c_kf = Collator.new(en_kf, CollatorOptions.default())
+    assert c_kf.options().case_first == .Upper
+    assert c_kf.compare("A", "a") == .Less
+
+    // Numeric natural sort via options and via -u-kn-true / -u-kn
+    let c_num = Collator.new(en, CollatorOptions.numeric())
+    assert c_num.compare("file2", "file10") == .Less
+    assert c_num.compare("file02", "file2") == .Equal
+    assert c_num.compare("v1.9.0", "v1.10.0") == .Less
+    assert c_num.compare("999999999999999999999", "1000000000000000000000") == .Less
+    let en_kn = Locale.parse("en-u-kn-true")?
+    assert en_kn.collation_numeric() == .Some(true)
+    assert Collator.new(en_kn, CollatorOptions.default()).compare("item2", "item10") == .Less
+    let en_kn_bare = Locale.parse("en-u-kn")?
+    assert en_kn_bare.collation_numeric() == .Some(true)
+
+    // Ignore punctuation (Shifted)
+    let c_ign = Collator.new(en, CollatorOptions { strength: .Tertiary, ignore_punctuation: true })
+    assert c_ign.equal("a-b", "ab")
+    assert c_ign.equal("hello, world!", "hello world")
+    let c_q = Collator.new(en, CollatorOptions { strength: .Quaternary, ignore_punctuation: true })
+    assert !c_q.equal("a-b", "ab")
+}
+
+test "Collator: CLDR 48.2 language tailorings (de, sv, es, fr-CA, pl, cs, tr, ru, da, zh, ja)" {
+    // German standard vs phonebook (-u-co-phonebk)
+    let de_std = Collator.new(Locale.parse("de-DE")?, CollatorOptions.default())
+    let de_pb = Collator.new(Locale.parse("de-DE-u-co-phonebk")?, CollatorOptions.default())
+    assert de_std.compare("ä", "ad") == .Less
+    assert de_pb.compare("ad", "ä") == .Less
+    assert de_pb.compare("ae", "ä") == .Less
+    assert de_pb.compare("ä", "af") == .Less
+    assert Collator.new(Locale.parse("de-u-co-phonebk")?, CollatorOptions { strength: .Primary }).equal("Mäler", "Maeler")
+
+    // Swedish: z < å < ä < ö
+    let sv = Collator.new(Locale.parse("sv-SE")?, CollatorOptions.default())
+    assert sv.compare("z", "å") == .Less
+    assert sv.compare("å", "ä") == .Less
+    assert sv.compare("ä", "ö") == .Less
+
+    // Spanish standard (n < ñ < o) vs traditional (-u-co-trad: c < ch < d, l < ll < m)
+    let es = Collator.new(Locale.parse("es-ES")?, CollatorOptions.default())
+    assert es.compare("n", "ñ") == .Less
+    assert es.compare("ñ", "o") == .Less
+    assert es.compare("cz", "ch") == .Greater
+    let es_trad = Collator.new(Locale.parse("es-u-co-trad")?, CollatorOptions.default())
+    assert es_trad.compare("cz", "ch") == .Less
+    assert es_trad.compare("ch", "d") == .Less
+    assert es_trad.compare("lz", "ll") == .Less
+
+    // Canadian French backwards accents (fr-CA and -u-kb): côte < coté
+    let fr = Collator.new(Locale.parse("fr-FR")?, CollatorOptions.default())
+    let fr_ca = Collator.new(Locale.parse("fr-CA")?, CollatorOptions.default())
+    let fr_kb_loc = Locale.parse("fr-u-kb")?
+    assert fr_kb_loc.collation_backwards() == .Some(true)
+    let fr_kb = Collator.new(fr_kb_loc, CollatorOptions.default())
+    assert fr.compare("coté", "côte") == .Less
+    assert fr_ca.compare("côte", "coté") == .Less
+    assert fr_kb.compare("côte", "coté") == .Less
+
+    // Polish: l < ł < m, z < ź < ż
+    let pl = Collator.new(Locale.parse("pl-PL")?, CollatorOptions.default())
+    assert pl.compare("l", "ł") == .Less
+    assert pl.compare("ł", "m") == .Less
+    assert pl.compare("z", "ź") == .Less
+    assert pl.compare("ź", "ż") == .Less
+
+    // Czech: h < ch < i, c < č < d
+    let cs = Collator.new(Locale.parse("cs-CZ")?, CollatorOptions.default())
+    assert cs.compare("hz", "ch") == .Less
+    assert cs.compare("ch", "i") == .Less
+    assert cs.compare("c", "č") == .Less
+
+    // Turkish: ı < I < i < İ, c < ç < d
+    let tr = Collator.new(Locale.parse("tr-TR")?, CollatorOptions.default())
+    assert tr.compare("ı", "i") == .Less
+    assert tr.compare("I", "i") == .Less
+    assert tr.compare("i", "İ") == .Less
+    assert tr.compare("c", "ç") == .Less
+
+    // Russian: Cyrillic before Latin
+    let ru = Collator.new(Locale.parse("ru-RU")?, CollatorOptions.default())
+    assert ru.compare("я", "a") == .Less
+    assert ru.compare("а", "я") == .Less
+
+    // Danish: æ < ø < å after z, and default CaseFirst.Upper
+    let da = Collator.new(Locale.parse("da-DK")?, CollatorOptions.default())
+    assert da.compare("z", "æ") == .Less
+    assert da.compare("æ", "ø") == .Less
+    assert da.compare("ø", "å") == .Less
+    assert da.compare("A", "a") == .Less
+
+    // Chinese Pinyin (default zh) vs Stroke (zh-u-co-stroke / zh-Hant)
+    let zh_py = Collator.new(Locale.parse("zh-Hans")?, CollatorOptions.default())
+    assert zh_py.compare("阿", "白") == .Less
+    assert zh_py.compare("北京", "上海") == .Less
+    assert zh_py.compare("上海", "中国") == .Less
+    let zh_st = Collator.new(Locale.parse("zh-u-co-stroke")?, CollatorOptions.default())
+    assert zh_st.compare("一", "二") == .Less
+    assert zh_st.compare("二", "三") == .Less
+    assert zh_st.compare("中", "国") == .Less
+
+    // Japanese: Hiragana < Katakana, voiceless < voiced < semi-voiced, Latn < Kana
+    let ja = Collator.new(Locale.parse("ja-JP")?, CollatorOptions.default())
+    assert ja.compare("a", "あ") == .Less
+    assert ja.compare("あ", "ア") == .Less
+    assert ja.compare("は", "ば") == .Less
+    assert ja.compare("ば", "ぱ") == .Less
+}
+
+test "Collator: sort_strings, sort_key_into parity, contains search, and DataProvider wiring" {
+    let sv = Collator.new(Locale.parse("sv")?, CollatorOptions.default())
+    let cities: Vec<str> = ["Örebro", "Ängelholm", "Åbo", "Zürich", "Alingsås"]
+    sv.sort_strings(mut cities)
+    assert cities[0u64] == "Alingsås"
+    assert cities[1u64] == "Zürich"
+    assert cities[2u64] == "Åbo"
+    assert cities[3u64] == "Ängelholm"
+    assert cities[4u64] == "Örebro"
+
+    // Verify sort_key_into strictly preserves compare order
+    let ka = sv.sort_key("Åbo")
+    let kb = sv.sort_key("Ängelholm")
+    let kc = sv.sort_key("Örebro")
+    assert cmp_bytes_lex(ka.view_of(), kb.view_of()) == .Less
+    assert cmp_bytes_lex(kb.view_of(), kc.view_of()) == .Less
+
+    // Locale-aware accent/case-insensitive contains search
+    let search = Collator.new(Locale.parse("fr-FR")?, CollatorOptions.search())
+    assert search.contains("Crème Brûlée au Café", "creme brulee")
+    assert search.contains("Crème Brûlée au Café", "CAFE")
+    assert !search.contains("Crème Brûlée", "chocolat")
+    let de_pb_search = Collator.new(Locale.parse("de-u-co-phonebk")?, CollatorOptions.search())
+    assert de_pb_search.contains("Herr Mäler wohnt hier", "Maeler")
+
+    // DataProvider.Baked wiring
+    let de_pb_loc = Locale.parse("de-u-co-phonebk")?
+    let ok_prov = provide { DataProvider.Baked } {
+        let c = Collator.new_with_provider(de_pb_loc, CollatorOptions.default())
+        c.compare("ae", "ä") == .Less && c.compare("ä", "af") == .Less
+    }
+    assert ok_prov
+}

@@ -1,0 +1,274 @@
+/// Localized CLDR v48 numeric, percentage, and ISO 4217 currency ranges
+/// (`format_number_range`, `format_percent_range`, `format_currency_range`) with
+/// single-pass endpoint collapsing, CLDR `plural_range`, and zero-alloc `*_into` writers.
+namespace i18n
+
+/// Evaluates the CLDR v48 plural range category for numeric endpoints `start` and `end`.
+pub fn plural_range_decimal(locale: Locale, start: decimal.Decimal, end: decimal.Decimal) -> PluralCategory {
+    let c1 = plural_cardinal_decimal(locale, start)
+    let c2 = plural_cardinal_decimal(locale, end)
+    plural_range(locale, c1, c2)
+}
+
+priv fn bytes_slice_eq(a: [u8], b: [u8]) -> bool {
+    let n = a.len()
+    if n != b.len() { return false }
+    let i = 0u64
+    while i < n {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Collapses `[base..e_end)` in place to `[s_start..s_end)` when start and end formatted identically,
+/// otherwise appends `tail`. Zero heap allocations and zero redundant decimal formatting.
+priv fn finalize_range_pair_in_place(
+    base: u64,
+    s_start: u64,
+    s_end: u64,
+    e_start: u64,
+    e_end: u64,
+    tail: [u8],
+    mut out: std.bytes.Bytes,
+) {
+    if bytes_slice_eq(out.view_range(s_start, s_end), out.view_range(e_start, e_end)) {
+        let slen = s_end - s_start
+        if s_start > base {
+            let i = 0u64
+            while i < slen {
+                out.set(base + i, out.byte(s_start + i))
+                i = i + 1u64
+            }
+        }
+        out.truncate(base + slen)
+        return
+    }
+    out.push_bytes(tail)
+}
+
+priv fn range_pattern_parts(rng_pat: [u8]) -> (bool, u64, u64) {
+    let p0 = find_placeholder_bytes(rng_pat, 48u8)
+    let p1 = find_placeholder_bytes(rng_pat, 49u8)
+    let rn = rng_pat.len()
+    if p0 + 3u64 <= rn && p1 + 3u64 <= rn && p0 < p1 { (true, p0, p1) } else { (false, 0u64, 0u64) }
+}
+
+priv fn push_range_pair_decimals_into(
+    start: decimal.Decimal,
+    end: decimal.Decimal,
+    options: NumberOptions,
+    syms: NumberSymbols,
+    rng_pat: [u8],
+    mut out: std.bytes.Bytes,
+) {
+    let base = out.len()
+    let (has_pat, p0, p1) = range_pattern_parts(rng_pat)
+    if has_pat { out.push_bytes(rng_pat[0u64..p0]) }
+    let s_start = out.len()
+    format_decimal_with_symbols_into(start, options, syms, mut out)
+    let s_end = out.len()
+    if has_pat { out.push_bytes(rng_pat[(p0 + 3u64)..p1]) } else { out.push_str("\u{2013}") }
+    let e_start = out.len()
+    format_decimal_with_symbols_into(end, options, syms, mut out)
+    let e_end = out.len()
+    let tail = if has_pat { rng_pat[(p1 + 3u64)..rng_pat.len()] } else { rng_pat[0u64..0u64] }
+    finalize_range_pair_in_place(base, s_start, s_end, e_start, e_end, tail, mut out)
+}
+
+/// Zero-allocation buffer writer for a localized CLDR number range (`"10–20"`, `"10～20"`),
+/// collapsing identical formatted endpoints automatically.
+pub fn format_number_range_into(locale: Locale, start: decimal.Decimal, end: decimal.Decimal, options: NumberOptions, mut out: std.bytes.Bytes) {
+    let syms = number_symbols(locale)
+    let (ro, rl) = cldr_range_span(locale)
+    push_range_pair_decimals_into(start, end, options, syms, CLDR_RANGE_STRS[ro..(ro + rl)], mut out)
+}
+
+/// Formats a localized CLDR number range, collapsing identical formatted endpoints.
+pub fn format_number_range(locale: Locale, start: decimal.Decimal, end: decimal.Decimal, options: NumberOptions) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    format_number_range_into(locale, start, end, options, mut out)
+    (try out.into_str()).ok() ?? ""
+}
+
+/// Buffer writer for a localized CLDR number range routed through `service DataProvider`.
+pub fn format_number_range_with_provider_into(locale: Locale, start: decimal.Decimal, end: decimal.Decimal, options: NumberOptions, mut out: std.bytes.Bytes) needs { DataProvider } {
+    let syms = DataProvider.number_symbols(locale)
+    let rpat = DataProvider.range_pattern(locale)
+    let rb: [u8] = rpat
+    push_range_pair_decimals_into(start, end, options, syms, rb, mut out)
+}
+
+/// Formats a localized CLDR number range routed through `service DataProvider`.
+pub fn format_number_range_with_provider(locale: Locale, start: decimal.Decimal, end: decimal.Decimal, options: NumberOptions) -> str needs { DataProvider } {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    format_number_range_with_provider_into(locale, start, end, options, mut out)
+    (try out.into_str()).ok() ?? ""
+}
+
+priv fn format_percent_range_with_data_into(
+    start: decimal.Decimal,
+    end: decimal.Decimal,
+    fraction_digits: u8,
+    syms: NumberSymbols,
+    rng_pat: [u8],
+    mut out: std.bytes.Bytes,
+) {
+    let dp = std.num.min<u8>(fraction_digits, decimal.Decimal.MAX_SCALE)
+    let opts = NumberOptions.fixed(dp)
+    let r_start = if start.scale() > dp { (try start.round_dp_with(dp, .HalfEven)).ok() ?? start } else { start }
+    let r_end = if end.scale() > dp { (try end.round_dp_with(dp, .HalfEven)).ok() ?? end } else { end }
+    let neg_s = r_start.is_negative() && !r_start.is_zero()
+    let neg_e = r_end.is_negative() && !r_end.is_zero()
+    if !neg_s && !neg_e {
+        match syms.percent_placement {
+            .Prefix => {
+                out.push_str(syms.percent_sign)
+                push_range_pair_decimals_into(r_start.abs(), r_end.abs(), opts, syms, rng_pat, mut out)
+            }
+            .Suffix => {
+                push_range_pair_decimals_into(r_start.abs(), r_end.abs(), opts, syms, rng_pat, mut out)
+                out.push_str(syms.percent_sign)
+            }
+            .SuffixSpaced => {
+                push_range_pair_decimals_into(r_start.abs(), r_end.abs(), opts, syms, rng_pat, mut out)
+                out.push_str(syms.percent_sep)
+                out.push_str(syms.percent_sign)
+            }
+        }
+        return
+    }
+    let base = out.len()
+    let (has_pat, p0, p1) = range_pattern_parts(rng_pat)
+    if has_pat { out.push_bytes(rng_pat[0u64..p0]) }
+    let s_start = out.len()
+    format_percent_decimal_range_with_symbols_into(r_start, dp, dp, syms, mut out)
+    let s_end = out.len()
+    if has_pat { out.push_bytes(rng_pat[(p0 + 3u64)..p1]) } else { out.push_str("\u{2013}") }
+    let e_start = out.len()
+    format_percent_decimal_range_with_symbols_into(r_end, dp, dp, syms, mut out)
+    let e_end = out.len()
+    let tail = if has_pat { rng_pat[(p1 + 3u64)..rng_pat.len()] } else { rng_pat[0u64..0u64] }
+    finalize_range_pair_in_place(base, s_start, s_end, e_start, e_end, tail, mut out)
+}
+
+/// Zero-allocation buffer writer for a localized percentage range (`"10–20%"`, `"10–20\u{00A0}%"`, `"%10–20"`).
+pub fn format_percent_range_into(locale: Locale, start: decimal.Decimal, end: decimal.Decimal, fraction_digits: u8, mut out: std.bytes.Bytes) {
+    let syms = number_symbols(locale)
+    let (ro, rl) = cldr_range_span(locale)
+    format_percent_range_with_data_into(start, end, fraction_digits, syms, CLDR_RANGE_STRS[ro..(ro + rl)], mut out)
+}
+
+/// Formats a localized percentage range (`"10–20%"`), collapsing identical endpoints.
+pub fn format_percent_range(locale: Locale, start: decimal.Decimal, end: decimal.Decimal, fraction_digits: u8) -> str {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    format_percent_range_into(locale, start, end, fraction_digits, mut out)
+    (try out.into_str()).ok() ?? ""
+}
+
+/// Buffer writer for a localized percentage range routed through `service DataProvider`.
+pub fn format_percent_range_with_provider_into(locale: Locale, start: decimal.Decimal, end: decimal.Decimal, fraction_digits: u8, mut out: std.bytes.Bytes) needs { DataProvider } {
+    let syms = DataProvider.number_symbols(locale)
+    let rpat = DataProvider.range_pattern(locale)
+    let rb: [u8] = rpat
+    format_percent_range_with_data_into(start, end, fraction_digits, syms, rb, mut out)
+}
+
+/// Formats a localized percentage range routed through `service DataProvider`.
+pub fn format_percent_range_with_provider(locale: Locale, start: decimal.Decimal, end: decimal.Decimal, fraction_digits: u8) -> str needs { DataProvider } {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    format_percent_range_with_provider_into(locale, start, end, fraction_digits, mut out)
+    (try out.into_str()).ok() ?? ""
+}
+
+priv fn format_currency_range_with_data_into(
+    locale: Locale,
+    start: decimal.Decimal,
+    end: decimal.Decimal,
+    currency: CurrencyCode,
+    options: CurrencyOptions,
+    meta: CurrencyMeta,
+    home: CurrencyCode,
+    syms: NumberSymbols,
+    rng_pat: [u8],
+    mut out: std.bytes.Bytes,
+) {
+    let dp = match options.fraction_digits {
+        .Some(v) => std.num.min<u8>(v, decimal.Decimal.MAX_SCALE)
+        .None => meta.minor_units
+    }
+    let base = out.len()
+    let (has_pat, p0, p1) = range_pattern_parts(rng_pat)
+    if has_pat { out.push_bytes(rng_pat[0u64..p0]) }
+    let s_start = out.len()
+    format_currency_with_data_into(locale, start, currency, options, dp, dp, meta, home, syms, mut out)
+    let s_end = out.len()
+    if has_pat { out.push_bytes(rng_pat[(p0 + 3u64)..p1]) } else { out.push_str("\u{2013}") }
+    let e_start = out.len()
+    format_currency_with_data_into(locale, end, currency, options, dp, dp, meta, home, syms, mut out)
+    let e_end = out.len()
+    let tail = if has_pat { rng_pat[(p1 + 3u64)..rng_pat.len()] } else { rng_pat[0u64..0u64] }
+    finalize_range_pair_in_place(base, s_start, s_end, e_start, e_end, tail, mut out)
+}
+
+/// Zero-allocation buffer writer for a localized ISO 4217 currency range (`"$10.00–$25.00"`),
+/// collapsing identical formatted endpoints automatically.
+pub fn format_currency_range_into(
+    locale: Locale,
+    start: decimal.Decimal,
+    end: decimal.Decimal,
+    currency: CurrencyCode,
+    options: CurrencyOptions,
+    mut out: std.bytes.Bytes,
+) {
+    let meta = currency_meta(currency)
+    let syms = number_symbols(locale)
+    let home = if options.display == .Symbol { default_currency(locale) } else { currency }
+    let (ro, rl) = cldr_range_span(locale)
+    format_currency_range_with_data_into(
+        locale, start, end, currency, options, meta, home, syms, CLDR_RANGE_STRS[ro..(ro + rl)], mut out,
+    )
+}
+
+/// Formats a localized ISO 4217 currency range (`"$10.00–$25.00"`), collapsing identical endpoints.
+pub fn format_currency_range(
+    locale: Locale,
+    start: decimal.Decimal,
+    end: decimal.Decimal,
+    currency: CurrencyCode,
+    options: CurrencyOptions,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    format_currency_range_into(locale, start, end, currency, options, mut out)
+    (try out.into_str()).ok() ?? ""
+}
+
+/// Buffer writer for a localized ISO 4217 currency range routed through `service DataProvider`.
+pub fn format_currency_range_with_provider_into(
+    locale: Locale,
+    start: decimal.Decimal,
+    end: decimal.Decimal,
+    currency: CurrencyCode,
+    options: CurrencyOptions,
+    mut out: std.bytes.Bytes,
+) needs { DataProvider } {
+    let meta = DataProvider.currency_meta(currency)
+    let syms = DataProvider.number_symbols(locale)
+    let home = if options.display == .Symbol { DataProvider.default_currency(locale) } else { currency }
+    let rpat = DataProvider.range_pattern(locale)
+    let rb: [u8] = rpat
+    format_currency_range_with_data_into(locale, start, end, currency, options, meta, home, syms, rb, mut out)
+}
+
+/// Formats a localized ISO 4217 currency range routed through `service DataProvider`.
+pub fn format_currency_range_with_provider(
+    locale: Locale,
+    start: decimal.Decimal,
+    end: decimal.Decimal,
+    currency: CurrencyCode,
+    options: CurrencyOptions,
+) -> str needs { DataProvider } {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    format_currency_range_with_provider_into(locale, start, end, currency, options, mut out)
+    (try out.into_str()).ok() ?? ""
+}

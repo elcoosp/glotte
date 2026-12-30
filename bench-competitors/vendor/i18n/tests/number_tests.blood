@@ -1,0 +1,309 @@
+/// Unit tests for CLDR number formatting, Indian 3,2 grouping, percents, and compact notation.
+namespace i18n
+
+test "number formatting handles Western 3,3 and Indian 3,2 lakh/crore grouping" {
+    let en = Locale.parse("en-US")?
+    let hi = Locale.parse("hi-IN")?
+    let en_in = Locale.parse("en-IN")?
+    let de = Locale.parse("de-DE")?
+    let de_ch = Locale.parse("de-CH")?
+    let fr = Locale.parse("fr-FR")?
+    let es_mx = Locale.parse("es-MX")?
+    let pl = Locale.parse("pl-PL")?
+    let pt_pt = Locale.parse("pt-PT")?
+
+    let sample = decimal.Decimal.parse("1234567.89")?
+    assert format_decimal(en, sample, NumberOptions.fixed(2u8)) == "1,234,567.89"
+    assert format_decimal(hi, sample, NumberOptions.fixed(2u8)) == "12,34,567.89"
+    assert format_decimal(en_in, sample, NumberOptions.fixed(2u8)) == "12,34,567.89"
+    assert format_decimal(de, sample, NumberOptions.fixed(2u8)) == "1.234.567,89"
+    assert format_decimal(de_ch, sample, NumberOptions.fixed(2u8)) == "1'234'567.89"
+    assert format_decimal(fr, sample, NumberOptions.fixed(2u8)) == "1\u{202F}234\u{202F}567,89"
+    assert format_decimal(es_mx, sample, NumberOptions.fixed(2u8)) == "1,234,567.89"
+    assert format_decimal(pl, sample, NumberOptions.fixed(2u8)) == "1\u{00A0}234\u{00A0}567,89"
+    assert format_decimal(pt_pt, sample, NumberOptions.fixed(2u8)) == "1\u{00A0}234\u{00A0}567,89"
+
+    // Indian grouping edge lengths.
+    assert format_i64(hi, 999i64) == "999"
+    assert format_i64(hi, 1000i64) == "1,000"
+    assert format_i64(hi, 123456i64) == "1,23,456"
+    assert format_i64(hi, 10000000i64) == "1,00,00,000"
+}
+
+test "format_i64, format_u64, and format_fixed handle boundaries and i64.MIN safely" {
+    let en = Locale.parse("en-US")?
+    let de = Locale.parse("de-DE")?
+
+    assert format_i64(en, 0i64) == "0"
+    assert format_i64(en, -42i64) == "-42"
+    assert format_i64(en, std.i64.MIN) == "-9,223,372,036,854,775,808"
+    assert format_i64(en, std.i64.MAX) == "9,223,372,036,854,775,807"
+    assert format_u64(en, std.u64.MAX) == "18,446,744,073,709,551,615"
+
+    assert format_fixed(en, 123456i64, 2u8) == "1,234.56"
+    assert format_fixed(de, -5i64, 2u8) == "-0,05"
+    assert format_fixed(en, 0i64, 2u8) == "0.00"
+    assert format_fixed(en, std.i64.MIN, 2u8) == "-92,233,720,368,547,758.08"
+
+    // Negative zero rounds cleanly to positive zero.
+    let tiny_neg = decimal.Decimal.parse("-0.001")?
+    assert format_decimal(en, tiny_neg, NumberOptions.fixed(2u8)) == "0.00"
+    // Grouping disabled option.
+    assert format_decimal(en, decimal.Decimal.from_i64(12345i64), NumberOptions { use_grouping: false, ..NumberOptions.default() }) == "12345"
+}
+
+test "percent formatting respects CLDR placement and spacing" {
+    let en = Locale.parse("en-US")?
+    let fr = Locale.parse("fr-FR")?
+    let de = Locale.parse("de-DE")?
+    let tr = Locale.parse("tr-TR")?
+
+    assert format_percent_i64(en, 78i64) == "78%"
+    assert format_percent_i64(fr, 78i64) == "78\u{00A0}%"
+    assert format_percent_i64(de, 78i64) == "78\u{00A0}%"
+    assert format_percent_i64(tr, 78i64) == "%78"
+    assert format_percent_i64(tr, -12i64) == "-%12"
+
+    let ratio = decimal.Decimal.parse("0.785")?
+    assert format_percent_ratio(en, ratio, 1u8) == "78.5%"
+    assert format_percent_ratio(fr, ratio, 1u8) == "78,5\u{00A0}%"
+    assert format_percent_ratio(tr, ratio, 1u8) == "%78,5"
+
+    // Negative values rounding to zero must never emit "-0%" or "-%0,0".
+    let tiny_neg = decimal.Decimal.parse("-0.001")?
+    assert format_percent_decimal(en, tiny_neg, 0u8) == "0%"
+    assert format_percent_decimal(tr, tiny_neg, 1u8) == "%0,0"
+    assert format_percent_ratio(en, decimal.Decimal.parse("-0.00001")?, 0u8) == "0%"
+
+    // CLDR / ICU 78.3 percent spacing parity across es, ru, da, ro, uk, pl, pt.
+    assert format_percent_i64(Locale.parse("es")?, 78i64) == "78\u{00A0}%"
+    assert format_percent_i64(Locale.parse("es-ES")?, 78i64) == "78\u{00A0}%"
+    assert format_percent_i64(Locale.parse("es-MX")?, 78i64) == "78%"
+    assert format_percent_i64(Locale.parse("es-419")?, 78i64) == "78%"
+    assert format_percent_i64(Locale.parse("ru-RU")?, 78i64) == "78\u{00A0}%"
+    assert format_percent_i64(Locale.parse("da-DK")?, 78i64) == "78\u{00A0}%"
+    assert format_percent_i64(Locale.parse("ro-RO")?, 78i64) == "78\u{00A0}%"
+    assert format_percent_i64(Locale.parse("uk-UA")?, 78i64) == "78%"
+    assert format_percent_i64(Locale.parse("pl-PL")?, 78i64) == "78%"
+    assert format_percent_i64(Locale.parse("pt-PT")?, 78i64) == "78%"
+    assert format_percent_i64(Locale.parse("pt-BR")?, 78i64) == "78%"
+}
+
+test "CLDR minimumGroupingDigits suppresses 4-digit grouping for es, pt-PT, pl, and it" {
+    // min_digits = 2: 4-digit integers stay ungrouped, 5-digit integers group.
+    let es = Locale.parse("es")?
+    let es_es = Locale.parse("es-ES")?
+    let pt_pt = Locale.parse("pt-PT")?
+    let pl = Locale.parse("pl-PL")?
+    let it = Locale.parse("it-IT")?
+    let it_ch = Locale.parse("it-CH")?
+
+    assert format_i64(es, 1234i64) == "1234"
+    assert format_i64(es, 12345i64) == "12.345"
+    assert format_i64(es_es, -1234i64) == "-1234"
+    assert format_i64(es_es, -12345i64) == "-12.345"
+    assert format_decimal(es_es, decimal.Decimal.parse("1234.56")?, NumberOptions.fixed(2u8)) == "1234,56"
+    assert format_decimal(es_es, decimal.Decimal.parse("12345.67")?, NumberOptions.fixed(2u8)) == "12.345,67"
+
+    assert format_i64(pt_pt, 1234i64) == "1234"
+    assert format_i64(pt_pt, 12345i64) == "12\u{00A0}345"
+    assert format_i64(pl, 1234i64) == "1234"
+    assert format_i64(pl, 12345i64) == "12\u{00A0}345"
+    assert format_i64(it, 1234i64) == "1234"
+    assert format_i64(it, 12345i64) == "12.345"
+    assert format_i64(it_ch, 1234i64) == "1234"
+    assert format_i64(it_ch, 12345i64) == "12'345"
+
+    // min_digits = 1 locales continue grouping 4-digit integers (including LatAm Spanish).
+    assert format_i64(Locale.parse("es-MX")?, 1234i64) == "1,234"
+    assert format_i64(Locale.parse("es-US")?, 1234i64) == "1,234"
+    assert format_i64(Locale.parse("es-419")?, 1234i64) == "1,234"
+    assert format_i64(Locale.parse("es-PE")?, 1234i64) == "1,234"
+    assert format_i64(Locale.parse("es-AR")?, 1234i64) == "1.234"
+    assert format_i64(Locale.parse("es-CO")?, 1234i64) == "1.234"
+    assert format_i64(Locale.parse("es-CL")?, 1234i64) == "1.234"
+    assert format_percent_i64(Locale.parse("es-AR")?, 78i64) == "78%"
+    assert format_percent_i64(Locale.parse("es-CO")?, 78i64) == "78%"
+    assert format_percent_i64(Locale.parse("es-PE")?, 78i64) == "78%"
+    assert format_i64(Locale.parse("pt-BR")?, 1234i64) == "1.234"
+    assert format_i64(Locale.parse("en-US")?, 1234i64) == "1,234"
+    assert format_i64(Locale.parse("de-DE")?, 1234i64) == "1.234"
+    assert format_i64(Locale.parse("de-CH")?, 1234i64) == "1'234"
+    assert format_i64(Locale.parse("fr-FR")?, 1234i64) == "1\u{202F}234"
+    assert format_i64(Locale.parse("ru-RU")?, 1234i64) == "1\u{00A0}234"
+}
+
+test "compact notation matches CLDR scales across Western, CJK, and Indian locales" {
+    let en = Locale.parse("en-US")?
+    let de = Locale.parse("de-DE")?
+    let zh_hans = Locale.parse("zh-Hans")?
+    let zh_hant = Locale.parse("zh-Hant")?
+    let ja = Locale.parse("ja-JP")?
+    let ko = Locale.parse("ko-KR")?
+    let hi = Locale.parse("hi-IN")?
+    let fr = Locale.parse("fr-FR")?
+    let ru = Locale.parse("ru-RU")?
+
+    assert format_compact(en, 950i64) == "950"
+    assert format_compact_decimal(en, decimal.Decimal.parse("999.96")?) == "1K"
+    assert format_compact_decimal(en, decimal.Decimal.parse("999.94")?) == "999.9"
+    assert format_compact(en, 1_200i64) == "1.2K"
+    assert format_compact(en, 1_000i64) == "1K"
+    // Single-pass rounding: 999,499 must not double-round to 1M; 999,500 and 999,600 promote to 1M.
+    assert format_compact(en, 999_499i64) == "999K"
+    assert format_compact(en, 999_500i64) == "1M"
+    assert format_compact(en, 999_600i64) == "1M"
+    assert format_compact(en, 999_999i64) == "1M"
+    assert format_compact(en, 999_500_000i64) == "1B"
+    assert format_compact(en, -2_500_000i64) == "-2.5M"
+    assert format_compact(en, -999_600i64) == "-1M"
+
+    assert format_compact(de, 1_200i64) == "1.200"
+    assert format_compact(de, 1_200_000i64) == "1,2\u{00A0}Mio."
+    assert format_compact(de, 999_600_000i64) == "1\u{00A0}Mrd."
+    assert format_compact(zh_hans, 12_000i64) == "1.2万"
+    assert format_compact(zh_hans, 99_996_000i64) == "1亿"
+    assert format_compact(zh_hant, 12_000i64) == "1.2萬"
+    assert format_compact(ja, 12_000i64) == "1.2万"
+    assert format_compact(ko, 12_000i64) == "1.2만"
+    assert format_compact(hi, 100_000i64) == "1\u{00A0}लाख"
+    assert format_compact(hi, 99_960i64) == "1\u{00A0}लाख"
+    assert format_compact(fr, 1_200i64) == "1,2\u{00A0}k"
+    assert format_compact(ru, 1_200i64) == "1,2\u{00A0}тыс."
+}
+
+test "CLDR v48 number symbols, numbering systems, percents, parsing, and compact scales for ar, he, fa, ur, hi, bn" {
+    let ar = Locale.parse("ar")?
+    let ar_sa = Locale.parse("ar-SA")?
+    let ar_sa_latn = Locale.parse("ar-SA-u-nu-latn")?
+    let ar_eg = Locale.parse("ar-EG")?
+    let ar_eg_latn = Locale.parse("ar-EG-u-nu-latn")?
+    let ar_ma = Locale.parse("ar-MA")?
+    let ar_mr = Locale.parse("ar-MR")?
+    let ar_mr_latn = Locale.parse("ar-MR-u-nu-latn")?
+    let ar_so = Locale.parse("ar-SO")?
+    let ar_so_latn = Locale.parse("ar-SO-u-nu-latn")?
+    let ar_tn = Locale.parse("ar-TN")?
+    let ar_lb = Locale.parse("ar-LB")?
+    let ar_lb_latn = Locale.parse("ar-LB-u-nu-latn")?
+    let he = Locale.parse("he-IL")?
+    let fa = Locale.parse("fa-IR")?
+    let fa_latn = Locale.parse("fa-IR-u-nu-latn")?
+    let ur = Locale.parse("ur-PK")?
+    let ur_in = Locale.parse("ur-IN")?
+    let hi_deva = Locale.parse("hi-IN-u-nu-deva")?
+    let bn = Locale.parse("bn-BD")?
+    let bn_latn = Locale.parse("bn-BD-u-nu-latn")?
+
+    let sample = decimal.Decimal.parse("1234567.89")?
+    // CLDR v48 defaultNumberingSystem: ar/ar-MA/ar-TN/he/ur-PK = latn; ar-EG/ar-SA/ar-MR/ar-LB = arab; fa/ur-IN = arabext; bn = beng.
+    assert format_decimal(ar, sample, NumberOptions.fixed(2u8)) == "1,234,567.89"
+    assert format_decimal(ar_eg, sample, NumberOptions.fixed(2u8)) == "١٬٢٣٤٬٥٦٧٫٨٩"
+    assert format_decimal(ar_eg_latn, sample, NumberOptions.fixed(2u8)) == "1,234,567.89"
+    assert format_decimal(ar_sa, sample, NumberOptions.fixed(2u8)) == "١٬٢٣٤٬٥٦٧٫٨٩"
+    assert format_decimal(ar_sa_latn, sample, NumberOptions.fixed(2u8)) == "1,234,567.89"
+    assert format_decimal(ar_ma, sample, NumberOptions.fixed(2u8)) == "1.234.567,89"
+    assert format_decimal(ar_mr, sample, NumberOptions.fixed(2u8)) == "١٬٢٣٤٬٥٦٧٫٨٩"
+    assert format_decimal(ar_mr_latn, sample, NumberOptions.fixed(2u8)) == "1.234.567,89"
+    assert format_decimal(ar_tn, sample, NumberOptions.fixed(2u8)) == "1.234.567,89"
+    assert format_decimal(ar_lb, sample, NumberOptions.fixed(2u8)) == "١٬٢٣٤٬٥٦٧٫٨٩"
+    assert format_decimal(ar_lb_latn, sample, NumberOptions.fixed(2u8)) == "1.234.567,89"
+    assert format_decimal(he, sample, NumberOptions.fixed(2u8)) == "1,234,567.89"
+    assert format_decimal(fa, sample, NumberOptions.fixed(2u8)) == "۱٬۲۳۴٬۵۶۷٫۸۹"
+    assert format_decimal(fa_latn, sample, NumberOptions.fixed(2u8)) == "1,234,567.89"
+    assert format_decimal(ur, sample, NumberOptions.fixed(2u8)) == "1,234,567.89"
+    assert format_decimal(ur_in, sample, NumberOptions.fixed(2u8)) == "۱٬۲۳۴٬۵۶۷٫۸۹"
+    assert format_decimal(hi_deva, sample, NumberOptions.fixed(2u8)) == "१२,३४,५६७.८९"
+    assert format_decimal(bn, sample, NumberOptions.fixed(2u8)) == "১২,৩৪,৫৬৭.৮৯"
+    assert format_decimal(bn_latn, sample, NumberOptions.fixed(2u8)) == "12,34,567.89"
+
+    // Locale-specific CLDR v48 Unicode minus sign U+2212 for fa, sv, fi, nb.
+    let neg_s = decimal.Decimal.parse("-1234.56")?
+    assert format_decimal(fa, neg_s, NumberOptions.fixed(2u8)) == "−۱٬۲۳۴٫۵۶"
+    assert format_decimal(fa_latn, neg_s, NumberOptions.fixed(2u8)) == "−1,234.56"
+    assert format_decimal(Locale.parse("sv-SE")?, neg_s, NumberOptions.fixed(2u8)) == "−1\u{00A0}234,56"
+    assert format_decimal(Locale.parse("fi-FI")?, neg_s, NumberOptions.fixed(2u8)) == "−1\u{00A0}234,56"
+    assert format_decimal(Locale.parse("nb-NO")?, neg_s, NumberOptions.fixed(2u8)) == "−1\u{00A0}234,56"
+
+    // Exact parse_decimal roundtrips across latn, arab, arabext, deva, and beng digits.
+    assert parse_decimal(ar_ma, "1.234.567,89")? == sample
+    assert parse_decimal(ar_mr_latn, "1.234.567,89")? == sample
+    assert parse_decimal(ar_sa, "١٬٢٣٤٬٥٦٧٫٨٩")? == sample
+    assert parse_decimal(ar, "1,234,567.89")? == sample
+    assert parse_decimal(he, "1,234,567.89")? == sample
+    assert parse_decimal(fa, "۱٬۲۳۴٬۵۶۷٫۸۹")? == sample
+    assert parse_decimal(fa, "−۱٬۲۳۴٫۵۶")? == neg_s
+    assert parse_decimal(fa_latn, "1,234,567.89")? == sample
+    assert parse_decimal(ur, "1,234,567.89")? == sample
+    assert parse_decimal(hi_deva, "१२,३४,५६७.८९")? == sample
+    assert parse_decimal(bn, "১২,৩৪,৫৬৭.৮৯")? == sample
+    assert (try parse_decimal(ar_sa, "١٢३")).is_err()
+
+    // CLDR v48 percent signs (ar-SA / ar-SO / fa use U+066A Arabic percent sign; no "-0.0٪").
+    assert format_percent_i64(ar, 78i64) == "78%"
+    assert format_percent_i64(ar_ma, 78i64) == "78%"
+    assert format_percent_i64(ar_sa, 78i64) == "٧٨٪"
+    assert format_percent_i64(ar_sa_latn, 78i64) == "78٪"
+    assert format_percent_i64(ar_so, 78i64) == "٧٨٪"
+    assert format_percent_i64(ar_so_latn, 78i64) == "78٪"
+    assert format_percent_decimal(ar_sa_latn, decimal.Decimal.parse("-0.001")?, 1u8) == "0.0٪"
+    assert format_percent_decimal(ar_sa, decimal.Decimal.parse("-0.001")?, 1u8) == "٠٫٠٪"
+    assert format_percent_i64(he, 78i64) == "78%"
+    assert format_percent_i64(fa, 78i64) == "۷۸٪"
+    assert format_percent_i64(fa_latn, 78i64) == "78%"
+    assert format_percent_i64(ur, 78i64) == "78%"
+
+    // Arabic pluralized compact scales (1 ألف / 3 آلاف / 1.2 ألف) + Maghreb comma + arab digits.
+    assert format_compact(ar, 1_000i64) == "1\u{00A0}ألف"
+    assert format_compact(ar, 3_000i64) == "3\u{00A0}آلاف"
+    assert format_compact(ar, 10_000i64) == "10\u{00A0}آلاف"
+    assert format_compact(ar, 11_000i64) == "11\u{00A0}ألف"
+    assert format_compact(ar, 1_200i64) == "1.2\u{00A0}ألف"
+    assert format_compact(ar_sa, 1_200i64) == "١٫٢\u{00A0}ألف"
+    assert format_compact(ar_sa, 3_000i64) == "٣\u{00A0}آلاف"
+    assert format_compact(ar, 1_200_000i64) == "1.2\u{00A0}مليون"
+    assert format_compact(ar, 1_200_000_000i64) == "1.2\u{00A0}مليار"
+    assert format_compact(ar, 1_200_000_000_000i64) == "1.2\u{00A0}ترليون"
+    assert format_compact(ar_ma, 1_200i64) == "1,2\u{00A0}ألف"
+    assert format_compact(ar_ma, -1_200i64) == "-1,2\u{00A0}ألف"
+
+    // Hebrew CLDR v48 short compact scales.
+    assert format_compact(he, 1_200i64) == "1.2K"
+    assert format_compact(he, 1_200_000i64) == "1.2M"
+    assert format_compact(he, 1_200_000_000i64) == "1.2B"
+    assert format_compact(he, 1_200_000_000_000i64) == "1.2T"
+
+    // Persian CLDR v48 short compact scales (arabext default + latn override).
+    assert format_compact(fa, 1_200i64) == "۱٫۲\u{00A0}هزار"
+    assert format_compact(fa_latn, 1_200i64) == "1.2\u{00A0}هزار"
+    assert format_compact(fa_latn, 1_200_000i64) == "1.2\u{00A0}میلیون"
+    assert format_compact(fa_latn, 1_200_000_000i64) == "1.2\u{00A0}میلیارد"
+    assert format_compact(fa_latn, 1_200_000_000_000i64) == "1.2\u{00A0}تریلیون"
+
+    // Urdu CLDR v48 South Asian compact scales (hazar / lakh / crore / arab / kharab) + tier promotions.
+    assert format_compact(ur, 1_200i64) == "1.2\u{00A0}ہزار"
+    assert format_compact(ur, 99_960i64) == "1\u{00A0}لاکھ"
+    assert format_compact(ur, 1_200_000i64) == "12\u{00A0}لاکھ"
+    assert format_compact(ur, -1_200_000i64) == "-12\u{00A0}لاکھ"
+    assert format_compact(ur, 9_996_000i64) == "1\u{00A0}کروڑ"
+    assert format_compact(ur, 10_000_000i64) == "1\u{00A0}کروڑ"
+    assert format_compact(ur, 999_600_000i64) == "1\u{00A0}ارب"
+    assert format_compact(ur, 1_200_000_000i64) == "1.2\u{00A0}ارب"
+    assert format_compact(ur, 99_960_000_000i64) == "1\u{00A0}کھرب"
+    assert format_compact(ur, 100_000_000_000i64) == "1\u{00A0}کھرب"
+    assert format_compact(ur, 1_200_000_000_000i64) == "12\u{00A0}کھرب"
+}
+
+test "NumberingSystem parse/as_str, GroupingSpec.indian, and CompactStep helpers" {
+    assert NumberingSystem.parse("LATN") == .Some(.Latn) && NumberingSystem.Latn.as_str() == "latn"
+    assert NumberingSystem.parse("arab") == .Some(.Arab) && NumberingSystem.Arab.as_str() == "arab"
+    assert NumberingSystem.parse("ArabExt") == .Some(.ArabExt) && NumberingSystem.ArabExt.as_str() == "arabext"
+    assert NumberingSystem.parse("deva") == .Some(.Deva) && NumberingSystem.Deva.as_str() == "deva"
+    assert NumberingSystem.parse("BENG") == .Some(.Beng) && NumberingSystem.Beng.as_str() == "beng"
+    assert NumberingSystem.parse("unknown").is_none()
+
+    let ind = GroupingSpec.indian()
+    assert ind.primary == 3u8 && ind.secondary == 2u8 && ind.min_digits == 1u8
+    let step = CompactStep { divisor: 1000u64, suffix: "K" }
+    assert step.divisor == 1000u64 && step.suffix == "K"
+}

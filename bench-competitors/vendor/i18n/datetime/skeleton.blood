@@ -1,0 +1,221 @@
+/// Unicode CLDR v48 date/time skeletons (`yMd`, `yMMMd`, `MMMd`, `MMMEd`, `yMMM`, `yMMMM`,
+/// `yQQQ`, `jm`, `jms`, `yMMMdjm`) backed by `datetime/ldml_pattern.blood`, honoring locale
+/// field order, standalone vs format months/weekdays, and BCP 47 `-u-hc-*`.
+namespace i18n
+
+/// Canonical Unicode CLDR date and time skeletons.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DateSkeleton {
+    /// Numeric year, month, and day (`yMd`, e.g. `"12/26/2026"`, `"26.12.2026"`).
+    YMd
+    /// Year, abbreviated month, and day (`yMMMd`, e.g. `"Dec 26, 2026"`, `"26. Dez. 2026"`).
+    YMMMd
+    /// Abbreviated month and day (`MMMd`, e.g. `"Dec 26"`, `"12月26日"`).
+    MMMd
+    /// Abbreviated weekday, month, and day (`MMMEd`, e.g. `"Sat, Dec 26"`, `"12月26日(土)"`).
+    MMMEd
+    /// Year and abbreviated standalone month (`yMMM`, e.g. `"Dec 2026"`).
+    YMMM
+    /// Year and full standalone month (`yMMMM`, e.g. `"December 2026"`, `"grudzień 2026"`).
+    YMMMM
+    /// Year and abbreviated quarter (`yQQQ`, e.g. `"Q4 2026"`, `"2026/Q4"`).
+    YQQQ
+    /// Locale-appropriate hour and minute honoring `-u-hc-*` (`jm`, e.g. `"3:30\u{202F}PM"`, `"15:30"`).
+    Jm
+    /// Locale-appropriate hour, minute, and second honoring `-u-hc-*` (`jms`).
+    Jms
+    /// Combined year, abbreviated month, day, and locale hour/minute (`yMMMdjm`).
+    YMMMdJm
+}
+
+/// Parses a canonical CLDR skeleton string (`"yMMMd"`, `"MMMEd"`, `"yMMMM"`, `"yQQQ"`, `"jm"`, `"yMMMdjm"`, etc.).
+pub fn DateSkeleton.parse(skeleton: str) -> Option<DateSkeleton> {
+    match skeleton {
+        "yMd" => .Some(.YMd), "yMMMd" => .Some(.YMMMd), "MMMd" => .Some(.MMMd), "MMMEd" => .Some(.MMMEd)
+        "yMMM" => .Some(.YMMM), "yMMMM" => .Some(.YMMMM), "yQQQ" => .Some(.YQQQ)
+        "jm" => .Some(.Jm), "jms" => .Some(.Jms), "yMMMdjm" => .Some(.YMMMdJm)
+        _ => .None
+    }
+}
+
+/// Returns the canonical CLDR skeleton string (e.g. `"yMMMd"`, `"jm"`).
+pub fn DateSkeleton.as_str(skeleton: DateSkeleton) -> str {
+    match skeleton {
+        .YMd => "yMd", .YMMMd => "yMMMd", .MMMd => "MMMd", .MMMEd => "MMMEd"
+        .YMMM => "yMMM", .YMMMM => "yMMMM", .YQQQ => "yQQQ"
+        .Jm => "jm", .Jms => "jms", .YMMMdJm => "yMMMdjm"
+    }
+}
+
+priv fn effective_hour_cycle(locale: Locale) -> HourCycle {
+    match locale.extensions.hour_cycle {
+        .Some(hc) => hc
+        .None => if date_pattern_for(locale).hour12_default { .H12 } else { .H23 }
+    }
+}
+
+priv fn date_quarter_for(month: std.time.Month) -> Quarter {
+    if month <= 3u8 { .Q1 } else if month <= 6u8 { .Q2 } else if month <= 9u8 { .Q3 } else { .Q4 }
+}
+
+priv fn skeleton_table_id(locale: Locale, skeleton: DateSkeleton) -> u8 {
+    let hc = effective_hour_cycle(locale)
+    let is_12 = hc == .H11 || hc == .H12
+    match skeleton {
+        .YMd => 0u8
+        .YMMMd => 1u8
+        .MMMd => 2u8
+        .MMMEd => 3u8
+        .YMMM => 4u8
+        .YMMMM => 5u8
+        .YQQQ => 6u8
+        .Jm => if is_12 { 8u8 } else { 7u8 }
+        .Jms => if is_12 { 10u8 } else { 9u8 }
+        .YMMMdJm => 11u8
+    }
+}
+
+priv fn combine_dt_pattern_str(dt_join: str, date_pat: str, time_pat: str) -> str {
+    let raw: [u8] = dt_join
+    let p0 = find_placeholder_bytes(raw, 48u8)
+    let p1 = find_placeholder_bytes(raw, 49u8)
+    let out = std.bytes.Bytes.with_capacity(date_pat.len() + time_pat.len() + 8u64)
+    let n = raw.len()
+    if p0 + 3u64 <= n && p1 + 3u64 <= n {
+        if p1 < p0 {
+            out.push_bytes(raw[0u64..p1]); out.push_str(date_pat)
+            out.push_bytes(raw[(p1 + 3u64)..p0]); out.push_str(time_pat)
+            out.push_bytes(raw[(p0 + 3u64)..n])
+        } else {
+            out.push_bytes(raw[0u64..p0]); out.push_str(time_pat)
+            out.push_bytes(raw[(p0 + 3u64)..p1]); out.push_str(date_pat)
+            out.push_bytes(raw[(p1 + 3u64)..n])
+        }
+    } else {
+        out.push_str(date_pat); out.push_str(", "); out.push_str(time_pat)
+    }
+    (try out.into_str()).ok() ?? ""
+}
+
+priv fn cldr_baked_skeleton_pattern(locale: Locale, skeleton: DateSkeleton) -> str {
+    if skeleton == .YMMMdJm {
+        let dt_j = cldr_skeleton_str(locale, 11u8)
+        let d_p = cldr_skeleton_str(locale, 1u8)
+        let t_p = cldr_skeleton_str(locale, skeleton_table_id(locale, .Jm))
+        return combine_dt_pattern_str(dt_j, d_p, t_p)
+    }
+    cldr_skeleton_str(locale, skeleton_table_id(locale, skeleton))
+}
+
+/// Zero-allocation buffer writer for a civil `std.time.DateTime` using a CLDR `DateSkeleton`
+/// (`yMMMd`, `MMMEd`, `yMMMM`, `yQQQ`, `jm`, `yMMMdjm`, etc.), honoring locale order and `-u-hc-*`.
+pub fn format_datetime_skeleton_into(
+    locale: Locale,
+    dt: std.time.DateTime,
+    skeleton: DateSkeleton,
+    mut out: std.bytes.Bytes,
+) {
+    if skeleton == .YMMMdJm {
+        let (jo, jl) = cldr_skeleton_span(locale, 11u8)
+        let join_b = CLDR_SKEL_IV_STRS[jo..(jo + jl)]
+        let (doff, dlen) = cldr_skeleton_span(locale, 1u8)
+        let d_pat = CLDR_SKEL_IV_STRS[doff..(doff + dlen)]
+        let (toff, tlen) = cldr_skeleton_span(locale, skeleton_table_id(locale, .Jm))
+        let t_pat = CLDR_SKEL_IV_STRS[toff..(toff + tlen)]
+        let p0 = find_placeholder_bytes(join_b, 48u8)
+        let p1 = find_placeholder_bytes(join_b, 49u8)
+        let jn = join_b.len()
+        if p0 + 3u64 <= jn && p1 + 3u64 <= jn {
+            if p1 < p0 {
+                out.push_bytes(join_b[0u64..p1])
+                render_ldml_pattern_baked_into(locale, dt, dt, false, d_pat, mut out)
+                out.push_bytes(join_b[(p1 + 3u64)..p0])
+                render_ldml_pattern_baked_into(locale, dt, dt, false, t_pat, mut out)
+                out.push_bytes(join_b[(p0 + 3u64)..jn])
+            } else {
+                out.push_bytes(join_b[0u64..p0])
+                render_ldml_pattern_baked_into(locale, dt, dt, false, t_pat, mut out)
+                out.push_bytes(join_b[(p0 + 3u64)..p1])
+                render_ldml_pattern_baked_into(locale, dt, dt, false, d_pat, mut out)
+                out.push_bytes(join_b[(p1 + 3u64)..jn])
+            }
+        } else {
+            render_ldml_pattern_baked_into(locale, dt, dt, false, d_pat, mut out)
+            out.push_str(", ")
+            render_ldml_pattern_baked_into(locale, dt, dt, false, t_pat, mut out)
+        }
+        return
+    }
+    let (off, len) = cldr_skeleton_span(locale, skeleton_table_id(locale, skeleton))
+    render_ldml_pattern_baked_into(locale, dt, dt, false, CLDR_SKEL_IV_STRS[off..(off + len)], mut out)
+}
+
+/// Formats a civil `std.time.DateTime` using a CLDR `DateSkeleton`, honoring locale order and `-u-hc-*`.
+pub fn format_datetime_skeleton(locale: Locale, dt: std.time.DateTime, skeleton: DateSkeleton) -> str {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    format_datetime_skeleton_into(locale, dt, skeleton, mut out)
+    (try out.into_str()).ok() ?? ""
+}
+
+/// Zero-allocation buffer writer for a civil `std.time.Date` using a CLDR `DateSkeleton`.
+pub fn format_date_skeleton_into(
+    locale: Locale,
+    date: std.time.Date,
+    skeleton: DateSkeleton,
+    mut out: std.bytes.Bytes,
+) {
+    let dt = std.time.DateTime { date, time: std.time.TimeOfDay { hour: 0u8, minute: 0u8, second: 0u8, nano: 0u32 } }
+    format_datetime_skeleton_into(locale, dt, skeleton, mut out)
+}
+
+/// Formats a civil `std.time.Date` using a CLDR `DateSkeleton` (`yMMMd`, `MMMEd`, `yMMMM`, `yQQQ`, etc.).
+pub fn format_date_skeleton(locale: Locale, date: std.time.Date, skeleton: DateSkeleton) -> str {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    format_date_skeleton_into(locale, date, skeleton, mut out)
+    (try out.into_str()).ok() ?? ""
+}
+
+/// Buffer writer for a civil `std.time.DateTime` using a CLDR `DateSkeleton` via `service DataProvider`.
+pub fn format_datetime_skeleton_with_provider_into(
+    locale: Locale,
+    dt: std.time.DateTime,
+    skeleton: DateSkeleton,
+    mut out: std.bytes.Bytes,
+) needs { DataProvider } {
+    let pat = DataProvider.date_skeleton_pattern(locale, skeleton)
+    let pb: [u8] = pat
+    render_ldml_pattern_provider_into(locale, dt, dt, false, pb, mut out)
+}
+
+/// Formats a civil `std.time.DateTime` using a CLDR `DateSkeleton` via `service DataProvider`.
+pub fn format_datetime_skeleton_with_provider(
+    locale: Locale,
+    dt: std.time.DateTime,
+    skeleton: DateSkeleton,
+) -> str needs { DataProvider } {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    format_datetime_skeleton_with_provider_into(locale, dt, skeleton, mut out)
+    (try out.into_str()).ok() ?? ""
+}
+
+/// Buffer writer for a civil `std.time.Date` using a CLDR `DateSkeleton` via `service DataProvider`.
+pub fn format_date_skeleton_with_provider_into(
+    locale: Locale,
+    date: std.time.Date,
+    skeleton: DateSkeleton,
+    mut out: std.bytes.Bytes,
+) needs { DataProvider } {
+    let dt = std.time.DateTime { date, time: std.time.TimeOfDay { hour: 0u8, minute: 0u8, second: 0u8, nano: 0u32 } }
+    format_datetime_skeleton_with_provider_into(locale, dt, skeleton, mut out)
+}
+
+/// Formats a civil `std.time.Date` using a CLDR `DateSkeleton` via `service DataProvider`.
+pub fn format_date_skeleton_with_provider(
+    locale: Locale,
+    date: std.time.Date,
+    skeleton: DateSkeleton,
+) -> str needs { DataProvider } {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    format_date_skeleton_with_provider_into(locale, date, skeleton, mut out)
+    (try out.into_str()).ok() ?? ""
+}

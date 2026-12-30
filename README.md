@@ -130,19 +130,25 @@ blood run glotte.cli.main -- lsp
 
 ## Performance
 
-Measured with the head-to-head harness in `bench-competitors/` (Blood 0.0.28, Apple Silicon arm64, one `--samples 5` run; full table and method in [docs/internal/competition.md](docs/internal/competition.md)):
+Measured with the head-to-head harness in `bench-competitors/` (Blood 0.0.28, Apple Silicon arm64, five interleaved `--samples 5` runs; glotte vs blood-i18n v1.3.1 at upstream head, parla v0.10.0). Medians across the five runs, host load 16-20 during the window — compare ratios, not absolute ns; raw runs in `docs/internal/competition.md`:
 
 | Operation | glotte | blood-i18n | Winner |
 |---|---:|---:|---|
-| Plural triple (ar/sl/lt) | 8.82 ns | 11.34 ns | glotte |
-| List format (4 items) | 80.81 ns | 201.9 ns | glotte |
-| Currency (de-DE, EUR) | 353.3 ns | 1352.7 ns | glotte |
-| MF2 markup message | 771.3 ns | 11261 ns | glotte |
-| Number i64 (6 locales) | 159.6 ns | 178.4 ns | glotte |
-| Number decimal (6 locales) | 798.6 ns | 641.9 ns | blood-i18n |
-| Accept-Language lookup | 12674 ns | 4067 ns | blood-i18n |
+| Plural single (5 locales) | 16.9 ns | 26.1 ns | glotte |
+| Plural triple (ar/sl/lt) | 13.9 ns | 15.4 ns | glotte |
+| Plural triple (pl/ru/fr) | 16.9 ns | 17.7 ns | glotte |
+| List format (4 items) | 15.6 ns | 28.9 ns | glotte |
+| Currency (de-DE, EUR) | 35.1 ns | 48.9 ns | glotte |
+| Date format (en-US, Long) | 22.9 ns | 52.4 ns | glotte |
+| Locale parse (3 tags) | 64.2 ns | 96.2 ns | glotte |
+| MF2 markup message | 117.8 ns | 1440.1 ns | glotte |
+| MF2 plural message | 81.5 ns | 438.7 ns | glotte (parla 85.0 ns) |
+| Number Indian grouping | 40.8 ns | 41.2 ns | parity |
+| Number decimal (6 locales) | 255.9 ns | 250.4 ns | blood-i18n (near parity) |
+| Number i64 (6 locales) | 179.3 ns | 150.7 ns | blood-i18n |
+| Accept-Language lookup | 1522 ns | 379.7 ns | blood-i18n |
 
-Where blood-i18n wins (decimal formatting, Accept-Language) is recorded as an optimisation target rather than hidden. parla-blood has no runtime number, date, plural or list API to compare; the harness benchmarks what both sides actually expose.
+blood-i18n still wins number i64 and Accept-Language clearly; decimal and Indian grouping are at parity. parla-blood has no runtime number, date, plural or list API to compare; the harness benchmarks what both sides actually expose.
 
 ## Status
 

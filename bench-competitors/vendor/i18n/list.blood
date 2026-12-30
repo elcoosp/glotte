@@ -1,12 +1,69 @@
-/// Unicode CLDR list formatting (`Conjunction`, `Disjunction`, and `Unit`).
+/// Unicode CLDR list formatting (`Conjunction`, `Disjunction`, and `Unit`) with zero-alloc `*_into`.
 namespace i18n
 
 /// Semantic list conjunction type per CLDR `listPatterns`.
 @derive(Copy, Eq, Show)
 pub enum ListType {
+    /// Conjunctive list (e.g. `"A, B, and C"`).
     Conjunction
+    /// Disjunctive list (e.g. `"A, B, or C"`).
     Disjunction
+    /// Unit list (e.g. `"2 hr, 15 min, 30 sec"`).
     Unit
+}
+
+/// Semantic token category for `ListPart` (`Intl.ListFormat.formatToParts` parity).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ListPartKind {
+    /// An input list item.
+    Element
+    /// Localized separator or conjunction literal (e.g. `", "`, `", and "`, `" et "`).
+    Literal
+}
+
+/// A single typed text segment emitted by `format_list_to_parts`.
+@derive(Eq, Show)
+pub struct ListPart {
+    /// Semantic token category (`Element` or `Literal`).
+    pub kind: ListPartKind
+    /// Exact UTF-8 substring for this segment.
+    pub value: str
+}
+
+/// Concatenates all `ListPart` segments into a single string (guaranteed identical to `format_list`).
+pub fn list_parts_to_str(parts: [ListPart]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for p in parts { out.push_str(p.value) }
+    (try out.into_str()).ok() ?? ""
+}
+
+/// Formats `items` as a locale-appropriate list of structured `ListPart` segments.
+pub fn format_list_to_parts(locale: Locale, items: [str], list_type: ListType) -> Vec<ListPart> {
+    let parts: Vec<ListPart> = []
+    let n = items.len()
+    if n == 0u64 { return parts }
+    if n == 1u64 {
+        parts.push(ListPart { kind: .Element, value: items[0u64].clone() })
+        return parts
+    }
+    let pat = list_pattern_for(locale, list_type, items[n - 1u64])
+    if n == 2u64 {
+        parts.push(ListPart { kind: .Element, value: items[0u64].clone() })
+        if !pat.pair.is_empty() { parts.push(ListPart { kind: .Literal, value: pat.pair.clone() }) }
+        parts.push(ListPart { kind: .Element, value: items[1u64].clone() })
+        return parts
+    }
+    parts.push(ListPart { kind: .Element, value: items[0u64].clone() })
+    if !pat.start.is_empty() { parts.push(ListPart { kind: .Literal, value: pat.start.clone() }) }
+    let i = 1u64
+    while i + 1u64 < n {
+        parts.push(ListPart { kind: .Element, value: items[i].clone() })
+        let sep = if i + 2u64 < n { pat.middle.clone() } else { pat.end.clone() }
+        if !sep.is_empty() { parts.push(ListPart { kind: .Literal, value: sep }) }
+        i = i + 1u64
+    }
+    parts.push(ListPart { kind: .Element, value: items[n - 1u64].clone() })
+    parts
 }
 
 priv struct ListPattern {
@@ -14,6 +71,38 @@ priv struct ListPattern {
     start: str
     middle: str
     end: str
+}
+
+/// Zero-allocation buffer writer for CLDR list formatting when `out` has capacity.
+pub fn format_list_into(locale: Locale, items: [str], list_type: ListType, mut out: std.bytes.Bytes) {
+    let n = items.len()
+    if n == 0u64 {
+        return
+    }
+    if n == 1u64 {
+        out.push_str(items[0u64])
+        return
+    }
+    let pat = list_pattern_for(locale, list_type, items[n - 1u64])
+    if n == 2u64 {
+        out.push_str(items[0u64])
+        out.push_str(pat.pair)
+        out.push_str(items[1u64])
+        return
+    }
+    out.push_str(items[0u64])
+    out.push_str(pat.start)
+    let i = 1u64
+    while i + 1u64 < n {
+        out.push_str(items[i])
+        if i + 2u64 < n {
+            out.push_str(pat.middle)
+        } else {
+            out.push_str(pat.end)
+        }
+        i = i + 1u64
+    }
+    out.push_str(items[n - 1u64])
 }
 
 /// Formats `items` as a locale-appropriate list (`"A, B, and C"`, `"A, B et C"`, `"A、B和C"`).
@@ -25,30 +114,9 @@ pub fn format_list(locale: Locale, items: [str], list_type: ListType) -> str {
     if n == 1u64 {
         return items[0u64].clone()
     }
-    let pat = list_pattern_for(locale, list_type, items[n - 1u64])
-    if n == 2u64 {
-        let b = std.text.Builder.with_capacity(items[0u64].len() + pat.pair.len() + items[1u64].len())
-        b.push_str(items[0u64])
-        b.push_str(pat.pair)
-        b.push_str(items[1u64])
-        return b.finish()
-    }
-
-    let b = std.text.Builder.with_capacity(n * 12u64)
-    b.push_str(items[0u64])
-    b.push_str(pat.start)
-    let i = 1u64
-    while i + 1u64 < n {
-        b.push_str(items[i])
-        if i + 2u64 < n {
-            b.push_str(pat.middle)
-        } else {
-            b.push_str(pat.end)
-        }
-        i = i + 1u64
-    }
-    b.push_str(items[n - 1u64])
-    b.finish()
+    let out = std.bytes.Bytes.with_capacity(n * 12u64)
+    format_list_into(locale, items, list_type, mut out)
+    (try out.into_str()).ok() ?? ""
 }
 
 /// Returns true when Hebrew `Conjunction` omits the hyphen (`ו` instead of `ו-`):
@@ -73,75 +141,73 @@ priv fn he_conjunction_omits_hyphen(s: str) -> bool {
         || (cp >= 0xFB46u32 && cp <= 0xFB4Fu32)
 }
 
+priv fn list_pat_std(pair: str) -> ListPattern {
+    ListPattern { pair: pair.clone(), start: ", ", middle: ", ", end: pair.clone() }
+}
+
+priv fn list_pat_oxford(pair: str, end: str) -> ListPattern {
+    ListPattern { pair: pair.clone(), start: ", ", middle: ", ", end: end.clone() }
+}
+
 priv fn list_pattern_for(locale: Locale, list_type: ListType, last_item: str) -> ListPattern {
-    let lang = locale.language
+    let raw = locale.language.raw
     match list_type {
-        .Unit => match lang {
-            "zh" | "ja" => ListPattern { pair: "", start: "", middle: "", end: "" }
-            "ko" | "th" => ListPattern { pair: " ", start: " ", middle: " ", end: " " }
-            "ar" => ListPattern { pair: " و", start: "، و", middle: "، و", end: "، و" }
-            "he" => ListPattern { pair: ", ", start: ", ", middle: ", ", end: " ו-" }
-            _ => ListPattern { pair: ", ", start: ", ", middle: ", ", end: ", " }
+        .Unit => match raw {
+            0x7A68000000000000u64 | 0x6A61000000000000u64 => ListPattern { pair: "", start: "", middle: "", end: "" }
+            0x6B6F000000000000u64 | 0x7468000000000000u64 => ListPattern { pair: " ", start: " ", middle: " ", end: " " }
+            0x6172000000000000u64 => ListPattern { pair: " و", start: "، و", middle: "، و", end: "، و" }
+            0x6865000000000000u64 => list_pat_oxford(", ", " ו-")
+            _ => list_pat_std(", ")
         }
-        .Conjunction => match lang {
-            "en" => ListPattern { pair: " and ", start: ", ", middle: ", ", end: ", and " }
-            "es" => ListPattern { pair: " y ", start: ", ", middle: ", ", end: " y " }
-            "zh" => ListPattern { pair: "和", start: "、", middle: "、", end: "和" }
-            "hi" => ListPattern { pair: " और ", start: ", ", middle: ", ", end: ", और " }
-            "fr" => ListPattern { pair: " et ", start: ", ", middle: ", ", end: " et " }
-            "de" => ListPattern { pair: " und ", start: ", ", middle: ", ", end: " und " }
-            "ja" => ListPattern { pair: "、", start: "、", middle: "、", end: "、" }
-            "pt" => ListPattern { pair: " e ", start: ", ", middle: ", ", end: " e " }
-            "nl" => ListPattern { pair: " en ", start: ", ", middle: ", ", end: " en " }
-            "ko" => ListPattern { pair: " 및 ", start: ", ", middle: ", ", end: " 및 " }
-            "pl" => ListPattern { pair: " i ", start: ", ", middle: ", ", end: " i " }
-            "it" => ListPattern { pair: " e ", start: ", ", middle: ", ", end: " e " }
-            "ru" => ListPattern { pair: " и ", start: ", ", middle: ", ", end: " и " }
-            "uk" => ListPattern { pair: " і ", start: ", ", middle: ", ", end: " і " }
-            "tr" => ListPattern { pair: " ve ", start: ", ", middle: ", ", end: " ve " }
-            "id" => ListPattern { pair: " dan ", start: ", ", middle: ", ", end: ", dan " }
-            "vi" => ListPattern { pair: " và ", start: ", ", middle: ", ", end: " và " }
-            "sv" => ListPattern { pair: " och ", start: ", ", middle: ", ", end: " och " }
-            "da" => ListPattern { pair: " og ", start: ", ", middle: ", ", end: " og " }
-            "fi" => ListPattern { pair: " ja ", start: ", ", middle: ", ", end: " ja " }
-            "cs" => ListPattern { pair: " a ", start: ", ", middle: ", ", end: " a " }
-            "ro" => ListPattern { pair: " și ", start: ", ", middle: ", ", end: " și " }
-            "th" => ListPattern { pair: "และ", start: " ", middle: " ", end: " และ" }
-            "ar" => ListPattern { pair: " و", start: " و", middle: " و", end: " و" }
-            "he" => if he_conjunction_omits_hyphen(last_item) {
-                ListPattern { pair: " ו", start: ", ", middle: ", ", end: " ו" }
-            } else {
-                ListPattern { pair: " ו-", start: ", ", middle: ", ", end: " ו-" }
-            }
-            _ => ListPattern { pair: " and ", start: ", ", middle: ", ", end: ", and " }
+        .Conjunction => match raw {
+            0x6573000000000000u64 => list_pat_std(" y ")
+            0x7A68000000000000u64 => ListPattern { pair: "和", start: "、", middle: "、", end: "和" }
+            0x6869000000000000u64 => list_pat_oxford(" और ", ", और ")
+            0x6672000000000000u64 => list_pat_std(" et ")
+            0x6465000000000000u64 => list_pat_std(" und ")
+            0x6A61000000000000u64 => ListPattern { pair: "、", start: "、", middle: "、", end: "、" }
+            0x7074000000000000u64 | 0x6974000000000000u64 => list_pat_std(" e ")
+            0x6E6C000000000000u64 => list_pat_std(" en ")
+            0x6B6F000000000000u64 => list_pat_std(" 및 ")
+            0x706C000000000000u64 => list_pat_std(" i ")
+            0x7275000000000000u64 => list_pat_std(" и ")
+            0x756B000000000000u64 => list_pat_std(" і ")
+            0x7472000000000000u64 => list_pat_std(" ve ")
+            0x6964000000000000u64 => list_pat_oxford(" dan ", ", dan ")
+            0x7669000000000000u64 => list_pat_std(" và ")
+            0x7376000000000000u64 => list_pat_std(" och ")
+            0x6461000000000000u64 => list_pat_std(" og ")
+            0x6669000000000000u64 => list_pat_std(" ja ")
+            0x6373000000000000u64 => list_pat_std(" a ")
+            0x726F000000000000u64 => list_pat_std(" și ")
+            0x7468000000000000u64 => ListPattern { pair: "และ", start: " ", middle: " ", end: " และ" }
+            0x6172000000000000u64 => ListPattern { pair: " و", start: " و", middle: " و", end: " و" }
+            0x6865000000000000u64 => list_pat_std(if he_conjunction_omits_hyphen(last_item) { " ו" } else { " ו-" })
+            _ => list_pat_oxford(" and ", ", and ")
         }
-        .Disjunction => match lang {
-            "en" => ListPattern { pair: " or ", start: ", ", middle: ", ", end: ", or " }
-            "es" => ListPattern { pair: " o ", start: ", ", middle: ", ", end: " o " }
-            "zh" => ListPattern { pair: "或", start: "、", middle: "、", end: "或" }
-            "hi" => ListPattern { pair: " या ", start: ", ", middle: ", ", end: ", या " }
-            "fr" => ListPattern { pair: " ou ", start: ", ", middle: ", ", end: " ou " }
-            "de" => ListPattern { pair: " oder ", start: ", ", middle: ", ", end: " oder " }
-            "ja" => ListPattern { pair: "または", start: "、", middle: "、", end: "、または" }
-            "pt" => ListPattern { pair: " ou ", start: ", ", middle: ", ", end: " ou " }
-            "nl" => ListPattern { pair: " of ", start: ", ", middle: ", ", end: " of " }
-            "ko" => ListPattern { pair: " 또는 ", start: ", ", middle: ", ", end: " 또는 " }
-            "pl" => ListPattern { pair: " lub ", start: ", ", middle: ", ", end: " lub " }
-            "it" => ListPattern { pair: " o ", start: ", ", middle: ", ", end: " o " }
-            "ru" => ListPattern { pair: " или ", start: ", ", middle: ", ", end: " или " }
-            "uk" => ListPattern { pair: " або ", start: ", ", middle: ", ", end: " або " }
-            "tr" => ListPattern { pair: " veya ", start: ", ", middle: ", ", end: " veya " }
-            "id" => ListPattern { pair: " atau ", start: ", ", middle: ", ", end: ", atau " }
-            "vi" => ListPattern { pair: " hoặc ", start: ", ", middle: ", ", end: " hoặc " }
-            "sv" => ListPattern { pair: " eller ", start: ", ", middle: ", ", end: " eller " }
-            "da" => ListPattern { pair: " eller ", start: ", ", middle: ", ", end: " eller " }
-            "fi" => ListPattern { pair: " tai ", start: ", ", middle: ", ", end: " tai " }
-            "cs" => ListPattern { pair: " nebo ", start: ", ", middle: ", ", end: " nebo " }
-            "ro" => ListPattern { pair: " sau ", start: ", ", middle: ", ", end: " sau " }
-            "th" => ListPattern { pair: "หรือ", start: " ", middle: " ", end: " หรือ" }
-            "ar" => ListPattern { pair: " أو ", start: " أو ", middle: " أو ", end: " أو " }
-            "he" => ListPattern { pair: " או ", start: ", ", middle: ", ", end: " או " }
-            _ => ListPattern { pair: " or ", start: ", ", middle: ", ", end: ", or " }
+        .Disjunction => match raw {
+            0x6573000000000000u64 | 0x6974000000000000u64 => list_pat_std(" o ")
+            0x7A68000000000000u64 => ListPattern { pair: "或", start: "、", middle: "、", end: "或" }
+            0x6869000000000000u64 => list_pat_oxford(" या ", ", या ")
+            0x6672000000000000u64 | 0x7074000000000000u64 => list_pat_std(" ou ")
+            0x6465000000000000u64 => list_pat_std(" oder ")
+            0x6A61000000000000u64 => ListPattern { pair: "または", start: "、", middle: "、", end: "、または" }
+            0x6E6C000000000000u64 => list_pat_std(" of ")
+            0x6B6F000000000000u64 => list_pat_std(" 또는 ")
+            0x706C000000000000u64 => list_pat_std(" lub ")
+            0x7275000000000000u64 => list_pat_std(" или ")
+            0x756B000000000000u64 => list_pat_std(" або ")
+            0x7472000000000000u64 => list_pat_std(" veya ")
+            0x6964000000000000u64 => list_pat_oxford(" atau ", ", atau ")
+            0x7669000000000000u64 => list_pat_std(" hoặc ")
+            0x7376000000000000u64 | 0x6461000000000000u64 => list_pat_std(" eller ")
+            0x6669000000000000u64 => list_pat_std(" tai ")
+            0x6373000000000000u64 => list_pat_std(" nebo ")
+            0x726F000000000000u64 => list_pat_std(" sau ")
+            0x7468000000000000u64 => ListPattern { pair: "หรือ", start: " ", middle: " ", end: " หรือ" }
+            0x6172000000000000u64 => ListPattern { pair: " أو ", start: " أو ", middle: " أو ", end: " أو " }
+            0x6865000000000000u64 => list_pat_std(" או ")
+            _ => list_pat_oxford(" or ", ", or ")
         }
     }
 }

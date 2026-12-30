@@ -1,0 +1,268 @@
+/// GNU Gettext `.po` plural-to-MF2 lowering, safe cardinal plural export, and
+/// CLDR-aligned `Plural-Forms` header expressions across all CLDR plural families.
+namespace i18n
+
+priv fn build_po_plural_mf2(
+    locale: Locale,
+    is_base: bool,
+    msgid: str,
+    msgid_plural: str,
+    plurals: [(u64, str)],
+) -> Option<(str, Option<str>)> {
+    let forms: Vec<str> = []
+    let max_idx = 0u64
+    let any_nonempty = false
+    let i = 0u64
+    while i < plurals.len() {
+        if plurals[i].0 >= max_idx { max_idx = plurals[i].0 + 1u64 }
+        if !plurals[i].1.is_empty() { any_nonempty = true }
+        i = i + 1u64
+    }
+    if !any_nonempty {
+        if !is_base { return .None }
+        forms.push(msgid.clone())
+        forms.push(msgid_plural.clone())
+    } else {
+        let fi = 0u64
+        while fi < max_idx {
+            let val = ""
+            let j = 0u64
+            while j < plurals.len() {
+                if plurals[j].0 == fi { val = plurals[j].1.clone() }
+                j = j + 1u64
+            }
+            forms.push(move val)
+            fi = fi + 1u64
+        }
+    }
+    if forms.is_empty() { return .None }
+
+    let pvar = detect_po_plural_var(msgid, msgid_plural, forms.view_of())
+    let req = required_plural_categories(locale, false)
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str(".input {$$")
+    out.push_str(pvar)
+    out.push_str(" :number}\n.match $$")
+    out.push_str(pvar)
+
+    let count = forms.len()
+    if count == 1u64 {
+        out.push_str("\n* {{")
+        push_po_branch_as_mf2(forms[0u64], pvar, mut out)
+        out.push_str("}}")
+    } else {
+        let last_form = forms[count - 1u64]
+        let ri = 0u64
+        while ri < req.len() {
+            let cat = req[ri]
+            let chosen = if cat == .Other {
+                last_form
+            } else if ri + 1u64 < count {
+                forms[ri]
+            } else {
+                last_form
+            }
+            out.push_byte(10u8)
+            if cat == .Other { out.push_byte(42u8) } else { out.push_str(cat.as_str()) }
+            out.push_str(" {{")
+            push_po_branch_as_mf2(chosen, pvar, mut out)
+            out.push_str("}}")
+            ri = ri + 1u64
+        }
+    }
+    .Some(((try out.into_str()).ok() ?? "", .Some(move pvar)))
+}
+
+priv fn detect_po_plural_var(msgid: str, msgid_plural: str, forms: [str]) -> str {
+    if find_first_placeholder_name(msgid_plural) is .Some(v) { return v }
+    if find_first_placeholder_name(msgid) is .Some(v) { return v }
+    let i = 0u64
+    while i < forms.len() {
+        if find_first_placeholder_name(forms[i]) is .Some(v) { return v }
+        i = i + 1u64
+    }
+    "n"
+}
+
+priv fn find_first_placeholder_name(s: str) -> Option<str> {
+    let raw: [u8] = s
+    let n = raw.len()
+    let i = 0u64
+    while i < n {
+        if raw[i] == 123u8 {
+            let p = i + 1u64
+            if p < n && raw[p] == 36u8 { p = p + 1u64 }
+            let ns = p
+            while p < n && is_ident_byte(raw[p], p == ns) { p = p + 1u64 }
+            if p > ns && p < n && (raw[p] == 125u8 || is_ws(raw[p]) || raw[p] == 58u8) {
+                return .Some(s[ns..p].clone())
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn push_po_branch_as_mf2(text: str, pvar: str, mut out: std.bytes.Bytes) {
+    let raw: [u8] = text
+    let n = raw.len()
+    let i = 0u64
+    while i < n {
+        let b = raw[i]
+        if b == 92u8 {
+            out.push_str("\\\\")
+            i = i + 1u64
+            continue
+        }
+        if b == 123u8 {
+            if i + 1u64 < n && (raw[i + 1u64] == 36u8 || raw[i + 1u64] == 35u8 || raw[i + 1u64] == 47u8) {
+                let close = i + 2u64
+                while close < n && raw[close] != 125u8 { close = close + 1u64 }
+                if close < n {
+                    out.push_str(text[i..(close + 1u64)])
+                    i = close + 1u64
+                    continue
+                }
+            }
+            let p = i + 1u64
+            let ns = p
+            while p < n && is_ident_byte(raw[p], p == ns) { p = p + 1u64 }
+            if p > ns && p < n && raw[p] == 125u8 {
+                out.push_str("{$$")
+                out.push_str(text[ns..p])
+                out.push_byte(125u8)
+                i = p + 1u64
+                continue
+            }
+            out.push_str("\\{")
+            i = i + 1u64
+            continue
+        }
+        if b == 125u8 {
+            out.push_str("\\}")
+            i = i + 1u64
+            continue
+        }
+        if b == 37u8 && i + 1u64 < n {
+            let nb = raw[i + 1u64]
+            if nb == 37u8 { out.push_byte(37u8); i = i + 2u64; continue }
+            if nb == 100u8 || nb == 105u8 || nb == 117u8 {
+                out.push_str("{$$")
+                out.push_str(pvar)
+                out.push_byte(125u8)
+                i = i + 2u64
+                continue
+            }
+            if (nb == 108u8 || nb == 122u8) && i + 2u64 < n {
+                let n2 = raw[i + 2u64]
+                if n2 == 100u8 || n2 == 105u8 || n2 == 117u8 {
+                    out.push_str("{$$")
+                    out.push_str(pvar)
+                    out.push_byte(125u8)
+                    i = i + 3u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i = i + 1u64
+    }
+}
+
+/// Safely extracts `msgstr[0..nplurals]` only when `tpl` is a pure single-selector
+/// cardinal plural `.match` with no exact-number branches or non-plural selectors.
+/// Non-plural `.match` (e.g. `:string` gender), ordinal plurals, or exact-number
+/// overrides (`0 {{No items}}`) return `.None` so they export losslessly as raw `msgstr`.
+priv fn extract_po_plural_export(tpl: str, req: [PluralCategory]) -> Option<Vec<str>> {
+    if !is_mf2_template(tpl) { return .None }
+    let .Ok(msg) = (try parse_mf2_message(tpl)) else { return .None }
+    if msg.selectors.len() != 1u64 || msg.variants.is_empty() { return .None }
+    let (is_plural, is_ordinal) = classify_mf2_selector_decl(
+        msg.selectors[0u64], msg.decls.view_of(), msg.variants.view_of(), 0u64,
+    )
+    if !is_plural || is_ordinal { return .None }
+
+    // Reject if any non-wildcard variant key is not a standard CLDR cardinal keyword
+    // (preserves exact numeric keys like `0` or custom keys without silent data loss).
+    let default_body = ""
+    let vi = 0u64
+    while vi < msg.variants.len() {
+        let v = msg.variants[vi]
+        if v.keys.len() != 1u64 { return .None }
+        if is_catchall_key(v.keys[0u64], v.key_quoted[0u64]) {
+            default_body = tpl[v.body_start..v.body_end].clone()
+        } else if parse_plural_category_exact(v.keys[0u64]).is_none() {
+            return .None
+        }
+        vi = vi + 1u64
+    }
+
+    let forms: Vec<str> = Vec.with_capacity<str>(req.len())
+    let ri = 0u64
+    while ri < req.len() {
+        let want = if req[ri] == .Other { "*" } else { req[ri].as_str() }
+        let chosen = default_body.clone()
+        let vj = 0u64
+        while vj < msg.variants.len() {
+            let v = msg.variants[vj]
+            let is_match = if req[ri] == .Other {
+                is_catchall_key(v.keys[0u64], v.key_quoted[0u64]) || v.keys[0u64] == "other"
+            } else {
+                !is_catchall_key(v.keys[0u64], v.key_quoted[0u64]) && v.keys[0u64] == want
+            }
+            if is_match {
+                chosen = tpl[v.body_start..v.body_end].clone()
+                break
+            }
+            vj = vj + 1u64
+        }
+        forms.push(move chosen)
+        ri = ri + 1u64
+    }
+    .Some(move forms)
+}
+
+/// Emits a CLDR-aligned GNU Gettext `Plural-Forms` expression whose integer outputs
+/// (`0..nplurals-1`) match the exact category order of `required_plural_categories(locale, false)`.
+priv fn gettext_plural_expr(locale: Locale, nplurals: u64) -> str {
+    let lang = locale.language_code()
+    if nplurals <= 1u64 { return "0" }
+    if nplurals == 2u64 {
+        return match lang {
+            "hi" | "fa" | "bn" | "gu" | "kn" | "mr" | "zu" | "hy" => "(n > 1)"
+            _ => "(n != 1)"
+        }
+    }
+    if nplurals == 3u64 {
+        return match lang {
+            "fr" | "pt" => "(n == 0 || n == 1 ? 0 : n != 0 && n % 1000000 == 0 ? 1 : 2)"
+            "es" | "it" => "(n == 1 ? 0 : n != 0 && n % 1000000 == 0 ? 1 : 2)"
+            "ro" => "(n==1 ? 0 : (n==0 || (n%100>=1 && n%100<=19)) ? 1 : 2)"
+            "hr" | "sr" | "bs" => "(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<12 || n%100>14) ? 1 : 2)"
+            "he" => "(n==1 ? 0 : n==2 ? 1 : 2)"
+            "lv" => "(n%10==0 || (n%100>=11 && n%100<=19) ? 0 : n%10==1 && n%100!=11 ? 1 : 2)"
+            _ => "(n==1 ? 0 : 2)"
+        }
+    }
+    if nplurals == 4u64 {
+        return match lang {
+            "pl" => "(n==1 ? 0 : (n%10>=2 && n%10<=4 && (n%100<12 || n%100>14)) ? 1 : n!=1 && (n%10>=0 && n%10<=1) || (n%10>=5 && n%10<=9) || (n%100>=12 && n%100<=14) ? 2 : 3)"
+            "ru" | "uk" | "be" => "(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<12 || n%100>14) ? 1 : n%10==0 || (n%10>=5 && n%10<=9) || (n%100>=11 && n%100<=14) ? 2 : 3)"
+            "cs" | "sk" => "(n==1 ? 0 : (n>=2 && n<=4) ? 1 : 3)"
+            "sl" => "(n%100==1 ? 0 : n%100==2 ? 1 : n%100==3 || n%100==4 ? 2 : 3)"
+            "lt" => "(n%10==1 && (n%100<11 || n%100>19) ? 0 : n%10>=2 && n%10<=9 && (n%100<11 || n%100>19) ? 1 : 3)"
+            _ => "(n==1 ? 0 : 3)"
+        }
+    }
+    if nplurals == 5u64 {
+        return match lang {
+            "ga" => "(n==1 ? 0 : n==2 ? 1 : n>=3 && n<=6 ? 2 : n>=7 && n<=10 ? 3 : 4)"
+            _ => "(n==1 ? 0 : 4)"
+        }
+    }
+    match lang {
+        "ar" => "(n==0 ? 0 : n==1 ? 1 : n==2 ? 2 : n%100>=3 && n%100<=10 ? 3 : n%100>=11 ? 4 : 5)"
+        "cy" => "(n==0 ? 0 : n==1 ? 1 : n==2 ? 2 : n==3 ? 3 : n==6 ? 4 : 5)"
+        _ => "(n==0 ? 0 : n==1 ? 1 : 5)"
+    }
+}

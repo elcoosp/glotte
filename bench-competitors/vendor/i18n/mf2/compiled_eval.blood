@@ -1,0 +1,427 @@
+/// Fast evaluator for pre-compiled `CompiledMessage` IR supporting zero-allocation
+/// `format_into` (plain text), `format_html_into` (XSS-safe HTML with `<bdi>` isolation),
+/// and `format_parts`.
+namespace i18n
+
+/// Evaluates `msg` for `locale` and `args`, writing plain text directly into `out`.
+/// Performs zero heap allocations when `out` has sufficient capacity (for static options).
+pub fn CompiledMessage.format_into(
+    msg: CompiledMessage,
+    locale: Locale,
+    args: [ArgEntry],
+    mut out: std.bytes.Bytes,
+) {
+    provide { DataProvider.Baked, Mf2Functions.Empty } {
+        eval_compiled_root_into(msg, locale, args, false, mut out)
+    }
+}
+
+/// Evaluates `msg` for `locale` and `args` into an owned plain-text `str`.
+pub fn CompiledMessage.format(
+    msg: CompiledMessage,
+    locale: Locale,
+    args: [ArgEntry],
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(msg.text_pool.len() + 32u64)
+    msg.format_into(locale, args, mut out)
+    (try out.into_str()).ok() ?? ""
+}
+
+/// Evaluates `msg` for `locale` and `args`, writing XSS-safe HTML directly into `out`
+/// without building an intermediate `Vec<MessagePart>`.
+pub fn CompiledMessage.format_html_into(
+    msg: CompiledMessage,
+    locale: Locale,
+    args: [ArgEntry],
+    mut out: std.bytes.Bytes,
+) {
+    provide { DataProvider.Baked, Mf2Functions.Empty } {
+        eval_compiled_root_into(msg, locale, args, true, mut out)
+    }
+}
+
+/// Evaluates `msg` into a sealed, XSS-safe `html.Html` value.
+pub fn CompiledMessage.format_html(
+    msg: CompiledMessage,
+    locale: Locale,
+    args: [ArgEntry],
+) -> html.Html {
+    let out = std.bytes.Bytes.with_capacity(msg.text_pool.len() + 48u64)
+    msg.format_html_into(locale, args, mut out)
+    let text = (try out.into_str()).ok() ?? ""
+    html.Html.raw_trusted(move text)
+}
+
+/// Evaluates `msg` for `locale` and `args` into structured `MessagePart` segments.
+pub fn CompiledMessage.format_parts(
+    msg: CompiledMessage,
+    locale: Locale,
+    args: [ArgEntry],
+) -> Vec<MessagePart> {
+    provide { DataProvider.Baked, Mf2Functions.Empty } {
+        msg.format_parts_with_providers(locale, args)
+    }
+}
+
+priv fn select_compiled_root_ops(msg: CompiledMessage, locale: Locale, args: [ArgEntry]) -> (u32, u32) needs { DataProvider, Mf2Functions } {
+    if msg.selectors.is_empty() {
+        return (msg.root_op_start, msg.root_op_len)
+    }
+    let chosen = select_compiled_variant(msg, locale, args)
+    let v = msg.variants[chosen]
+    (v.op_start, v.op_len)
+}
+
+priv fn eval_compiled_root_into(
+    msg: CompiledMessage,
+    locale: Locale,
+    args: [ArgEntry],
+    escape_html: bool,
+    mut out: std.bytes.Bytes,
+) needs { DataProvider, Mf2Functions } {
+    let (op_start, op_len) = select_compiled_root_ops(msg, locale, args)
+    eval_ops_into(msg, locale, op_start, op_len, args, .None, escape_html, mut out)
+}
+
+priv fn eval_ops_into(
+    msg: CompiledMessage,
+    locale: Locale,
+    op_start: u32,
+    op_len: u32,
+    args: [ArgEntry],
+    pound_arg: Option<u16>,
+    escape_html: bool,
+    mut out: std.bytes.Bytes,
+) needs { DataProvider, Mf2Functions } {
+    let i = op_start.to_u64()
+    let end = i + op_len.to_u64()
+    while i < end {
+        match msg.ops[i] {
+            .Literal { start, len, needs_html_escape } => {
+                let s = pool_slice(msg, start, len)
+                if escape_html && needs_html_escape {
+                    emit_html_text_with_bdi(s, mut out)
+                } else {
+                    out.push_str(s)
+                }
+            }
+            .Pound => {
+                if pound_arg is .Some(pa) {
+                    emit_arg_default_into(msg, locale, pa, args, "0", escape_html, mut out)
+                }
+            }
+            .Expr { expr_idx } => {
+                eval_compiled_expr_wrapped_into(msg, locale, msg.exprs[expr_idx.to_u64()], args, escape_html, mut out)
+            }
+            .OpenTag { tag_idx } => {
+                if escape_html { emit_compiled_open_tag_html(msg, locale, msg.tags[tag_idx.to_u64()], args, mut out) }
+            }
+            .CloseTag { tag_idx } => {
+                if escape_html {
+                    let close_s = html_tag_name(msg.tags[tag_idx.to_u64()].html_tag)
+                    if !close_s.is_empty() { out.push_str("</"); out.push_str(close_s); out.push_byte(62u8) }
+                }
+            }
+            .StandaloneTag { tag_idx } => {
+                if escape_html {
+                    let st_s = html_tag_name(msg.tags[tag_idx.to_u64()].html_tag)
+                    if !st_s.is_empty() { out.push_byte(60u8); out.push_str(st_s); out.push_byte(62u8) }
+                }
+            }
+            .IcuBranch { node_idx } => {
+                let node = msg.icu_nodes[node_idx.to_u64()]
+                let br_idx = select_compiled_icu_branch(msg, locale, node, args)
+                let br = msg.icu_branches[br_idx]
+                let next_pound: Option<u16> = if node.kind != .Select { .Some(node.arg_idx) } else { pound_arg }
+                eval_ops_into(msg, locale, br.op_start, br.op_len, args, next_pound, escape_html, mut out)
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn eval_ops_parts(
+    msg: CompiledMessage,
+    locale: Locale,
+    op_start: u32,
+    op_len: u32,
+    args: [ArgEntry],
+    mut parts: Vec<MessagePart>,
+) needs { DataProvider, Mf2Functions } {
+    let i = op_start.to_u64()
+    let end = i + op_len.to_u64()
+    let tmp = std.bytes.Bytes.with_capacity(32u64)
+    while i < end {
+        match msg.ops[i] {
+            .Literal { start, len, needs_html_escape: _ } => push_text_part(mut parts, pool_slice(msg, start, len).to_owned())
+            .Expr { expr_idx } => {
+                tmp.clear()
+                eval_compiled_expr_wrapped_into(msg, locale, msg.exprs[expr_idx.to_u64()], args, false, mut tmp)
+                push_text_part(mut parts, (try tmp.to_str()).ok() ?? "")
+            }
+            .OpenTag { tag_idx } => {
+                let tag = msg.tags[tag_idx.to_u64()]
+                let attrs = resolve_compiled_tag_attrs(msg, locale, tag, args)
+                parts.push(.OpenTag { name: pool_slice(msg, tag.name_start, tag.name_len).to_owned(), attrs: move attrs })
+            }
+            .CloseTag { tag_idx } => {
+                let tag = msg.tags[tag_idx.to_u64()]
+                parts.push(.CloseTag { name: pool_slice(msg, tag.name_start, tag.name_len).to_owned() })
+            }
+            .StandaloneTag { tag_idx } => {
+                let tag = msg.tags[tag_idx.to_u64()]
+                let attrs = resolve_compiled_tag_attrs(msg, locale, tag, args)
+                parts.push(.StandaloneTag { name: pool_slice(msg, tag.name_start, tag.name_len).to_owned(), attrs: move attrs })
+            }
+            _ => ()
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn pool_slice(msg: CompiledMessage, start: u32, len: u32) -> view str {
+    let s = start.to_u64()
+    msg.text_pool[s..(s + len.to_u64())]
+}
+
+priv fn find_arg_idx(msg: CompiledMessage, arg_idx: u16, args: [ArgEntry]) -> Option<u64> {
+    let want = msg.arg_names[arg_idx.to_u64()]
+    let i = 0u64
+    while i < args.len() {
+        if args[i].name == want { return .Some(i) }
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < args.len() {
+        if nfc_eq(args[j].name, want) { return .Some(j) }
+        j = j + 1u64
+    }
+    .None
+}
+
+/// Evaluates `expr` and applies automatic BiDi isolation (`FSI`/`LRI`/`RLI`..`PDI` for
+/// plain text, `<bdi>`/`<bdi dir="ltr">`/`<bdi dir="rtl">` for HTML) in-place with zero allocs.
+priv fn eval_compiled_expr_wrapped_into(
+    msg: CompiledMessage,
+    locale: Locale,
+    expr: CompiledExpr,
+    args: [ArgEntry],
+    escape_html: bool,
+    mut out: std.bytes.Bytes,
+) needs { DataProvider, Mf2Functions } {
+    let spec = resolve_dynamic_spec(msg, locale, expr.spec, args)
+    let eff_dir = spec.bidi_dir
+    if eff_dir == 255u8 {
+        if expr.operand is .Decl(di) {
+            let dspec = resolve_dynamic_spec(msg, locale, msg.decls[di.to_u64()].eff_spec, args)
+            if dspec.bidi_dir != 255u8 { eff_dir = dspec.bidi_dir }
+        }
+    }
+    let start = out.len()
+    eval_compiled_expr_into(msg, locale, expr, spec, args, escape_html, mut out)
+    if !msg.is_mf2 || eff_dir == 3u8 { return }
+    let need_wrap = false
+    let wrap_mode = 0u8
+    if eff_dir != 255u8 {
+        need_wrap = true
+        wrap_mode = eff_dir
+    } else if out.len() > start {
+        let span = out.view_range(start, out.len())
+        let det_opt = if escape_html { detect_direction_html_escaped(span) } else { detect_direction_bytes(span) }
+        if det_opt is .Some(det) {
+            if det != locale.direction() { need_wrap = true; wrap_mode = 0u8 }
+        }
+    }
+    if need_wrap {
+        let (pfx, sfx) = if escape_html {
+            if wrap_mode == 1u8 { ("<bdi dir=\"ltr\">", "</bdi>") }
+            else if wrap_mode == 2u8 { ("<bdi dir=\"rtl\">", "</bdi>") }
+            else { ("<bdi>", "</bdi>") }
+        } else {
+            if wrap_mode == 1u8 { (BIDI_LRI, BIDI_PDI) }
+            else if wrap_mode == 2u8 { (BIDI_RLI, BIDI_PDI) }
+            else { (BIDI_FSI, BIDI_PDI) }
+        }
+        wrap_span_in_place_into(mut out, start, pfx, sfx)
+    }
+}
+
+priv fn emit_compiled_text_into(s: str, escape_html: bool, mut out: std.bytes.Bytes) {
+    if escape_html { emit_html_text_with_bdi(s, mut out) } else { out.push_str(s) }
+}
+
+priv fn emit_arg_default_into(
+    msg: CompiledMessage,
+    locale: Locale,
+    arg_idx: u16,
+    args: [ArgEntry],
+    fallback: str,
+    escape_html: bool,
+    mut out: std.bytes.Bytes,
+) needs { DataProvider } {
+    let .Some(ai) = find_arg_idx(msg, arg_idx, args) else {
+        emit_compiled_text_into(fallback, escape_html, mut out)
+        return
+    }
+    let start = out.len()
+    match args[ai].value {
+        .Text(s) => { emit_compiled_text_into(s, escape_html, mut out); return }
+        .Int(v) => format_i64_with_provider_into(locale, v, mut out)
+        .UInt(v) => format_u64_with_provider_into(locale, v, mut out)
+        .Decimal(d) => format_decimal_with_provider_into(locale, d, NumberOptions.default(), mut out)
+        .Date(d) => format_date_with_provider_into(locale, d, .Medium, mut out)
+        .Time(t) => format_time_with_provider_into(locale, t, .Short, .Auto, mut out)
+        .DateTime(dt) => format_datetime_with_provider_into(locale, dt, .Medium, .Short, mut out)
+        .List(items) => {
+            if escape_html {
+                emit_compiled_text_into(format_list(locale, items.view_of(), .Conjunction), true, mut out)
+                return
+            }
+            format_list_into(locale, items.view_of(), .Conjunction, mut out)
+            return
+        }
+        .Unit { value, unit } => {
+            if format_mf2_unit_into(locale, .Some(.Unit { value, unit: unit.clone() }), .None, .None, .None, .None, true, mut out).is_err() {
+                out.truncate(start)
+                emit_compiled_text_into(fallback, escape_html, mut out)
+                return
+            }
+        }
+    }
+    if escape_html { escape_html_span_in_place_into(mut out, start) }
+}
+
+priv fn resolve_dynamic_spec(
+    msg: CompiledMessage,
+    locale: Locale,
+    base_spec: CompiledFormatSpec,
+    args: [ArgEntry],
+) -> CompiledFormatSpec needs { DataProvider, Mf2Functions } {
+    if base_spec.dyn_opt_len == 0u16 { return base_spec }
+    let spec = base_spec
+    let start = base_spec.dyn_opt_start.to_u64()
+    let end = start + base_spec.dyn_opt_len.to_u64()
+    let i = start
+    while i < end {
+        let dop = msg.dyn_opts[i]
+        let val = resolve_operand_str_val(msg, locale, dop.target, args)
+        apply_compiled_opt_by_key(mut spec, dop.key, val)
+        i = i + 1u64
+    }
+    spec
+}
+
+priv fn eval_compiled_expr_into(
+    msg: CompiledMessage,
+    locale: Locale,
+    expr: CompiledExpr,
+    spec: CompiledFormatSpec,
+    args: [ArgEntry],
+    escape_html: bool,
+    mut out: std.bytes.Bytes,
+) needs { DataProvider, Mf2Functions } {
+    if spec.kind == .None {
+        match expr.operand {
+            .Empty => ()
+            .Literal { start, len } => emit_compiled_text_into(pool_slice(msg, start, len), escape_html, mut out)
+            .Arg(ai) => emit_arg_default_into(msg, locale, ai, args, pool_slice(msg, expr.fallback_start, expr.fallback_len), escape_html, mut out)
+            .Decl(di) => {
+                let d_expr = msg.exprs[msg.decls[di.to_u64()].expr_idx.to_u64()]
+                let d_spec = resolve_dynamic_spec(msg, locale, d_expr.spec, args)
+                eval_compiled_expr_into(msg, locale, d_expr, d_spec, args, escape_html, mut out)
+            }
+        }
+        return
+    }
+
+    let raw_src = match expr.operand {
+        .Decl(di) => msg.decls[di.to_u64()].eff_raw_source
+        other => other
+    }
+    let fb = pool_slice(msg, expr.fallback_start, expr.fallback_len)
+
+    if spec.kind == .String {
+        emit_operand_raw_str_into(msg, raw_src, args, fb, escape_html, mut out)
+        return
+    }
+    if spec.kind == .Custom {
+        let fn_name = pool_slice(msg, spec.str_opt_start, spec.str_opt_len.to_u32()).to_owned()
+        let ctx = build_compiled_custom_ctx(msg, locale, fn_name, raw_src, spec, args)
+        match Mf2Functions.format_value(ctx) {
+            .Ok(s) => emit_compiled_text_into(s, escape_html, mut out)
+            .Err(_) => emit_compiled_text_into(fb, escape_html, mut out)
+        }
+        return
+    }
+    if spec.kind == .Date || spec.kind == .Time || spec.kind == .DateTime || spec.kind == .List || spec.kind == .Unit {
+        eval_compiled_extended_into(msg, locale, spec, raw_src, fb, args, escape_html, mut out)
+        return
+    }
+
+    let dec_opt = operand_to_decimal_resolved(msg, locale, expr.operand, args, 0u64)
+    let .Some(dec) = dec_opt else {
+        if !msg.is_mf2 {
+            if raw_src is .Arg(ai) {
+                if find_arg_idx(msg, ai, args) is .Some(idx) {
+                    if args[idx].value is .Text(s) { emit_compiled_text_into(s, escape_html, mut out); return }
+                }
+            }
+        }
+        emit_compiled_text_into(fb, escape_html, mut out)
+        return
+    }
+
+    let start = out.len()
+    if !format_compiled_numeric_into(msg, locale, spec, raw_src, dec, args, mut out) {
+        out.truncate(start)
+        emit_compiled_text_into(fb, escape_html, mut out)
+        return
+    }
+    if escape_html { escape_html_span_in_place_into(mut out, start) }
+}
+
+priv fn resolve_compiled_tag_attrs(
+    msg: CompiledMessage,
+    locale: Locale,
+    tag: CompiledTag,
+    args: [ArgEntry],
+) -> Vec<TagAttr> needs { DataProvider, Mf2Functions } {
+    let attrs: Vec<TagAttr> = []
+    let start = tag.attr_start.to_u64()
+    let end = start + tag.attr_len.to_u64()
+    let i = start
+    while i < end {
+        let a = msg.tag_attrs[i]
+        attrs.push(TagAttr {
+            name: pool_slice(msg, a.name_start, a.name_len).to_owned()
+            value: resolve_operand_str_val(msg, locale, a.val_operand, args)
+        })
+        i = i + 1u64
+    }
+    attrs
+}
+
+priv fn emit_compiled_open_tag_html(
+    msg: CompiledMessage,
+    locale: Locale,
+    tag: CompiledTag,
+    args: [ArgEntry],
+    mut out: std.bytes.Bytes,
+) needs { DataProvider, Mf2Functions } {
+    if tag.html_tag == .None { return }
+    let nm = html_tag_name(tag.html_tag)
+    if tag.attr_len == 0u16 {
+        out.push_byte(60u8); out.push_str(nm); out.push_byte(62u8)
+        return
+    }
+    let attrs = resolve_compiled_tag_attrs(msg, locale, tag, args)
+    emit_safe_open_tag(nm, attrs.view_of(), mut out)
+}
+
+priv fn html_tag_name(t: HtmlTagKind) -> str {
+    match t {
+        .B => "b", .Strong => "strong", .I => "i", .Em => "em", .U => "u", .Del => "del"
+        .Code => "code", .Kbd => "kbd", .Mark => "mark", .Small => "small", .Sub => "sub"
+        .Sup => "sup", .Span => "span", .Bdi => "bdi", .A => "a", .Br => "br", .Wbr => "wbr", .None => ""
+    }
+}

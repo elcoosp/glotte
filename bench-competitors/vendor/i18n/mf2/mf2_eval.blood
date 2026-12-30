@@ -1,0 +1,451 @@
+/// Unicode MessageFormat 2.0 (LDML Part 9) unified runtime evaluator supporting strict
+/// `fails { Error }` APIs, LDML Part 9 diagnostic fallback mode (`FormatResult`),
+/// custom namespaced `:ns:func` functions (`FunctionRegistry` / `service Mf2Functions`),
+/// automatic BiDi isolation, inline markup (`MessagePart`), and `CatalogAudit` extractors.
+namespace i18n
+
+/// Formats a Unicode MessageFormat 2.0 template into plain text (strict syntax errors).
+pub fn format_mf2(locale: Locale, template: str, args: [ArgEntry]) -> str fails { Error } {
+    let parts = format_mf2_parts(locale, template, args)?
+    parts_to_plain_text(parts.view_of())
+}
+
+/// Formats a Unicode MessageFormat 2.0 template into structured `MessagePart` segments.
+pub fn format_mf2_parts(
+    locale: Locale,
+    template: str,
+    args: [ArgEntry],
+) -> Vec<MessagePart> fails { Error } {
+    provide { DataProvider.Baked, Mf2Functions.Empty } {
+        let msg = parse_mf2_message(template)?
+        let opts = Mf2Options { bidi_isolation: .Auto, strict_markup_balance: true, strict_ldml_drafts: false }
+        eval_mf2_parsed_strict(locale, template, msg, args, opts)?
+    }
+}
+
+/// Formats a Unicode MessageFormat 2.0 template into a sealed, XSS-safe `html.Html` value,
+/// rendering allowlisted inline markup and BiDi isolates as `<bdi>` safely.
+pub fn format_mf2_html(locale: Locale, template: str, args: [ArgEntry]) -> html.Html fails { Error } {
+    let parts = format_mf2_parts(locale, template, args)?
+    parts_to_html(parts.view_of())
+}
+
+/// Formats a Unicode MessageFormat 2.0 template using custom `:ns:func` handlers in `registry`.
+pub fn format_mf2_with_registry(
+    locale: Locale,
+    template: str,
+    args: [ArgEntry],
+    registry: FunctionRegistry,
+) -> str fails { Error } {
+    provide { Mf2Functions.Registry(registry) } {
+        format_mf2_with_service(locale, template, args)?
+    }
+}
+
+/// Formats an MF2 template into plain text dispatching custom `:ns:func` calls via `service Mf2Functions`.
+pub fn format_mf2_with_service(
+    locale: Locale,
+    template: str,
+    args: [ArgEntry],
+) -> str needs { Mf2Functions } fails { Error } {
+    provide { DataProvider.Baked } {
+        format_mf2_with_providers(locale, template, args)?
+    }
+}
+
+/// Formats an MF2 template into XSS-safe `html.Html` dispatching custom `:ns:func` calls via `service Mf2Functions`.
+pub fn format_mf2_html_with_service(
+    locale: Locale,
+    template: str,
+    args: [ArgEntry],
+) -> html.Html needs { Mf2Functions } fails { Error } {
+    provide { DataProvider.Baked } {
+        format_mf2_html_with_providers(locale, template, args)?
+    }
+}
+
+/// Formats an MF2 template into structured `MessagePart` segments using both `service DataProvider`
+/// and `service Mf2Functions`.
+pub fn format_mf2_parts_with_providers(
+    locale: Locale,
+    template: str,
+    args: [ArgEntry],
+) -> Vec<MessagePart> needs { DataProvider, Mf2Functions } fails { Error } {
+    let msg = parse_mf2_message_allow_custom(template)?
+    let opts = Mf2Options { bidi_isolation: .Auto, strict_markup_balance: true, strict_ldml_drafts: false }
+    eval_mf2_parsed_strict(locale, template, msg, args, opts)?
+}
+
+/// Formats an MF2 template into plain text using both `service DataProvider` and `service Mf2Functions`.
+pub fn format_mf2_with_providers(
+    locale: Locale,
+    template: str,
+    args: [ArgEntry],
+) -> str needs { DataProvider, Mf2Functions } fails { Error } {
+    let parts = format_mf2_parts_with_providers(locale, template, args)?
+    parts_to_plain_text(parts.view_of())
+}
+
+/// Formats an MF2 template into XSS-safe `html.Html` using both `service DataProvider` and `service Mf2Functions`.
+pub fn format_mf2_html_with_providers(
+    locale: Locale,
+    template: str,
+    args: [ArgEntry],
+) -> html.Html needs { DataProvider, Mf2Functions } fails { Error } {
+    let parts = format_mf2_parts_with_providers(locale, template, args)?
+    parts_to_html(parts.view_of())
+}
+
+/// Formats an MF2 template in LDML Part 9 diagnostic fallback mode (never fails; returns
+/// fallback representations alongside structured `FormatError` diagnostics).
+pub fn format_mf2_result(
+    locale: Locale,
+    template: str,
+    args: [ArgEntry],
+    options: Mf2Options,
+) -> FormatResult {
+    provide { DataProvider.Baked, Mf2Functions.Empty } {
+        format_mf2_result_with_providers(locale, template, args, options)
+    }
+}
+
+/// Formats an MF2 template in LDML Part 9 diagnostic fallback mode with custom `registry`.
+pub fn format_mf2_result_with_registry(
+    locale: Locale,
+    template: str,
+    args: [ArgEntry],
+    options: Mf2Options,
+    registry: FunctionRegistry,
+) -> FormatResult {
+    provide { DataProvider.Baked, Mf2Functions.Registry(registry) } {
+        format_mf2_result_with_providers(locale, template, args, options)
+    }
+}
+
+/// Formats an MF2 template in LDML Part 9 diagnostic fallback mode dispatching custom
+/// `:ns:func` functions via `service Mf2Functions`.
+pub fn format_mf2_result_with_service(
+    locale: Locale,
+    template: str,
+    args: [ArgEntry],
+    options: Mf2Options,
+) -> FormatResult needs { Mf2Functions } {
+    provide { DataProvider.Baked } {
+        format_mf2_result_with_providers(locale, template, args, options)
+    }
+}
+
+/// Formats an MF2 template in LDML Part 9 diagnostic fallback mode using both
+/// `service DataProvider` and `service Mf2Functions`.
+pub fn format_mf2_result_with_providers(
+    locale: Locale,
+    template: str,
+    args: [ArgEntry],
+    options: Mf2Options,
+) -> FormatResult needs { DataProvider, Mf2Functions } {
+    let msg = match parse_mf2_message_checked(template, false, options.strict_ldml_drafts) {
+        .Ok(m) => m
+        .Err(fe) => return FormatResult {
+            output: "\u{FFFD}"
+            parts: [MessagePart.Text("\u{FFFD}")]
+            errors: [move fe]
+        }
+    }
+    let raw: [u8] = template
+    let errors: Vec<FormatError> = []
+    let parts: Vec<MessagePart> = []
+    let names: Vec<str> = []
+
+    // Pre-validate pattern syntax across all variants/body before emitting per LDML Part 9.
+    let pre_err = prevalidate_mf2_patterns(template, raw, msg, options.strict_markup_balance)
+    if pre_err is .Some(fe) {
+        return FormatResult {
+            output: "\u{FFFD}"
+            parts: [MessagePart.Text("\u{FFFD}")]
+            errors: [move fe]
+        }
+    }
+
+    let env = eval_mf2_decls_diag(locale, msg.decls.view_of(), args, options, mut errors)
+    if !msg.selectors.is_empty() {
+        let chosen = select_mf2_variant_diag(locale, msg.selectors.view_of(), msg.variants.view_of(), env.view_of(), args, options, mut errors)
+        let v = msg.variants[chosen]
+        let _ = eval_mf2_pattern_diag(
+            locale, template, raw, v.body_start, v.body_end,
+            env.view_of(), args, options, true, mut parts, mut names, mut errors,
+        )
+    } else {
+        let _ = eval_mf2_pattern_diag(
+            locale, template, raw, msg.pattern_start, msg.pattern_end,
+            env.view_of(), args, options, true, mut parts, mut names, mut errors,
+        )
+    }
+    let output = parts_to_plain_text(parts.view_of())
+    FormatResult { output: move output, parts: move parts, errors: move errors }
+}
+
+priv fn prevalidate_mf2_patterns(
+    template: str,
+    raw: [u8],
+    msg: Mf2Message,
+    strict_markup_balance: bool,
+) -> Option<FormatError> needs { DataProvider, Mf2Functions } {
+    let empty_env: Vec<Mf2Binding> = []
+    let empty_args: Vec<ArgEntry> = []
+    let dummy_parts: Vec<MessagePart> = []
+    let dummy_names: Vec<str> = []
+    let dummy_errs: Vec<FormatError> = []
+    let opts = Mf2Options { bidi_isolation: .None, strict_markup_balance, strict_ldml_drafts: false }
+    let fallback_loc = Locale { language: LANG_EN }
+    if !msg.selectors.is_empty() {
+        for v in msg.variants {
+            if eval_mf2_pattern_diag(
+                fallback_loc, template, raw, v.body_start, v.body_end,
+                empty_env.view_of(), empty_args.view_of(), opts, false, mut dummy_parts, mut dummy_names, mut dummy_errs,
+            ) is .Err(fe) {
+                return .Some(fe)
+            }
+        }
+        return .None
+    }
+    match eval_mf2_pattern_diag(
+        fallback_loc, template, raw, msg.pattern_start, msg.pattern_end,
+        empty_env.view_of(), empty_args.view_of(), opts, false, mut dummy_parts, mut dummy_names, mut dummy_errs,
+    ) {
+        .Ok(_) => .None
+        .Err(fe) => .Some(fe)
+    }
+}
+
+priv fn eval_mf2_parsed_strict(
+    locale: Locale,
+    template: str,
+    msg: Mf2Message,
+    args: [ArgEntry],
+    options: Mf2Options,
+) -> Vec<MessagePart> needs { DataProvider, Mf2Functions } fails { Error } {
+    let raw: [u8] = template
+    let errors: Vec<FormatError> = []
+    let env = eval_mf2_decls_diag(locale, msg.decls.view_of(), args, options, mut errors)
+    let parts: Vec<MessagePart> = []
+    let names: Vec<str> = []
+
+    if !msg.selectors.is_empty() {
+        let chosen = select_mf2_variant_diag(locale, msg.selectors.view_of(), msg.variants.view_of(), env.view_of(), args, options, mut errors)
+        let vi = 0u64
+        while vi < msg.variants.len() {
+            let v = msg.variants[vi]
+            if eval_mf2_pattern_diag(
+                locale, template, raw, v.body_start, v.body_end,
+                env.view_of(), args, options, vi == chosen, mut parts, mut names, mut errors,
+            ) is .Err(fe) {
+                if fe.detail.contains("depth") { fail Error.TemplateDepthExceeded { max_depth: MAX_TEMPLATE_DEPTH } }
+                fail Error.InvalidTemplate { at: fe.at, detail: move fe.detail }
+            }
+            vi = vi + 1u64
+        }
+        return parts
+    }
+
+    if eval_mf2_pattern_diag(
+        locale, template, raw, msg.pattern_start, msg.pattern_end,
+        env.view_of(), args, options, true, mut parts, mut names, mut errors,
+    ) is .Err(fe) {
+        if fe.detail.contains("depth") { fail Error.TemplateDepthExceeded { max_depth: MAX_TEMPLATE_DEPTH } }
+        fail Error.InvalidTemplate { at: fe.at, detail: move fe.detail }
+    }
+    parts
+}
+
+/// Validates an MF2 template strictly and returns sorted, deduplicated external placeholder names.
+priv fn validate_and_extract_mf2(template: str) -> Vec<str> fails { Error } {
+    let msg = parse_mf2_message(template)?
+    let raw: [u8] = template
+    let locals: Vec<str> = []
+    let names: Vec<str> = []
+    let empty_env: Vec<Mf2Binding> = []
+    let empty_args: Vec<ArgEntry> = []
+    let dummy_parts: Vec<MessagePart> = []
+    let dummy_errs: Vec<FormatError> = []
+    let opts = Mf2Options { bidi_isolation: .None, strict_markup_balance: true, strict_ldml_drafts: false }
+    let fallback_loc = Locale { language: LANG_EN }
+
+    for d in msg.decls {
+        collect_expr_external_vars(d.expr, locals.view_of(), mut names)
+        if d.is_local { locals.push(d.name.clone()) }
+    }
+    for sel in msg.selectors {
+        if !locals.contains(sel) { names.push(sel.clone()) }
+    }
+
+    provide { DataProvider.Baked, Mf2Functions.Empty } {
+        if !msg.selectors.is_empty() {
+            for v in msg.variants {
+                let v_names: Vec<str> = []
+                if eval_mf2_pattern_diag(
+                    fallback_loc, template, raw, v.body_start, v.body_end,
+                    empty_env.view_of(), empty_args.view_of(), opts, false, mut dummy_parts, mut v_names, mut dummy_errs,
+                ) is .Err(fe) {
+                    if fe.detail.contains("depth") { fail Error.TemplateDepthExceeded { max_depth: MAX_TEMPLATE_DEPTH } }
+                    fail Error.InvalidTemplate { at: fe.at, detail: move fe.detail }
+                }
+                for vn in v_names { if !locals.contains(vn) { names.push(vn.clone()) } }
+            }
+        } else {
+            let p_names: Vec<str> = []
+            if eval_mf2_pattern_diag(
+                fallback_loc, template, raw, msg.pattern_start, msg.pattern_end,
+                empty_env.view_of(), empty_args.view_of(), opts, false, mut dummy_parts, mut p_names, mut dummy_errs,
+            ) is .Err(fe) {
+                if fe.detail.contains("depth") { fail Error.TemplateDepthExceeded { max_depth: MAX_TEMPLATE_DEPTH } }
+                fail Error.InvalidTemplate { at: fe.at, detail: move fe.detail }
+            }
+            for pn in p_names { if !locals.contains(pn) { names.push(pn.clone()) } }
+        }
+    }
+
+    names.sort()
+    dedup_sorted_strings(names)
+}
+
+/// Extracts plural branch coverage specs from an MF2 `.match` message for `CatalogAudit`.
+priv fn extract_mf2_plural_specs(template: str) -> Vec<PluralSpec> fails { Error } {
+    let msg = parse_mf2_message(template)?
+    let specs: Vec<PluralSpec> = []
+    if msg.selectors.is_empty() { return specs }
+    let si = 0u64
+    while si < msg.selectors.len() {
+        let sel_name = msg.selectors[si]
+        let (is_plural, is_ordinal) = classify_mf2_selector_decl(sel_name, msg.decls.view_of(), msg.variants.view_of(), si)
+        if is_plural {
+            for v in msg.variants {
+                if si < v.keys.len() && is_catchall_key(v.keys[si], v.key_quoted[si]) {
+                    let present: Vec<PluralCategory> = [.Other]
+                    for u in msg.variants {
+                        if variant_covers_context(v, u, si) && !is_catchall_key(u.keys[si], u.key_quoted[si]) {
+                            if parse_plural_category_exact(u.keys[si]) is .Some(cat) {
+                                if !present.contains(cat) { present.push(cat) }
+                            }
+                        }
+                    }
+                    specs.push(PluralSpec { var_name: sel_name.clone(), ordinal: is_ordinal, present: move present })
+                }
+            }
+        }
+        si = si + 1u64
+    }
+    specs
+}
+
+priv fn variant_covers_context(base: Mf2Variant, cand: Mf2Variant, sel_idx: u64) -> bool {
+    if base.keys.len() != cand.keys.len() { return false }
+    let j = 0u64
+    while j < base.keys.len() {
+        if j != sel_idx {
+            let b_star = is_catchall_key(base.keys[j], base.key_quoted[j])
+            let c_star = is_catchall_key(cand.keys[j], cand.key_quoted[j])
+            let exact_same = cand.keys[j] == base.keys[j] && c_star == b_star
+            if j < sel_idx { if !exact_same { return false } } else { if !c_star && !exact_same { return false } }
+        }
+        j = j + 1u64
+    }
+    true
+}
+
+priv fn classify_mf2_selector_decl(
+    sel_name: str,
+    decls: [Mf2Decl],
+    variants: [Mf2Variant],
+    sel_idx: u64,
+) -> (bool, bool) {
+    let cur_name = sel_name.clone()
+    let hops = 0u64
+    while hops < MAX_MF2_DECLS {
+        let found = false
+        let i = 0u64
+        while i < decls.len() {
+            if decls[i].name == cur_name {
+                found = true
+                let f = decls[i].expr.func
+                if f.is_none() {
+                    if decls[i].expr.operand is .Var(next_var) {
+                        if next_var != cur_name { cur_name = next_var.clone(); break }
+                        found = false
+                        break
+                    }
+                    return (false, false)
+                }
+                let opts = decls[i].expr.options.view_of()
+                if has_static_option_eq(opts, "select", "exact") { return (false, false) }
+                let ord = f == .Some("ordinal") || has_static_option_eq(opts, "select", "ordinal")
+                if is_numeric_mf2_selector_func(f) { return (true, ord) }
+                return (false, false)
+            }
+            i = i + 1u64
+        }
+        if !found { break }
+        hops = hops + 1u64
+    }
+    for v in variants {
+        if sel_idx < v.keys.len() && !is_catchall_key(v.keys[sel_idx], v.key_quoted[sel_idx]) {
+            match v.keys[sel_idx] {
+                "zero" | "one" | "two" | "few" | "many" => return (true, false)
+                _ => ()
+            }
+        }
+    }
+    (false, false)
+}
+
+priv struct Mf2Binding {
+    name: str
+    is_local: bool
+    failed: bool
+    raw_arg: Option<MessageArg>
+    resolved_dec: Option<decimal.Decimal>
+    formatted: str
+    func: Option<str>
+    options: Vec<Mf2Option>
+    attrs: Vec<TagAttr>
+    has_select_opt: bool
+    select_opt_bad: bool
+    bidi_dir: u8
+    has_explicit_dir: bool
+    is_auto_expr: bool
+}
+
+priv fn lookup_binding(name: str, env: [Mf2Binding]) -> Option<Mf2Binding> {
+    let i = 0u64
+    while i < env.len() {
+        if env[i].name == name { return .Some(env[i].clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn parse_plural_category_exact(s: str) -> Option<PluralCategory> {
+    match s {
+        "zero" => .Some(.Zero), "one" => .Some(.One), "two" => .Some(.Two)
+        "few" => .Some(.Few), "many" => .Some(.Many), "other" => .Some(.Other)
+        _ => .None
+    }
+}
+
+priv fn is_numeric_mf2_selector_func(func: Option<str>) -> bool {
+    match func {
+        .Some("number") | .Some("integer") | .Some("decimal") | .Some("ordinal")
+        | .Some("compact") | .Some("percent") | .Some("currency") | .Some("bytes")
+        | .Some("unit") | .Some("offset") => true
+        _ => false
+    }
+}
+
+priv fn ranks_greater(a: [u8], b: [u8]) -> bool {
+    let i = 0u64
+    while i < a.len() && i < b.len() {
+        if a[i] > b[i] { return true }
+        if a[i] < b[i] { return false }
+        i = i + 1u64
+    }
+    false
+}
