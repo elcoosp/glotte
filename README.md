@@ -8,7 +8,7 @@
     <a href="https://github.com/elcoosp/glotte/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/elcoosp/glotte/ci.yml?style=flat-square&label=ci" alt="CI status"/></a>
     <a href="https://github.com/elcoosp/glotte/releases/latest"><img src="https://img.shields.io/github/v/release/elcoosp/glotte?style=flat-square" alt="Latest release"/></a>
     <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue?style=flat-square" alt="License: MIT OR Apache-2.0"/></a>
-    <a href="workspace.blood"><img src="https://img.shields.io/badge/blood-0.0.26-B3122E?style=flat-square" alt="Blood toolchain 0.0.26"/></a>
+    <a href="workspace.blood"><img src="https://img.shields.io/badge/blood-0.0.28-B3122E?style=flat-square" alt="Blood toolchain 0.0.28"/></a>
     <a href="docs/STATUS.md"><img src="https://img.shields.io/badge/tests-227%20passing-brightgreen?style=flat-square" alt="Tests passing"/></a>
     <a href="docs/CLAIMS.md"><img src="https://img.shields.io/badge/unsafe-0-brightgreen?style=flat-square" alt="Zero unsafe"/></a>
     <a href="docs/CLAIMS.md"><img src="https://img.shields.io/badge/MF2-462%2F462-B3122E?style=flat-square" alt="MessageFormat 2 conformance"/></a>
@@ -24,7 +24,7 @@
 
 ## Quickstart
 
-Requires the Blood toolchain 0.0.26 (`export PATH="$HOME/.blood/bin:$PATH"`).
+Requires the Blood toolchain 0.0.28 (`export PATH="$HOME/.blood/bin:$PATH"`).
 
 ```sh
 blood run glotte.cli.main -- debug --locale fr-FR --number 1234.5
@@ -130,7 +130,7 @@ blood run glotte.cli.main -- lsp
 
 ## Performance
 
-Measured with the head-to-head harness in `bench-competitors/` (Blood 0.0.26, Apple Silicon arm64, one `--samples 5` run; full table and method in [docs/internal/competition.md](docs/internal/competition.md)):
+Measured with the head-to-head harness in `bench-competitors/` (Blood 0.0.28, Apple Silicon arm64, one `--samples 5` run; full table and method in [docs/internal/competition.md](docs/internal/competition.md)):
 
 | Operation | glotte | blood-i18n | Winner |
 |---|---:|---:|---|
@@ -147,7 +147,7 @@ Where blood-i18n wins (decimal formatting, Accept-Language) is recorded as an op
 ## Status
 
 > [!NOTE]
-> v0.7.0 — 186 locales, 227 tests, MF2 462/462. Verified locally on macOS arm64 (Blood 0.0.26).
+> v0.7.0 — 186 locales, 227 tests, MF2 462/462. Verified locally on macOS arm64 (Blood 0.0.28).
 > The GitHub Actions workflows (`ci.yml`: check, lint, test, conformance; `halyard.yml`) are
 > committed; hosted runners were queueing at the last update, so the remote badge is the source
 > of truth. Gate state and the ratchet live in [docs/STATUS.md](docs/STATUS.md); every claim and

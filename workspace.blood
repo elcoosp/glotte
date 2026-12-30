@@ -1,7 +1,7 @@
 Workspace {
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
     grants: [
-        Grant { via: ["aorte", "config"], caps: [.Env, .Fs] }
+        Grant { via: ["aorte", "config"], source: .Blood, caps: [.Env, .Fs] }
     ]
     members: ["glotte", "glotte.data", "glotte.gen", "glotte.cli", "glotte.bench", "examples/wasm"]
 }

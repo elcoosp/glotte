@@ -100,7 +100,7 @@ breadth (collation, conformance, tooling, pipeline).
 
 Harness: `bench-competitors/` (package `bench-competitors`), run with
 `blood --db /tmp/glotte-db-c4-bench bench --samples 5 bench-competitors`
-(Blood 0.0.26, `-O3`, Apple Silicon arm64 macOS, shared machine, one run). Each benchmark
+(Blood 0.0.28, `-O3`, Apple Silicon arm64 macOS, shared machine, one run). Each benchmark
 accumulates a checksum over the same inputs on both sides, and setup (locale parsing, MF2
 compilation, options) happens outside `b.step()`. This Blood version emits median ns/iter,
 p95 and peak RSS; it does not print an instr/iter column. Medians are compared; p95 was noisy
@@ -218,7 +218,7 @@ pipeline, zero-alloc budgets, tooling (check/extract/fmt/debug/pseudo/lsp), and 
 skeletons, intervals, display names, compact/unit numbers, accounting currency, HTML/parts,
 JSON catalogue + audit).
 
-## Quiet-host run (2026-12-29, 11:03–11:05 CET, Blood 0.0.26)
+## Quiet-host run (2026-12-29, 11:03–11:05 CET, Blood 0.0.28)
 
 Command: `blood --db /tmp/glotte-db-perf bench --samples 5 bench-competitors` (bench members
 added to `workspace.blood` for the run; Apple Silicon arm64). Host load observed: **4.25 at start,

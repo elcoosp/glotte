@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.9.0 — Blood 0.0.28
+
+### Changed
+- Toolchain bump 0.0.26 → 0.0.28: `blood pkg update`, workspace `Grant { source: .Blood }`,
+  rewrite applied the pin; full gate green (check ok, lint 0, 227/227).
+
 ## v0.8.0 — 186 locales
 
 ### Added
