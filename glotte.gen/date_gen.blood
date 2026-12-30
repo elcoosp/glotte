@@ -957,7 +957,7 @@ pub fn generate(ctx: glotte.gen.Context) -> str needs { std.sys.Fs } fails { glo
     lines.push("}")
 
     let output = std.text.join(lines, "\n")
-    glotte.gen.write_text("${ctx.out_root}/date_data.blood", output)?
+    glotte.gen.write_split_data(ctx.out_root, "date_data", output)?
     "date: ${locales.len()} locales, ${date_patterns.len()} patterns, ${skel_names.len()} skeletons, ${rel_pats.len()} relative patterns, ${zone_ids.len()} zones, ${metazones.len()} metazones"
 }
 
