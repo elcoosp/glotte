@@ -1785,6 +1785,7 @@ priv fn simple_slice(buf: [u8; 48], a: u64, b: u64) -> str {
 @inline
 priv fn simple_from_str(tag: str) -> ParseTag {
     let n = tag.len()
+    let tb: [u8] = tag
     if n == 0 || n > MAX_TAG {
         return .Skip
     }
@@ -1793,12 +1794,12 @@ priv fn simple_from_str(tag: str) -> ParseTag {
     let count: u64 = 0
     let pos: u64 = 0
     while pos < n {
-        if tag.byte(pos) == '-' {
+        if tb[pos] == '-' {
             return .Skip
         }
         let start = pos
-        while pos < n && tag.byte(pos) != '-' {
-            if !is_alnum(tag.byte(pos)) {
+        while pos < n && tb[pos] != '-' {
+            if !is_alnum(tb[pos]) {
                 return .Skip
             }
             pos += 1
@@ -1868,7 +1869,7 @@ priv fn simple_from_str(tag: str) -> ParseTag {
     let o: u64 = 0
     let k: u64 = 0
     while k < llen {
-        out[o] = to_lower_byte(tag.byte(starts[0] + k))
+        out[o] = to_lower_byte(tb[starts[0] + k])
         o += 1
         k += 1
     }
@@ -1881,7 +1882,7 @@ priv fn simple_from_str(tag: str) -> ParseTag {
         sa = o
         let k2: u64 = 0
         while k2 < script_len {
-            let c = tag.byte(script_start + k2)
+            let c = tb[script_start + k2]
             out[o] = if k2 == 0 { to_upper_byte(c) } else { to_lower_byte(c) }
             o += 1
             k2 += 1
@@ -1896,7 +1897,7 @@ priv fn simple_from_str(tag: str) -> ParseTag {
         ra = o
         let k3: u64 = 0
         while k3 < region_len {
-            out[o] = to_upper_byte(tag.byte(region_start + k3))
+            out[o] = to_upper_byte(tb[region_start + k3])
             o += 1
             k3 += 1
         }
@@ -2077,12 +2078,13 @@ priv fn simple_confidence(cw: SimpleTag, cs: SimpleTag, prefer_same_script: bool
 priv fn parse_accept_fast(header: str) -> FastRanges {
     let res = FastRanges { ok: true, count: 0, items: [empty_frange(); 16] }
     let hlen = header.len()
+    let hb: [u8] = header
     let pos: u64 = 0
     while pos < hlen {
         let seg_start = pos
-        let seg_end = if header.byte(pos) == ',' { pos } else {
+        let seg_end = if hb[pos] == ',' { pos } else {
             let i = pos
-            while i < hlen && header.byte(i) != ',' {
+            while i < hlen && hb[i] != ',' {
                 i += 1
             }
             i
@@ -2090,7 +2092,7 @@ priv fn parse_accept_fast(header: str) -> FastRanges {
         pos = seg_end + 1
         let s = seg_start
         let e = seg_end
-        while s < e && header.byte(s) != ';' {
+        while s < e && hb[s] != ';' {
             s += 1
         }
         let tb = trim_bounds(header, seg_start, s)
@@ -2103,7 +2105,7 @@ priv fn parse_accept_fast(header: str) -> FastRanges {
         let cur = ppos
         while cur < e {
             let pe = cur
-            while pe < e && header.byte(pe) != ';' {
+            while pe < e && hb[pe] != ';' {
                 pe += 1
             }
             let pb = trim_bounds(header, cur, pe)
@@ -2125,7 +2127,7 @@ priv fn parse_accept_fast(header: str) -> FastRanges {
         if res.count >= 16 {
             return FastRanges { ok: false, count: 0, items: [empty_frange(); 16] }
         }
-        if tb.b - tb.a == 1 && header.byte(tb.a) == '*' {
+        if tb.b - tb.a == 1 && hb[tb.a] == '*' {
             res.items[res.count] = FastRange {
                 tag: empty_simple(),
                 q: q,
