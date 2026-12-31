@@ -446,25 +446,43 @@ priv fn emit_lang_fn(mut out: std.bytes.Bytes, rows: Vec<Row>) {
         }
         scan += 1
     }
-    out.push_str("priv const LOCALE_CODES: [u64; ${order.len()}] = [\n")
+    let keys: Vec<u64> = []
+    let vals: Vec<u64> = []
+    let slot: u64 = 0
+    while slot < 512 {
+        keys.push(0)
+        vals.push(0)
+        slot += 1
+    }
     for oi in order {
-        out.push_str("    ${rows[oi].code},\n")
+        let key = rows[oi].code + 1
+        let at = (key * 2654435761) % 512
+        while keys[at] != 0 {
+            at = (at + 1) % 512
+        }
+        keys[at] = key
+        vals[at] = oi
+    }
+    out.push_str("priv const LOCALE_KEYS: [u64; 512] = [\n")
+    for k in keys {
+        out.push_str("    ${k},\n")
     }
     out.push_str("]\n\n")
-    out.push_str("priv const LOCALE_ROWS: [u64; ${order.len()}] = [\n")
-    for oi in order {
-        out.push_str("    ${oi},\n")
+    out.push_str("priv const LOCALE_ROWS: [u64; 512] = [\n")
+    for v in vals {
+        out.push_str("    ${v},\n")
     }
     out.push_str("]\n\n")
     out.push_str("pub fn locale_index(b0: u8, b1: u8, b2: u8) -> u64 {\n")
-    out.push_str("    let code = b0.to_u64() * 65536 + b1.to_u64() * 256 + b2.to_u64()\n")
-    out.push_str("    let lo: u64 = 0\n")
-    out.push_str("    let hi: u64 = LOCALE_CODES.len()\n")
-    out.push_str("    while lo < hi {\n")
-    out.push_str("        let mid = lo + (hi - lo) / 2\n")
-    out.push_str("        let c = LOCALE_CODES[mid]\n")
-    out.push_str("        if code == c {\n            return LOCALE_ROWS[mid]\n        }\n")
-    out.push_str("        if code < c {\n            hi = mid\n        } else {\n            lo = mid + 1\n        }\n")
+    out.push_str("    let key = b0.to_u64() * 65536 + b1.to_u64() * 256 + b2.to_u64() + 1\n")
+    out.push_str("    let at = (key * 2654435761) % 512\n")
+    out.push_str("    let probe: u64 = 0\n")
+    out.push_str("    while probe < 512 {\n")
+    out.push_str("        let k = LOCALE_KEYS[at]\n")
+    out.push_str("        if k == key {\n            return LOCALE_ROWS[at]\n        }\n")
+    out.push_str("        if k == 0 {\n            return 0\n        }\n")
+    out.push_str("        at = (at + 1) % 512\n")
+    out.push_str("        probe += 1\n")
     out.push_str("    }\n")
     out.push_str("    0\n")
     out.push_str("}\n\n")
