@@ -1724,6 +1724,34 @@ priv fn table_cmp(key: str, buf: [u8; 48], off: u64, n: u64) -> i64 {
 }
 
 /// Byte-level binary search for `buf[off..off+n]` in a generated sorted pair table.
+priv fn alias_hash(buf: [u8; 48], off: u64, n: u64) -> u64 {
+    let h: u64 = 14695981039346656037
+    let i: u64 = 0
+    while i < n {
+        h = (h ^ buf[off + i].to_u64()).wrapping_mul(1099511628211)
+        i += 1
+    }
+    h
+}
+
+priv fn hash_has(table: [u64], h: u64) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = table.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let v = table[mid]
+        if v == h {
+            return true
+        }
+        if v < h {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
 priv fn table_has(table: [glotte.data.locale.Pair], buf: [u8; 48], off: u64, n: u64) -> bool {
     let lo: u64 = 0
     let hi: u64 = table.len()
@@ -1874,7 +1902,7 @@ priv fn simple_from_str(tag: str) -> ParseTag {
     if o > MAX_TAG {
         return .Skip
     }
-    if table_has(glotte.data.locale.LANGUAGE_ALIASES, out, 0, lang_end) {
+    if hash_has(glotte.data.locale.LANG_ALIAS_HASHES, alias_hash(out, 0, lang_end)) && table_has(glotte.data.locale.LANGUAGE_ALIASES, out, 0, lang_end) {
         return .Fallback
     }
     if has_script {
@@ -1884,12 +1912,12 @@ priv fn simple_from_str(tag: str) -> ParseTag {
             sk[i] = to_lower_byte(out[sa + i])
             i += 1
         }
-        if table_has(glotte.data.locale.SCRIPT_ALIASES, sk, 0, script_len) {
+        if hash_has(glotte.data.locale.SCRIPT_ALIAS_HASHES, alias_hash(sk, 0, script_len)) && table_has(glotte.data.locale.SCRIPT_ALIASES, sk, 0, script_len) {
             return .Fallback
         }
     }
     if has_region {
-        if table_has(glotte.data.locale.TERRITORY_ALIASES, out, ra, region_len) {
+        if hash_has(glotte.data.locale.TERRITORY_ALIAS_HASHES, alias_hash(out, ra, region_len)) && table_has(glotte.data.locale.TERRITORY_ALIASES, out, ra, region_len) {
             return .Fallback
         }
     }
@@ -1900,7 +1928,7 @@ priv fn simple_from_str(tag: str) -> ParseTag {
             bk[i2] = to_lower_byte(out[i2])
             i2 += 1
         }
-        if table_has(glotte.data.locale.LANGUAGE_ALIASES, bk, 0, o) {
+        if hash_has(glotte.data.locale.LANG_ALIAS_HASHES, alias_hash(bk, 0, o)) && table_has(glotte.data.locale.LANGUAGE_ALIASES, bk, 0, o) {
             return .Fallback
         }
     }
