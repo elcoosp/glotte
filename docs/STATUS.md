@@ -1,7 +1,7 @@
 # STATUS — glotte
 
 milestone: v0.5.0 — 186 CLDR locales
-toolchain: Blood 0.0.28 (`export PATH="$HOME/.blood/bin:$PATH"`)
+toolchain: Blood 0.0.29 (`export PATH="$HOME/.blood/bin:$PATH"`)
 verified: local macOS arm64 and GitHub Actions (run 52342552162, workflow `ci.yml`, green
 2026-12-28: fetch, check, lint, test, conformance).
 

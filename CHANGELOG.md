@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.9.1 — Blood 0.0.29
+
+- Toolchain bump 0.0.28 → 0.0.29: `blood pkg update`, workspace pin raised,
+  `blood rewrite --to 0.0.29 --from 0.0.28 --apply` (renamed `decimal.Decimal.mul_with`
+  to `decimal.Decimal.checked_mul` in `glotte/msg_render.blood`).
+- New lint rules on 0.0.29: nothing new flagged in `glotte`, `glotte.data`, `glotte.gen` or
+  `glotte.cli`; the three existing advice lints remain.
+
 ## v0.9.0 — Blood 0.0.28
 
 ### Changed

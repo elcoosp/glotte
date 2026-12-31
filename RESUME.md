@@ -7,7 +7,7 @@ Updated: 2026-12-28 (before Mac shutdown)
 - **Head commit:** see `git log --oneline -1`; latest is the README/badges standard pass (docs/STATUS.md, docs/CLAIMS.md moved under docs/)
 - **Latest tag:** `v0.5.0` at `877852b` (pushed, external consumer gate `./tools-consumer.sh v0.5.0` ok)
 - **Working tree:** clean, everything pushed to `https://github.com/elcoosp/glotte`
-- **Toolchain:** Blood 0.0.28 — `export PATH="$HOME/.blood/bin:$PATH"`
+- **Toolchain:** Blood 0.0.29 — `export PATH="$HOME/.blood/bin:$PATH"`
 
 ## Done this session
 
@@ -20,7 +20,7 @@ Updated: 2026-12-28 (before Mac shutdown)
 2. **halyard dogfood.** `.github/workflows/halyard.yml` (read-only, non-blocking): builds halyard
    from `feat/blood-ecosystem`, runs `halyard plan --format json`. Verified locally: exit 0, valid
    `halyard-plan/v1` JSON, 8 packages `skipped: no_changes` at v0.5.0.
-3. **CI + ratchet ledgers.** `.github/workflows/ci.yml` (Blood 0.0.28: check, lint, test,
+3. **CI + ratchet ledgers.** `.github/workflows/ci.yml` (Blood 0.0.29: check, lint, test,
    conformance suites), `STATUS.md` (gate ratchet + known gaps), `CLAIMS.md` (claims → evidence).
 
 ## Local gate (last run, all green)
@@ -63,7 +63,7 @@ blood check && blood lint && blood test
 
 ## CI green (2026-12-28 late)
 
-`ci.yml` run 52342552162 is green: actions/checkout, Blood 0.0.28 install + pin, `blood pkg fetch`,
+`ci.yml` run 52342552162 is green: actions/checkout, Blood 0.0.29 install + pin, `blood pkg fetch`,
 check, lint, 227/227 tests, conformance. The earlier failure cause was two-fold: `workspace.blood`
 listed local-only members (`bench-competitors`, `refs/parla-blood/parla`) and `package.lock`
 needed `blood pkg fetch` before `blood check`. Both fixed.

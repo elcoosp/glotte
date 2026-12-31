@@ -402,7 +402,7 @@ priv fn plural_category(raw: str, percent: bool, loc: glotte.locale.Locale) -> s
     let d = parse_dec(raw) ?? decimal.Decimal.zero()
     if percent {
         let hundred = decimal.Decimal.from_i64(100)
-        d = decimal.Decimal.mul_with(d, hundred, .HalfEven) catch { _ => d }
+        d = decimal.Decimal.checked_mul(d, hundred, .HalfEven) catch { _ => d }
     }
     let norm = decimal.Decimal.normalize(d)
     let tag = glotte.locale.to_str(loc)
@@ -1354,7 +1354,7 @@ priv fn fplural_loc(loc: glotte.locale.Locale) -> glotte.locale.Locale {
 priv fn fplural_cat(d: decimal.Decimal, percent: bool, loc: glotte.locale.Locale) -> glotte.plural.Category {
     let x = d
     if percent {
-        x = decimal.Decimal.mul_with(d, decimal.Decimal.from_i64(100), .HalfEven) catch { _ => d }
+        x = decimal.Decimal.checked_mul(d, decimal.Decimal.from_i64(100), .HalfEven) catch { _ => d }
     }
     glotte.plural.category(fplural_loc(loc), decimal.Decimal.normalize(x), .Cardinal)
 }
