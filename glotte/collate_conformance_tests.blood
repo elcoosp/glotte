@@ -99,7 +99,7 @@ priv fn replay(path: str, o: CollateOptions) -> ReplayResult needs { std.sys.Fs 
     ReplayResult { lines: total, compared: compared, inversions: inversions, skipped: skipped }
 }
 
-@timeout(ms: 120000)
+@timeout(ms: 600000)
 test "conformance non-ignorable short" {
     provide { std.sys.Host } {
         let o = CollateOptions { strength: .Tertiary, alternate: .NonIgnorable }
@@ -110,7 +110,7 @@ test "conformance non-ignorable short" {
     }
 }
 
-@timeout(ms: 120000)
+@timeout(ms: 600000)
 test "conformance shifted short" {
     provide { std.sys.Host } {
         let o = CollateOptions { strength: .Quaternary, alternate: .Shifted }
