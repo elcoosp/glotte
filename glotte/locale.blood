@@ -1724,6 +1724,7 @@ priv fn table_cmp(key: str, buf: [u8; 48], off: u64, n: u64) -> i64 {
 }
 
 /// Byte-level binary search for `buf[off..off+n]` in a generated sorted pair table.
+@inline
 priv fn alias_hash(buf: [u8; 48], off: u64, n: u64) -> u64 {
     let h: u64 = 14695981039346656037
     let i: u64 = 0
@@ -1734,6 +1735,7 @@ priv fn alias_hash(buf: [u8; 48], off: u64, n: u64) -> u64 {
     h
 }
 
+@inline
 priv fn hash_has(table: [u64], h: u64) -> bool {
     let lo: u64 = 0
     let hi: u64 = table.len()
@@ -1780,6 +1782,7 @@ priv fn simple_slice(buf: [u8; 48], a: u64, b: u64) -> str {
 /// Parse a canonical base tag into an inline `SimpleTag`. `.Skip` means the tag is
 /// malformed (drop the entry), `.Fallback` means it is valid but needs the slow
 /// canonicalizer (aliases, variants, or extensions).
+@inline
 priv fn simple_from_str(tag: str) -> ParseTag {
     let n = tag.len()
     if n == 0 || n > MAX_TAG {
@@ -1943,6 +1946,7 @@ priv fn simple_from_str(tag: str) -> ParseTag {
     })
 }
 
+@inline
 priv fn simple_from_locale(l: Locale) -> ParseTag {
     if l.len == 0 {
         return .Skip
@@ -1951,6 +1955,7 @@ priv fn simple_from_locale(l: Locale) -> ParseTag {
     simple_from_str(s)
 }
 
+@inline
 priv fn simple_eq(a: SimpleTag, b: SimpleTag) -> bool {
     if a.len != b.len {
         return false
@@ -1965,6 +1970,7 @@ priv fn simple_eq(a: SimpleTag, b: SimpleTag) -> bool {
     true
 }
 
+@inline
 priv fn simple_prefix_eq(tag: SimpleTag, buf: [u8; 48], n: u64) -> bool {
     if tag.len != n {
         return false
@@ -1979,6 +1985,7 @@ priv fn simple_prefix_eq(tag: SimpleTag, buf: [u8; 48], n: u64) -> bool {
     true
 }
 
+@inline
 priv fn simple_range_prefix(r: SimpleTag, tag: SimpleTag) -> bool {
     if tag.len == r.len {
         return simple_eq(tag, r)
@@ -2066,6 +2073,7 @@ priv fn simple_confidence(cw: SimpleTag, cs: SimpleTag, prefer_same_script: bool
     .Low
 }
 
+@inline
 priv fn parse_accept_fast(header: str) -> FastRanges {
     let res = FastRanges { ok: true, count: 0, items: [empty_frange(); 16] }
     let hlen = header.len()
@@ -2146,6 +2154,7 @@ priv fn parse_accept_fast(header: str) -> FastRanges {
     res
 }
 
+@inline
 priv fn order_ranges(ranges: FastRanges) -> OrderedRanges {
     let out = OrderedRanges { count: 0, items: [empty_frange(); 16] }
     let i: u64 = 0
@@ -2171,6 +2180,7 @@ priv fn order_ranges(ranges: FastRanges) -> OrderedRanges {
     out
 }
 
+@inline
 priv fn prepare_supported(supported: [Locale], ranges: [FastRange; 16], range_count: u64) -> Prepared {
     let out = Prepared { ok: true, count: 0, tags: [empty_simple(); 32], excluded: [false; 32] }
     let n = supported.len()
@@ -2227,6 +2237,7 @@ priv fn prepare_tags(supported: [Locale]) -> Prepared {
     out
 }
 
+@inline
 priv fn match_accept_fast(header: str, supported: [Locale]) -> FastResult {
     let ranges = parse_accept_fast(header)
     if !ranges.ok {
