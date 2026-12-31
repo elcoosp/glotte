@@ -11,7 +11,7 @@ verified: local macOS arm64 and GitHub Actions (run 52342552162, workflow `ci.ym
 |---|---|---|
 | Typecheck | `blood check` | ok |
 | Lint | `blood lint` | exit 0 (advisory lints only) |
-| Tests | `blood test` | **227/227** (CI 227/227) |
+| Tests | `blood test` | **229/229** (CI 227/227) |
 | MF2 official suite | `glotte/msg_conformance_tests.blood` | **462/462** |
 | MF2 parse round-trip | `glotte/msg_conformance_tests.blood` | **326/326** |
 | Plural conformance | `glotte/plural_conformance_tests.blood` | categories + operands + rules + double oracle green |

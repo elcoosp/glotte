@@ -153,7 +153,7 @@ blood-i18n still wins number i64 and Accept-Language clearly; decimal and Indian
 ## Status
 
 > [!NOTE]
-> v0.7.0 — 186 locales, 227 tests, MF2 462/462. Verified locally on macOS arm64 (Blood 0.0.28).
+> v0.7.0 — 186 locales, 229 tests, MF2 462/462. Verified locally on macOS arm64 (Blood 0.0.28).
 > The GitHub Actions workflows (`ci.yml`: check, lint, test, conformance; `halyard.yml`) are
 > committed; hosted runners were queueing at the last update, so the remote badge is the source
 > of truth. Gate state and the ratchet live in [docs/STATUS.md](docs/STATUS.md); every claim and
