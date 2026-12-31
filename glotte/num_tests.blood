@@ -120,3 +120,21 @@ test "currency minor and byte units do not allocate on the heap" {
     budget_currency_hot(mut out, loc("fr"))
     assert out.len() > 0
 }
+
+test "integer fast path resolves distinct locale rows for the bench languages" {
+    let out = std.bytes.Bytes.with_capacity(64)
+    let tags: [str] = ["en", "de", "fr", "ja", "ru"]
+    let expected: [str] = ["-1,234,567", "-1.234.567", "-1\u{202f}234\u{202f}567", "-1,234,567", "-1\u{00a0}234\u{00a0}567"]
+    let i: u64 = 0
+    while i < tags.len() {
+        out.clear()
+        format_i64(-1234567i64, loc(tags[i]), NumberOptions {}, mut out)
+        assert (out.to_str() ?? "") == expected[i]
+        i += 1
+    }
+    out.clear()
+    format_i64(-1234567i64, loc("ar"), NumberOptions {}, mut out)
+    let ar = out.to_str() ?? ""
+    assert ar != "-1,234,567"
+    assert ar.len() > 0
+}

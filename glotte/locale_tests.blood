@@ -431,3 +431,14 @@ test "new locales best_match and accept-language" {
     assert to_str(filt[0]) == "de"
     assert to_str(filt[1]) == "pt"
 }
+
+test "accept-language resolves likely scripts and skips malformed multibyte entries" {
+    let sup: [Locale] = [
+        loc("en"), loc("es"), loc("zh-Hans"), loc("hi"), loc("fr"), loc("de"),
+        loc("ja"), loc("pt-BR"), loc("nl"), loc("ko"), loc("pl"), loc("it"),
+        loc("ru"), loc("tr"), loc("id"),
+    ]
+    assert to_str(match_accept("zh-CN,zh;q=0.9,es-MX;q=0.8,en-GB;q=0.7,en;q=0.5", sup)) == "zh-Hans"
+    assert to_str(match_accept("\u{65e5}\u{672c}\u{8a9e};q=0.5, en;q=0.8", sup)) == "en"
+    assert to_str(match_accept("en-US;q=0.9, \u{1f980}", sup)) == "en"
+}
