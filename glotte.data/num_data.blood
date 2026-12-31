@@ -61721,10 +61721,12 @@ pub fn decimal_sep(i: u64) -> str {
     if i < DECIMAL_SEP.len() { DECIMAL_SEP[i] } else { "." }
 }
 
+@inline
 pub fn group_sep(i: u64) -> str {
     if i < GROUP_SEP.len() { GROUP_SEP[i] } else { "," }
 }
 
+@inline
 pub fn minus_sign(i: u64) -> str {
     if i < MINUS_SIGN.len() { MINUS_SIGN[i] } else { "-" }
 }
@@ -61749,6 +61751,7 @@ pub fn percent_suffix(i: u64) -> str {
     if i < PERCENT_SUFFIX.len() { PERCENT_SUFFIX[i] } else { "%" }
 }
 
+@inline
 pub fn digits_index(i: u64) -> u64 {
     if i < DIGITS_INDEX.len() { DIGITS_INDEX[i] } else { 0 }
 }
@@ -61765,6 +61768,7 @@ pub fn min_grouping_digits(i: u64) -> u64 {
     if i < MIN_GROUPING_DIGITS.len() { MIN_GROUPING_DIGITS[i] } else { 1 }
 }
 
+@inline
 pub fn group_params(i: u64) -> u64 {
     if i < GROUP_PRIMARY.len() {
         GROUP_PRIMARY[i] * 65536 + GROUP_SECONDARY[i] * 256 + MIN_GROUPING_DIGITS[i]

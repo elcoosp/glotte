@@ -383,6 +383,7 @@ pub fn format_bytes(value: u64, loc: glotte.locale.Locale, binary: bool, mut out
     out.push_str(label)
 }
 
+@inline
 priv fn locale_of(loc: glotte.locale.Locale) -> u64 {
     if loc.len >= 2 {
         let b2: u8 = if loc.len >= 3 && loc.buf[2] != '-' {
@@ -396,6 +397,7 @@ priv fn locale_of(loc: glotte.locale.Locale) -> u64 {
     }
 }
 
+@inline
 priv fn is_native(o: NumberOptions) -> bool {
     if o.numbering == .Latn {
         false
@@ -413,6 +415,7 @@ priv fn write_currency_code(mut out: std.bytes.Bytes, o: NumberOptions) {
     }
 }
 
+@inline
 priv fn grouping_enabled(o: NumberOptions, int_len: u64, p: u64, mgd: u64) -> bool {
     if o.grouping == .None {
         false
@@ -423,6 +426,7 @@ priv fn grouping_enabled(o: NumberOptions, int_len: u64, p: u64, mgd: u64) -> bo
     }
 }
 
+@inline
 priv fn group_boundary(remaining: u64, p: u64, s: u64) -> bool {
     if remaining == p {
         true
@@ -467,6 +471,7 @@ priv fn push_int_digit(b: u8, arab: bool, mut out: std.bytes.Bytes) {
     }
 }
 
+@inline
 priv fn emit_latn_digits(
     buf: [u8],
     start: u64,
@@ -500,6 +505,7 @@ priv fn emit_latn_digits(
     }
 }
 
+@inline
 priv fn emit_uint_decimal(
     mag: u64,
     negative: bool,
