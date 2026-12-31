@@ -130,6 +130,37 @@ priv fn parent_pairs(root: std.json.Cursor) -> Vec<Pair> fails { glotte.gen.Erro
     out
 }
 
+priv fn key_hash(s: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    let i: u64 = 0
+    while i < s.len() {
+        h = (h ^ s.byte(i).to_u64()).wrapping_mul(1099511628211)
+        i += 1
+    }
+    h
+}
+
+priv fn emit_hash_set(mut out: std.bytes.Bytes, name: str, pairs: Vec<Pair>) {
+    let hs: Vec<u64> = []
+    for p in pairs {
+        hs.push(key_hash(p.key))
+    }
+    hs.sort_by { a, b =>
+        if a < b {
+            .Less
+        } else if a > b {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    out.push_str("pub const ${name}: [u64; ${hs.len()}] = [\n")
+    for h in hs {
+        out.push_str("    ${h},\n")
+    }
+    out.push_str("]\n\n")
+}
+
 priv fn emit_table(mut out: std.bytes.Bytes, name: str, pairs: Vec<Pair>) {
     out.push_str("pub const ")
     out.push_str(name)
@@ -217,6 +248,9 @@ pub fn generate(ctx: glotte.gen.Context) -> str needs { std.sys.Fs } fails { glo
     emit_table(mut out, "LANGUAGE_ALIASES", lang_aliases)
     emit_table(mut out, "SCRIPT_ALIASES", script_aliases)
     emit_table(mut out, "TERRITORY_ALIASES", territory_aliases)
+    emit_hash_set(mut out, "LANG_ALIAS_HASHES", lang_aliases)
+    emit_hash_set(mut out, "SCRIPT_ALIAS_HASHES", script_aliases)
+    emit_hash_set(mut out, "TERRITORY_ALIAS_HASHES", territory_aliases)
     emit_table(mut out, "VARIANT_ALIASES", variant_aliases)
     emit_table(mut out, "LIKELY_SUBTAGS", likely)
     emit_table(mut out, "PARENT_LOCALES", parents)
