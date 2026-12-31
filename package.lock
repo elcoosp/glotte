@@ -15,8 +15,8 @@ Lock {
       name: "config"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.28"
-      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      ref: "refs/tags/v0.0.29"
+      commit: "e81cbcb1b714fe58b5f7105029795fb684385674"
       hash: "blake3:60b627a3ed6d37c12329e9eb8a8f281cbe458cfc6757cd43daedfffacdb9870c"
       path: "pkg/config"
       deps: ["toml"]
@@ -26,18 +26,18 @@ Lock {
       name: "decimal"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.28"
-      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
-      hash: "blake3:992744add7e6f3988f56de7721a2575f4702796a19ef3696916824eddeaa8969"
+      ref: "refs/tags/v0.0.29"
+      commit: "e81cbcb1b714fe58b5f7105029795fb684385674"
+      hash: "blake3:3b9d9435d397bcdbe2425ae16ad78a5918c50a1708a5103c3392372409a357f6"
       path: "pkg/decimal"
     }
     LockedDep {
       name: "syntax"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.28"
-      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
-      hash: "blake3:cd4e2118b19a6542432dbf492013bc92334e8b6ac1a4ec74a1a1d7d20f935891"
+      ref: "refs/tags/v0.0.29"
+      commit: "e81cbcb1b714fe58b5f7105029795fb684385674"
+      hash: "blake3:f5f94c345e9f548f8c70aa8db73efaa0bb5e1e73b325fb2caafeb405cf139fde"
       path: "pkg/syntax"
     }
     LockedDep {
@@ -52,17 +52,17 @@ Lock {
       name: "toml"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
-      hash: "blake3:8b3f303c8b4fbc3ea24d7c42f94b2920a6966a402181104258ab8a4759dbf10f"
+      commit: "e81cbcb1b714fe58b5f7105029795fb684385674"
+      hash: "blake3:e609907271f593f73a298009db1c7599a6af0f85f33134dc0a01f820fcc58b24"
       path: "pkg/toml"
     }
     LockedDep {
       name: "verify"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.28"
-      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
-      hash: "blake3:11a28cbf2cb3c2915410378eaa02fb52e521b58189988a679ef5468294e0ca1f"
+      ref: "refs/tags/v0.0.29"
+      commit: "e81cbcb1b714fe58b5f7105029795fb684385674"
+      hash: "blake3:1d51e4a7b07146efa5da59b147a654fb5365c3b8f05d533f193259522ed531b1"
       path: "pkg/verify"
     }
   ]
