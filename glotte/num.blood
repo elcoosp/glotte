@@ -851,7 +851,7 @@ priv fn emit_fixed(
     emit_suffix(li, row, o, mut out)
 }
 
-priv struct RoundInput {
+@derive(Copy) priv struct RoundInput {
     first: u8
     last_kept: u8
     rest_nonzero: bool
