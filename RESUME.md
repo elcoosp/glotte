@@ -7,7 +7,7 @@ Updated: 2026-12-28 (before Mac shutdown)
 - **Head commit:** see `git log --oneline -1`; latest is the README/badges standard pass (docs/STATUS.md, docs/CLAIMS.md moved under docs/)
 - **Latest tag:** `v0.5.0` at `877852b` (pushed, external consumer gate `./tools-consumer.sh v0.5.0` ok)
 - **Working tree:** clean, everything pushed to `https://github.com/elcoosp/glotte`
-- **Toolchain:** Blood 0.0.29 — `export PATH="$HOME/.blood/bin:$PATH"`
+- **Toolchain:** Blood 0.0.30 — `export PATH="$HOME/.blood/bin:$PATH"`
 
 ## Done this session
 

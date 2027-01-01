@@ -3,7 +3,7 @@
 ## Ground rules
 
 - Language: **English only** in code, comments, docs, tests.
-- Toolchain: Blood `0.0.29`. Put it on PATH in every shell: `export PATH="$HOME/.blood/bin:$PATH"`.
+- Toolchain: Blood `0.0.30`. Put it on PATH in every shell: `export PATH="$HOME/.blood/bin:$PATH"`.
 - Read `docs/architecture.md` and the relevant `docs/milestones/m*.md` task list before editing.
 - Blood skill reference: `~/.blood/toolchains/v0.0.25/share/skill/SKILL.md`,
   `references/language.md`, `references/errors.md`, `references/traps.md`.

@@ -17,10 +17,10 @@ jobs:
           curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
           sh install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      - name: Pin toolchain 0.0.29
+      - name: Pin toolchain 0.0.30
         run: |
-          blood toolchain install 0.0.29
-          blood toolchain default 0.0.29
+          blood toolchain install 0.0.30
+          blood toolchain default 0.0.30
       - name: Fetch packages
         run: blood pkg fetch
       - name: Check

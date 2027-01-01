@@ -1,5 +1,5 @@
 Workspace {
-    toolchain: "0.0.29"
+    toolchain: "0.0.30"
     grants: [
         Grant { via: ["aorte", "config"], source: .Blood, caps: [.Env, .Fs] }
     ]

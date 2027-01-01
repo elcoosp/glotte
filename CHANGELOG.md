@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.9.2 — Blood 0.0.30
+
+- Toolchain bump 0.0.29 → 0.0.30: `blood pkg update`, workspace pin raised, no source rewrites
+  required.
+
 ## Unreleased
 
 - `glotte.num.Grouping.None` renamed to `glotte.num.Grouping.Off` (clears the 0.0.29

@@ -8,7 +8,7 @@
     <a href="https://github.com/elcoosp/glotte/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/elcoosp/glotte/ci.yml?style=flat-square&label=ci" alt="CI status"/></a>
     <a href="https://github.com/elcoosp/glotte/releases/latest"><img src="https://img.shields.io/github/v/release/elcoosp/glotte?style=flat-square" alt="Latest release"/></a>
     <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue?style=flat-square" alt="License: MIT OR Apache-2.0"/></a>
-    <a href="workspace.blood"><img src="https://img.shields.io/badge/blood-0.0.29-B3122E?style=flat-square" alt="Blood toolchain 0.0.29"/></a>
+    <a href="workspace.blood"><img src="https://img.shields.io/badge/blood-0.0.30-B3122E?style=flat-square" alt="Blood toolchain 0.0.30"/></a>
     <a href="docs/STATUS.md"><img src="https://img.shields.io/badge/tests-227%20passing-brightgreen?style=flat-square" alt="Tests passing"/></a>
     <a href="docs/CLAIMS.md"><img src="https://img.shields.io/badge/unsafe-0-brightgreen?style=flat-square" alt="Zero unsafe"/></a>
     <a href="docs/CLAIMS.md"><img src="https://img.shields.io/badge/MF2-462%2F462-B3122E?style=flat-square" alt="MessageFormat 2 conformance"/></a>
@@ -24,7 +24,7 @@
 
 ## Quickstart
 
-Requires the Blood toolchain 0.0.29 (`export PATH="$HOME/.blood/bin:$PATH"`).
+Requires the Blood toolchain 0.0.30 (`export PATH="$HOME/.blood/bin:$PATH"`).
 
 ```sh
 blood run glotte.cli.main -- debug --locale fr-FR --number 1234.5
