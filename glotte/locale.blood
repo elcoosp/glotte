@@ -1267,7 +1267,19 @@ priv fn confidence_rank(c: Confidence) -> u64 {
     }
 }
 
-priv fn build_likely_key(l: Locale, use_lang: bool, use_script: bool, use_region: bool) -> str {
+@derive(Copy, std.Eq) priv enum LikelyScope {
+    All,
+    LangScript,
+    Script,
+    LangRegion,
+    Region,
+    Lang,
+}
+
+priv fn build_likely_key(l: Locale, scope: LikelyScope) -> str {
+    let use_lang = scope == .All || scope == .LangScript || scope == .LangRegion || scope == .Lang
+    let use_script = scope == .All || scope == .LangScript || scope == .Script
+    let use_region = scope == .All || scope == .LangRegion || scope == .Region
     let out: [u8; 24] = [0u8; 24]
     let k: u64 = 0
     if use_lang {
@@ -1339,32 +1351,32 @@ priv fn likely_script(l: Locale) -> str {
     let has_s = script_span(l).b > script_span(l).a
     let has_r = region_span(l).b > region_span(l).a
     if has_s && has_r {
-        let k = build_likely_key(l, true, true, true)
+        let k = build_likely_key(l, .All)
         if glotte.data.locale.likely(k) is .Some(v) {
             return likely_script_of(v)
         }
     }
     if has_s {
-        let k = build_likely_key(l, true, true, false)
+        let k = build_likely_key(l, .LangScript)
         if glotte.data.locale.likely(k) is .Some(v) {
             return likely_script_of(v)
         }
-        let u = build_likely_key(l, false, true, false)
+        let u = build_likely_key(l, .Script)
         if glotte.data.locale.likely(u) is .Some(v) {
             return likely_script_of(v)
         }
     }
     if has_r {
-        let k = build_likely_key(l, true, false, true)
+        let k = build_likely_key(l, .LangRegion)
         if glotte.data.locale.likely(k) is .Some(v) {
             return likely_script_of(v)
         }
-        let u = build_likely_key(l, false, false, true)
+        let u = build_likely_key(l, .Region)
         if glotte.data.locale.likely(u) is .Some(v) {
             return likely_script_of(v)
         }
     }
-    let k = build_likely_key(l, true, false, false)
+    let k = build_likely_key(l, .Lang)
     if glotte.data.locale.likely(k) is .Some(v) {
         return likely_script_of(v)
     }

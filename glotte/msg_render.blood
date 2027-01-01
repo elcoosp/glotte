@@ -1967,7 +1967,14 @@ priv fn feval_decl1(d: Decl, args: [Arg], loc: glotte.locale.Locale, mut errs: V
     base
 }
 
-priv fn frender_expr1(e: Expr, d0: FVal, has0: bool, dname: view str, args: [Arg], loc: glotte.locale.Locale, isolate: bool, mut out: std.bytes.Bytes, mut errs: Vec<MsgError>) {
+@derive(Copy) priv struct RenderEnv {
+    has0: bool
+    isolate: bool
+}
+
+priv fn frender_expr1(e: Expr, d0: FVal, env: RenderEnv, dname: view str, args: [Arg], loc: glotte.locale.Locale, mut out: std.bytes.Bytes, mut errs: Vec<MsgError>) {
+    let has0 = env.has0
+    let isolate = env.isolate
     if e.func is .Some(_) {
         let name = ffunc_name(e)
         let operand = fval_unset()
@@ -2069,11 +2076,11 @@ priv fn frender_expr1(e: Expr, d0: FVal, has0: bool, dname: view str, args: [Arg
     }
 }
 
-priv fn frender_pattern1(items: Vec<Item>, d0: FVal, has0: bool, dname: view str, args: [Arg], loc: glotte.locale.Locale, isolate: bool, mut out: std.bytes.Bytes, mut errs: Vec<MsgError>) {
+priv fn frender_pattern1(items: Vec<Item>, d0: FVal, env: RenderEnv, dname: view str, args: [Arg], loc: glotte.locale.Locale, mut out: std.bytes.Bytes, mut errs: Vec<MsgError>) {
     for it in items {
         match it {
             .Text(t) => out.push_str(t),
-            .Expr(e) => frender_expr1(e, d0, has0, dname, args, loc, isolate, mut out, mut errs),
+            .Expr(e) => frender_expr1(e, d0, env, dname, args, loc, mut out, mut errs),
             .Markup(m) => {
                 for o in m.options {
                     if o.name == "u:dir" {
@@ -2118,7 +2125,7 @@ priv fn render_plan_fast1(
     let d0 = feval_decl1(plan.message.decls[0], args, loc, mut errs)
     let dname: view str = plan.message.decls[0].name
     if plan.message.body is .Pattern(items) {
-        frender_pattern1(items, d0, true, dname, args, loc, isolate, mut out, mut errs)
+        frender_pattern1(items, d0, RenderEnv { has0: true, isolate: isolate }, dname, args, loc, mut out, mut errs)
         return
     }
     if plan.message.body is .Matcher(mt) {
@@ -2137,7 +2144,7 @@ priv fn render_plan_fast1(
             chosen = mt.variants.len() - 1
         }
         if chosen < mt.variants.len() {
-            frender_pattern1(mt.variants[chosen].pattern, d0, true, dname, args, loc, isolate, mut out, mut errs)
+            frender_pattern1(mt.variants[chosen].pattern, d0, RenderEnv { has0: true, isolate: isolate }, dname, args, loc, mut out, mut errs)
         }
     }
 }
