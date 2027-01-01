@@ -850,26 +850,44 @@ priv fn read_currency_fractions(
     out
 }
 
-priv fn emit_footer(
-    mut out: std.bytes.Bytes,
-    rows: Vec<Row>,
-    digits: Vec<str>,
-    prefixes: Vec<str>,
-    suffixes: Vec<str>,
-    comp_pids: Vec<u64>,
-    comp_sids: Vec<u64>,
-    comp_zeros: Vec<u64>,
-    comp_scales: Vec<u64>,
-    unit_ids: Vec<str>,
-    unit_prefixes: Vec<str>,
-    unit_suffixes: Vec<str>,
-    unit_pids: Vec<u64>,
-    unit_sids: Vec<u64>,
-    unit_has: Vec<u64>,
-    cur_codes: Vec<str>,
-    cur_digits: Vec<u64>,
-    cur_syms: Vec<str>,
-) {
+struct Footer {
+    rows: Vec<Row>
+    digits: Vec<str>
+    prefixes: Vec<str>
+    suffixes: Vec<str>
+    comp_pids: Vec<u64>
+    comp_sids: Vec<u64>
+    comp_zeros: Vec<u64>
+    comp_scales: Vec<u64>
+    unit_ids: Vec<str>
+    unit_prefixes: Vec<str>
+    unit_suffixes: Vec<str>
+    unit_pids: Vec<u64>
+    unit_sids: Vec<u64>
+    unit_has: Vec<u64>
+    cur_codes: Vec<str>
+    cur_digits: Vec<u64>
+    cur_syms: Vec<str>
+}
+
+priv fn emit_footer(mut out: std.bytes.Bytes, f: Footer) {
+    let rows = f.rows
+    let digits = f.digits
+    let prefixes = f.prefixes
+    let suffixes = f.suffixes
+    let comp_pids = f.comp_pids
+    let comp_sids = f.comp_sids
+    let comp_zeros = f.comp_zeros
+    let comp_scales = f.comp_scales
+    let unit_ids = f.unit_ids
+    let unit_prefixes = f.unit_prefixes
+    let unit_suffixes = f.unit_suffixes
+    let unit_pids = f.unit_pids
+    let unit_sids = f.unit_sids
+    let unit_has = f.unit_has
+    let cur_codes = f.cur_codes
+    let cur_digits = f.cur_digits
+    let cur_syms = f.cur_syms
     emit_lang_fn(mut out, rows)
     out.push_str("pub const LOCALE_COUNT: u64 = ${rows.len()}\n")
     out.push_str("pub const COMPACT_BUCKETS: u64 = 17\n")
@@ -1119,23 +1137,25 @@ pub fn generate(ctx: glotte.gen.Context) -> str needs { std.sys.Fs } fails { glo
     out.push_str("namespace glotte.data.num\n\n")
     emit_footer(
         mut out,
-        rows,
-        digit_strings,
-        prefixes,
-        suffixes,
-        comp_pids,
-        comp_sids,
-        comp_zeros,
-        comp_scales,
-        unit_ids,
-        unit_prefixes,
-        unit_suffixes,
-        unit_pids,
-        unit_sids,
-        unit_has,
-        cur_codes,
-        cur_digits,
-        cur_symbols,
+        Footer {
+            rows: rows,
+            digits: digit_strings,
+            prefixes: prefixes,
+            suffixes: suffixes,
+            comp_pids: comp_pids,
+            comp_sids: comp_sids,
+            comp_zeros: comp_zeros,
+            comp_scales: comp_scales,
+            unit_ids: unit_ids,
+            unit_prefixes: unit_prefixes,
+            unit_suffixes: unit_suffixes,
+            unit_pids: unit_pids,
+            unit_sids: unit_sids,
+            unit_has: unit_has,
+            cur_codes: cur_codes,
+            cur_digits: cur_digits,
+            cur_syms: cur_symbols,
+        },
     )
     glotte.gen.write_split_data(ctx.out_root, "num_data", out.to_str() ?? "")?
     "num: generated ${ctx.locales.len()} locales"
