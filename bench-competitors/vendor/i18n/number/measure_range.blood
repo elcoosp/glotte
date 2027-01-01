@@ -6,8 +6,8 @@ namespace i18n
 priv fn decimals_same_rounded(start: decimal.Decimal, end: decimal.Decimal, options: NumberOptions) -> bool {
     let min_dp = std.num.min<u8>(options.min_fraction_digits, decimal.Decimal.MAX_SCALE)
     let max_dp = std.num.min<u8>(std.num.max<u8>(options.max_fraction_digits, min_dp), decimal.Decimal.MAX_SCALE)
-    let r1 = if start.scale() > max_dp { (try start.round_dp_with(max_dp, options.rounding)).ok() ?? start } else { start }
-    let r2 = if end.scale() > max_dp { (try end.round_dp_with(max_dp, options.rounding)).ok() ?? end } else { end }
+    let r1 = if start.scale() > max_dp { (try start.round_dp(max_dp, options.rounding)).ok() ?? start } else { start }
+    let r2 = if end.scale() > max_dp { (try end.round_dp(max_dp, options.rounding)).ok() ?? end } else { end }
     r1.cmp(r2) == .Equal
 }
 

@@ -186,7 +186,7 @@ priv fn format_mf2_numeric_builtin(
         return .Ok(((try out.into_str()).ok() ?? "", .Some(dec)))
     }
     if fn_name == "integer" || fn_name == "ordinal" {
-        let rounded = (try dec.round_dp_with(0u8, .HalfEven)).ok() ?? dec
+        let rounded = (try dec.round_dp(0u8, .HalfEven)).ok() ?? dec
         let sign_disp = find_option_val(options, "signDisplay", env, args) ?? "auto"
         let out = std.bytes.Bytes.with_capacity(32u64)
         format_decimal_with_sign_into(locale, rounded, NumberOptions {

@@ -319,7 +319,7 @@ priv fn compiled_selector_dec_op(
             return .Some((c.exact, PluralOperands.from_decimal_compact(c.scaled, c.exp_c)))
         }
         .Integer | .Ordinal => {
-            let rounded = (try dec.round_dp_with(0u8, .HalfEven)).ok() ?? dec
+            let rounded = (try dec.round_dp(0u8, .HalfEven)).ok() ?? dec
             return .Some((rounded, PluralOperands.from_decimal(rounded)))
         }
         .Percent => {

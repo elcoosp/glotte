@@ -1,22 +1,5 @@
 namespace bench_competitors
 
-@derive(Copy, Eq, parla.Locale) pub enum ParlaMsgLocales { En, Fr, Ar, Ja, Ru }
-
-pub struct ParlaItemsEn { items: str = "{count, plural, one {# item} other {# items}}" }
-pub struct ParlaItemsFr { items: str = "{count, plural, one {# article} other {# articles}}" }
-pub struct ParlaItemsAr { items: str = "{count, plural, one {# عنصر} other {# عناصر}}" }
-pub struct ParlaItemsJa { items: str = "{count, plural, other {# 項目}}" }
-pub struct ParlaItemsRu { items: str = "{count, plural, one {# предмет} few {# предмета} many {# предметов} other {# предмета}}" }
-
-@derive(parla.Icu) pub struct ParlaItems {
-    locale: ParlaMsgLocales,
-    en: ParlaItemsEn,
-    fr: ParlaItemsFr,
-    ar: ParlaItemsAr,
-    ja: ParlaItemsJa,
-    ru: ParlaItemsRu,
-}
-
 pub fn bench_message_plural_html_i18n(mut b: std.perf.Bencher) -> u64 {
     let en = i_loc("en-US")
     let tpl = "Saved {count, plural, =0 {no items} one {# item} other {# items}} for {user}."
@@ -95,15 +78,3 @@ one {{Saved {#bold}{$count} file{/bold}}}
     acc
 }
 
-pub fn bench_message_plural_parla(mut b: std.perf.Bencher) -> u64 {
-    let n = 42i64
-    let acc = 0u64
-    while b.step() {
-        acc = acc.wrapping_add(ParlaItems.Message.Items { count: n }.text(.En).len())
-        acc = acc.wrapping_add(ParlaItems.Message.Items { count: n }.text(.Fr).len())
-        acc = acc.wrapping_add(ParlaItems.Message.Items { count: n }.text(.Ar).len())
-        acc = acc.wrapping_add(ParlaItems.Message.Items { count: n }.text(.Ja).len())
-        acc = acc.wrapping_add(ParlaItems.Message.Items { count: n }.text(.Ru).len())
-    }
-    acc
-}

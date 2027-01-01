@@ -257,7 +257,7 @@ priv fn format_currency_with_label_into(
     let min_dp = std.num.min<u8>(min_dp_in, decimal.Decimal.MAX_SCALE)
     let max_dp = std.num.min<u8>(std.num.max<u8>(max_dp_in, min_dp), decimal.Decimal.MAX_SCALE)
     let rounded = if amount.scale() > max_dp {
-        (try amount.round_dp_with(max_dp, options.rounding)).ok() ?? amount
+        (try amount.round_dp(max_dp, options.rounding)).ok() ?? amount
     } else {
         amount
     }

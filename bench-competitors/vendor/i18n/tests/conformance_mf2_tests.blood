@@ -62,7 +62,7 @@ priv fn wg_parse_test_ctx(context: Mf2FunctionContext) -> Result<WgTestParsed, F
 priv fn wg_format_decimal(dec: decimal.Decimal, dp: u8) -> str {
     let neg = dec.is_negative()
     let mag = dec.abs()
-    let trunc_int = (try mag.round_dp_with(0u8, .TowardZero)).ok() ?? decimal.Decimal.ZERO
+    let trunc_int = (try mag.round_dp(0u8, .TowardZero)).ok() ?? decimal.Decimal.ZERO
     let int_s = "$trunc_int"
     let out = std.bytes.Bytes.with_capacity(24u64)
     if neg { out.push_byte(45u8) }
@@ -70,7 +70,7 @@ priv fn wg_format_decimal(dec: decimal.Decimal, dp: u8) -> str {
     if dp == 1u8 {
         let frac = (try mag.checked_sub(trunc_int)).ok() ?? decimal.Decimal.ZERO
         let tenth = (try frac.checked_mul(decimal.Decimal.TEN)).ok() ?? decimal.Decimal.ZERO
-        let d1 = (try tenth.round_dp_with(0u8, .TowardZero)).ok() ?? decimal.Decimal.ZERO
+        let d1 = (try tenth.round_dp(0u8, .TowardZero)).ok() ?? decimal.Decimal.ZERO
         out.push_byte(46u8)
         out.push_str("$d1")
     }

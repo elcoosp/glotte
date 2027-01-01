@@ -58,7 +58,7 @@ priv fn push_decimal_parts(
     let min_dp = std.num.min<u8>(options.min_fraction_digits, decimal.Decimal.MAX_SCALE)
     let max_dp = std.num.min<u8>(std.num.max<u8>(options.max_fraction_digits, min_dp), decimal.Decimal.MAX_SCALE)
     let rounded = if value.scale() > max_dp {
-        (try value.round_dp_with(max_dp, options.rounding)).ok() ?? value
+        (try value.round_dp(max_dp, options.rounding)).ok() ?? value
     } else {
         value
     }
@@ -166,7 +166,7 @@ priv fn format_currency_parts_with_data(
         .Some(v) => std.num.min<u8>(v, decimal.Decimal.MAX_SCALE)
         .None => meta.minor_units
     }
-    let rounded = if amount.scale() > dp { (try amount.round_dp_with(dp, options.rounding)).ok() ?? amount } else { amount }
+    let rounded = if amount.scale() > dp { (try amount.round_dp(dp, options.rounding)).ok() ?? amount } else { amount }
     let is_neg = rounded.is_negative() && !rounded.is_zero()
     let abs_val = rounded.abs()
     let num_opts = NumberOptions { min_fraction_digits: dp, max_fraction_digits: dp, use_grouping: true, rounding: options.rounding }
@@ -230,7 +230,7 @@ pub fn format_percent_to_parts(
 ) -> Vec<NumberPart> {
     let syms = number_symbols(locale)
     let dp = std.num.min<u8>(fraction_digits, decimal.Decimal.MAX_SCALE)
-    let rounded = if percent.scale() > dp { (try percent.round_dp_with(dp, .HalfEven)).ok() ?? percent } else { percent }
+    let rounded = if percent.scale() > dp { (try percent.round_dp(dp, .HalfEven)).ok() ?? percent } else { percent }
     let neg = rounded.is_negative() && !rounded.is_zero()
     let opts = NumberOptions.fixed(dp)
     let parts: Vec<NumberPart> = []

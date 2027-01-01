@@ -1,9 +1,5 @@
 namespace bench_competitors
 
-@derive(Copy, Eq, parla.Locale) pub enum ParlaLocales {
-    En, Es, ZhHans, Hi, Fr, De, Ja, PtBr, Nl, Ko, Pl, It, Ru, Tr, Id
-}
-
 pub fn bench_locale_parse_glotte(mut b: std.perf.Bencher) -> u64 {
     let acc = 0u64
     while b.step() {
@@ -64,14 +60,3 @@ pub fn bench_negotiate_lookup_i18n(mut b: std.perf.Bencher) -> u64 {
     acc
 }
 
-pub fn bench_negotiate_lookup_parla(mut b: std.perf.Bencher) -> u64 {
-    let header = "zh-CN,zh;q=0.9,es-MX;q=0.8,en-GB;q=0.7,en;q=0.5"
-    let acc = 0u64
-    while b.step() {
-        let picked = ParlaLocales.matching(header)
-        if picked is .Some(loc) {
-            acc = acc.wrapping_add(loc.tag().len())
-        }
-    }
-    acc
-}

@@ -37,7 +37,7 @@ priv fn compact_scale_decimal(exps: [u8; 8], tier_count: u64, value: decimal.Dec
     if chosen_idx.is_none() && tier_count > 0u64 {
         let last_idx = tier_count - 1u64
         let rounded_plain = if mag.scale() > 1u8 {
-            (try mag.round_dp_with(1u8, .HalfEven)).ok() ?? mag
+            (try mag.round_dp(1u8, .HalfEven)).ok() ?? mag
         } else {
             mag
         }
@@ -48,7 +48,7 @@ priv fn compact_scale_decimal(exps: [u8; 8], tier_count: u64, value: decimal.Dec
 
     let .Some(mut_idx) = chosen_idx else {
         let rounded = if value.scale() > 1u8 {
-            (try value.round_dp_with(1u8, .HalfEven)).ok() ?? value
+            (try value.round_dp(1u8, .HalfEven)).ok() ?? value
         } else {
             value
         }
@@ -161,7 +161,7 @@ priv fn format_compact_decimal_with_provider_into(
     let k1 = decimal.Decimal.from_u64(1_000u64)
     let k10 = decimal.Decimal.from_u64(10_000u64)
     if mag.lt(k1) {
-        let rounded = if value.scale() > 1u8 { (try value.round_dp_with(1u8, .HalfEven)).ok() ?? value } else { value }
+        let rounded = if value.scale() > 1u8 { (try value.round_dp(1u8, .HalfEven)).ok() ?? value } else { value }
         if rounded.abs().ge(k1) {
             let promoted: i64 = if rounded.is_negative() { -1_000i64 } else { 1_000i64 }
             out.push_str(DataProvider.format_compact(locale, promoted))
@@ -176,7 +176,7 @@ priv fn format_compact_decimal_with_provider_into(
         let plain_1k = format_i64_with_provider(locale, 1_000i64)
         if probe_1k == plain_1k {
             // Locale's smallest compact tier is >= 10^4 (e.g. ja/zh/ko): keep fractional precision below 10^4.
-            let rounded = if value.scale() > 1u8 { (try value.round_dp_with(1u8, .HalfEven)).ok() ?? value } else { value }
+            let rounded = if value.scale() > 1u8 { (try value.round_dp(1u8, .HalfEven)).ok() ?? value } else { value }
             if rounded.abs().ge(k10) {
                 let promoted: i64 = if rounded.is_negative() { -10_000i64 } else { 10_000i64 }
                 out.push_str(DataProvider.format_compact(locale, promoted))

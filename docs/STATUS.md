@@ -45,8 +45,9 @@ i64 179.3 vs 150.7 ns; decimal parity 255.9 vs 250.4 ns. Full table: docs/intern
 
 ## Known gaps
 
-- `bench-competitors` and `refs/parla-blood` are local-only workspace members (excluded from
-  `workspace.blood` so fresh clones and CI pass).
+- `bench-competitors` is a local-only workspace member (excluded from `workspace.blood` so
+  fresh clones and CI pass); its vendored blood-i18n is patched for the 0.0.29 decimal renames
+  and the parla benches are removed until parla-blood supports 0.0.29.
 - `halyard.yml` is gated off (`if: false`, manual dispatch) until halyard publishes a prebuilt
   installer; the local `halyard plan --format json` run passes (all packages `skipped: no_changes`).
 - Accept-Language negotiation is the slowest hot path against the competitors (see performance).

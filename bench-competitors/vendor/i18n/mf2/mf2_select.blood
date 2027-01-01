@@ -138,7 +138,7 @@ priv fn resolve_percent_selector_mode(
 priv fn format_selector_range_operands(dec: decimal.Decimal, min_dp_in: u8, max_dp_in: u8) -> Option<(decimal.Decimal, PluralOperands)> {
     let min_dp = std.num.min<u8>(min_dp_in, decimal.Decimal.MAX_SCALE)
     let max_dp = std.num.min<u8>(std.num.max<u8>(max_dp_in, min_dp), decimal.Decimal.MAX_SCALE)
-    let rounded = if dec.scale() > max_dp { (try dec.round_dp_with(max_dp, .HalfEven)).ok() ?? dec } else { dec }
+    let rounded = if dec.scale() > max_dp { (try dec.round_dp(max_dp, .HalfEven)).ok() ?? dec } else { dec }
     let buf = [0u8; 96]
     let len = (try rounded.format_into(mut buf)).ok() ?? 0u64
     if len == 0u64 { return .None }
@@ -229,7 +229,7 @@ priv fn selector_decimal_and_operands(
         return .Some((c.exact, PluralOperands.from_decimal_compact(c.scaled, c.exp_c)))
     }
     if func == .Some("integer") || func == .Some("ordinal") {
-        let rounded = (try dec.round_dp_with(0u8, .HalfEven)).ok() ?? dec
+        let rounded = (try dec.round_dp(0u8, .HalfEven)).ok() ?? dec
         return .Some((rounded, PluralOperands.from_decimal(rounded)))
     }
     if func == .Some("percent") {

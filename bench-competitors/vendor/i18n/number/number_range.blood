@@ -116,8 +116,8 @@ priv fn format_percent_range_with_data_into(
 ) {
     let dp = std.num.min<u8>(fraction_digits, decimal.Decimal.MAX_SCALE)
     let opts = NumberOptions.fixed(dp)
-    let r_start = if start.scale() > dp { (try start.round_dp_with(dp, .HalfEven)).ok() ?? start } else { start }
-    let r_end = if end.scale() > dp { (try end.round_dp_with(dp, .HalfEven)).ok() ?? end } else { end }
+    let r_start = if start.scale() > dp { (try start.round_dp(dp, .HalfEven)).ok() ?? start } else { start }
+    let r_end = if end.scale() > dp { (try end.round_dp(dp, .HalfEven)).ok() ?? end } else { end }
     let neg_s = r_start.is_negative() && !r_start.is_zero()
     let neg_e = r_end.is_negative() && !r_end.is_zero()
     if !neg_s && !neg_e {

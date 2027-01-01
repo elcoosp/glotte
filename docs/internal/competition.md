@@ -94,9 +94,11 @@ breadth (collation, conformance, tooling, pipeline).
 
 ## Head-to-head benchmark results (2026-12-28)
 
-> `bench-competitors`, `bench-competitors/vendor/i18n` and `refs/parla-blood/parla` are
-> **local-only** workspace members: the tracked `workspace.blood` excludes them so fresh clones
-> and CI pass. Add the three back to `members` (and fetch parla under `refs/`) to rerun the harness.
+> `bench-competitors` and `bench-competitors/vendor/i18n` are **local-only** workspace members:
+> the tracked `workspace.blood` excludes them so fresh clones and CI pass. Add the two back to
+> `members` to rerun the harness. On Blood 0.0.29 the vendored blood-i18n copy carries the
+> decimal renames (`checked_mul`, `round_dp`, `parse`); parla's benches are removed because
+> parla-blood v0.10.0 does not compile on 0.0.29 (`impl parla.Runtime for ()` is refused).
 
 Harness: `bench-competitors/` (package `bench-competitors`), run with
 `blood --db /tmp/glotte-db-c4-bench bench --samples 5 bench-competitors`

@@ -129,7 +129,7 @@ priv fn parse_decimal_with_symbols(input: str, syms: NumberSymbols) -> decimal.D
         }
     }
 
-    let parsed: Option<decimal.Decimal> = try decimal.Decimal.parse_bytes(canon[0u64..ci])
+    let parsed: Option<decimal.Decimal> = try decimal.Decimal.parse(canon[0u64..ci])
     match parsed { .Some(d) => d, .None => fail Error.InvalidNumber { input: input.clone() } }
 }
 

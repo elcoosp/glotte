@@ -27,7 +27,7 @@ priv fn plural_operands_for_number(value: decimal.Decimal, options: NumberOption
     let min_dp = std.num.min<u8>(options.min_fraction_digits, decimal.Decimal.MAX_SCALE)
     let max_dp = std.num.min<u8>(std.num.max<u8>(options.max_fraction_digits, min_dp), decimal.Decimal.MAX_SCALE)
     let rounded = if value.scale() > max_dp {
-        (try value.round_dp_with(max_dp, options.rounding)).ok() ?? value
+        (try value.round_dp(max_dp, options.rounding)).ok() ?? value
     } else {
         value
     }

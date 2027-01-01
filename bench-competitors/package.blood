@@ -7,6 +7,5 @@ Package {
         Dep { name: "decimal", source: .Blood, caps: [] }
         Dep { name: "i18n", source: .Path { path: "vendor/i18n" }, caps: [] }
         Dep { name: "html", source: .Blood, caps: [] }
-        Dep { name: "parla", source: .Path { path: "../refs/parla-blood/parla" }, caps: [] }
     ]
 }
