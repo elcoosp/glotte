@@ -270,7 +270,7 @@ priv fn parse_num_opts(e: Expr, env: Env) -> NumOptions {
         } else if o.name == "useGrouping" {
             if opt_resolve(o.value, env) is .Some(s) {
                 if s == "false" {
-                    opts.grouping = .None
+                    opts.grouping = .Off
                 } else if s == "true" || s == "auto" {
                     opts.grouping = .Auto
                 } else if s == "always" {
@@ -1258,7 +1258,7 @@ priv fn fparse_num_opts(e: Expr) -> NumOptions {
             }
         } else if o.name == "useGrouping" {
             if s == "false" {
-                opts.grouping = .None
+                opts.grouping = .Off
             } else if s == "true" || s == "auto" {
                 opts.grouping = .Auto
             } else if s == "always" {

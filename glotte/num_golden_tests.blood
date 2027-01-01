@@ -69,7 +69,7 @@ test "golden en min/max fraction and rounding" {
 }
 
 test "golden en grouping modes and currency" {
-    let none = NumberOptions { grouping: .None }
+    let none = NumberOptions { grouping: .Off }
     assert format_i64_str(1234567, gloc("en"), none) == "1234567"
     let always = NumberOptions { grouping: .Always }
     assert format_i64_str(1000, gloc("en"), always) == "1,000"

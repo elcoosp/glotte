@@ -42,7 +42,7 @@ test "min and max fraction control padding and rounding" {
 }
 
 test "grouping modes" {
-    let o = NumberOptions { grouping: .None }
+    let o = NumberOptions { grouping: .Off }
     assert format_i64_str(1234567, loc("en"), o) == "1234567"
     let o2 = NumberOptions { grouping: .Always }
     assert format_i64_str(1234, loc("en"), o2) == "1,234"

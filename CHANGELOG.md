@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `glotte.num.Grouping.None` renamed to `glotte.num.Grouping.Off` (clears the 0.0.29
+  `enum_none_variant` advice); internal rounding helper now takes a `RoundInput` struct
+  (clears `bool_param_flag`).
+
 ## v0.9.1 — Blood 0.0.29
 
 - Toolchain bump 0.0.28 → 0.0.29: `blood pkg update`, workspace pin raised,
