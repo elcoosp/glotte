@@ -1794,8 +1794,18 @@ priv fn simple_slice(buf: [u8; 48], a: u64, b: u64) -> str {
 /// Parse a canonical base tag into an inline `SimpleTag`. `.Skip` means the tag is
 /// malformed (drop the entry), `.Fallback` means it is valid but needs the slow
 /// canonicalizer (aliases, variants, or extensions).
+@derive(Copy, std.Eq) priv enum AliasCheck {
+    Checked,
+    Canonical,
+}
+
 @inline
 priv fn simple_from_str(tag: str) -> ParseTag {
+    simple_from_str_mode(tag, .Checked)
+}
+
+@inline
+priv fn simple_from_str_mode(tag: str, check: AliasCheck) -> ParseTag {
     let n = tag.len()
     let tb: [u8] = tag
     if n == 0 || n > MAX_TAG {
@@ -1918,10 +1928,10 @@ priv fn simple_from_str(tag: str) -> ParseTag {
     if o > MAX_TAG {
         return .Skip
     }
-    if hash_has(glotte.data.locale.LANG_ALIAS_HASHES, alias_hash(out, 0, lang_end)) && table_has(glotte.data.locale.LANGUAGE_ALIASES, out, 0, lang_end) {
+    if check == .Checked && hash_has(glotte.data.locale.LANG_ALIAS_HASHES, alias_hash(out, 0, lang_end)) && table_has(glotte.data.locale.LANGUAGE_ALIASES, out, 0, lang_end) {
         return .Fallback
     }
-    if has_script {
+    if check == .Checked && has_script {
         let sk: [u8; 48] = [0u8; 48]
         let i: u64 = 0
         while i < script_len {
@@ -1932,12 +1942,12 @@ priv fn simple_from_str(tag: str) -> ParseTag {
             return .Fallback
         }
     }
-    if has_region {
+    if check == .Checked && has_region {
         if hash_has(glotte.data.locale.TERRITORY_ALIAS_HASHES, alias_hash(out, ra, region_len)) && table_has(glotte.data.locale.TERRITORY_ALIASES, out, ra, region_len) {
             return .Fallback
         }
     }
-    if has_script || has_region {
+    if check == .Checked && (has_script || has_region) {
         let bk: [u8; 48] = [0u8; 48]
         let i2: u64 = 0
         while i2 < o {
@@ -1965,7 +1975,7 @@ priv fn simple_from_locale(l: Locale) -> ParseTag {
         return .Skip
     }
     let s = buf_slice(l.buf, 0, l.len.to_u64())
-    simple_from_str(s)
+    simple_from_str_mode(s, .Canonical)
 }
 
 @inline
